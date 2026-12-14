@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue';
+import { computed, onBeforeUnmount, reactive, ref } from 'vue';
 import {
   FolderPlus,
+  GripVertical,
   ListChecks,
   Search,
   X,
@@ -24,12 +25,41 @@ const emit = defineEmits<{
   (e: 'enqueue-nodes', nodeIds: number[]): void;
 }>();
 
+const LONG_PRESS_MS = 250;
+const MOVE_CANCEL_PX = 6;
+const AUTO_EXPAND_MS = 550;
+
 const searchQuery = ref('');
 const filterMode = ref<'all' | 'with_fragment' | 'stale'>('all');
 const expandedIds = reactive(new Set<number>());
 const selectMode = ref(false);
 const checkedIds = reactive(new Set<number>());
-const draggedNodeId = ref<number | null>(null);
+const treeScrollRef = ref<HTMLElement | null>(null);
+
+// Long-press pointer drag state
+type DropTarget =
+  | { type: 'node'; targetId: number; targetTitle: string; position: 'before' | 'inside' | 'after' }
+  | { type: 'root-end' };
+
+const pressingNodeId = ref<number | null>(null);
+const dragState = reactive({
+  active: false,
+  sourceId: null as number | null,
+  sourceTitle: '',
+  pointerX: 0,
+  pointerY: 0,
+});
+const dropTarget = ref<DropTarget | null>(null);
+
+let pressStartX = 0;
+let pressStartY = 0;
+let pressCandidate: TreeNode | null = null;
+let longPressTimer: ReturnType<typeof setTimeout> | null = null;
+let autoExpandTimer: ReturnType<typeof setTimeout> | null = null;
+let autoExpandNodeId: number | null = null;
+let autoScrollRaf: number | null = null;
+let blockedTargetIds = new Set<number>();
+let suppressedClickUntil = 0;
 
 // Node editor modal state
 const modalOpen = ref(false);
@@ -40,6 +70,22 @@ const modalForm = reactive({
   title: '',
   conditionNote: '',
   tagsText: '',
+});
+
+const nodeById = computed(() => {
+  const map = new Map<number, NodeSummary>();
+  for (const n of props.nodes) map.set(n.id, n);
+  return map;
+});
+
+const childrenCountById = computed(() => {
+  const counts = new Map<number, number>();
+  for (const n of props.nodes) {
+    if (n.parentId !== null) {
+      counts.set(n.parentId, (counts.get(n.parentId) ?? 0) + 1);
+    }
+  }
+  return counts;
 });
 
 // Build nested tree from flat nodes
@@ -87,6 +133,333 @@ function filterTree(items: TreeNode[], q: string): TreeNode[] {
 }
 
 const visibleTree = computed(() => filterTree(treeRoots.value, searchQuery.value.trim().toLowerCase()));
+
+const dropTargetNodeId = computed(() =>
+  dropTarget.value?.type === 'node' ? dropTarget.value.targetId : null
+);
+const dropTargetPosition = computed(() =>
+  dropTarget.value?.type === 'node' ? dropTarget.value.position : null
+);
+
+const dragHintText = computed(() => {
+  if (!dropTarget.value) return '拖至左侧章节目录松手放置（Esc 取消）';
+  if (dropTarget.value.type === 'root-end') return '移至根目录末尾';
+  const name = dropTarget.value.targetTitle;
+  if (dropTarget.value.position === 'before') return `插到「${name}」上方`;
+  if (dropTarget.value.position === 'after') return `插到「${name}」下方`;
+  return `放入「${name}」作为子章节`;
+});
+
+function collectSubtreeIds(rootId: number): Set<number> {
+  const blocked = new Set<number>([rootId]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const n of props.nodes) {
+      if (n.parentId !== null && blocked.has(n.parentId) && !blocked.has(n.id)) {
+        blocked.add(n.id);
+        changed = true;
+      }
+    }
+  }
+  return blocked;
+}
+
+function clearAutoExpand() {
+  if (autoExpandTimer !== null) {
+    clearTimeout(autoExpandTimer);
+    autoExpandTimer = null;
+  }
+  autoExpandNodeId = null;
+}
+
+function scheduleAutoExpand(nodeId: number) {
+  if (autoExpandNodeId === nodeId) return;
+  clearAutoExpand();
+  if ((childrenCountById.value.get(nodeId) ?? 0) === 0 || expandedIds.has(nodeId)) return;
+  autoExpandNodeId = nodeId;
+  autoExpandTimer = setTimeout(() => {
+    expandedIds.add(nodeId);
+    autoExpandTimer = null;
+    autoExpandNodeId = null;
+  }, AUTO_EXPAND_MS);
+}
+
+function stopAutoScroll() {
+  if (autoScrollRaf !== null) {
+    cancelAnimationFrame(autoScrollRaf);
+    autoScrollRaf = null;
+  }
+}
+
+function runAutoScrollLoop() {
+  stopAutoScroll();
+  const step = () => {
+    if (!dragState.active) {
+      autoScrollRaf = null;
+      return;
+    }
+    const el = treeScrollRef.value;
+    if (el) {
+      const rect = el.getBoundingClientRect();
+      const edge = 36;
+      if (
+        dragState.pointerX >= rect.left - 24 &&
+        dragState.pointerX <= rect.right + 24 &&
+        dragState.pointerY >= rect.top - 16 &&
+        dragState.pointerY <= rect.bottom + 24
+      ) {
+        if (dragState.pointerY < rect.top + edge) {
+          const factor = Math.max(0.2, (rect.top + edge - dragState.pointerY) / edge);
+          el.scrollTop -= Math.ceil(7 * factor);
+          updateDropTarget(dragState.pointerX, dragState.pointerY);
+        } else if (dragState.pointerY > rect.bottom - edge) {
+          const factor = Math.max(0.2, (dragState.pointerY - (rect.bottom - edge)) / edge);
+          el.scrollTop += Math.ceil(7 * factor);
+          updateDropTarget(dragState.pointerX, dragState.pointerY);
+        }
+      }
+    }
+    autoScrollRaf = requestAnimationFrame(step);
+  };
+  autoScrollRaf = requestAnimationFrame(step);
+}
+
+function updateDropTarget(clientX: number, clientY: number) {
+  const container = treeScrollRef.value;
+  if (!container) {
+    dropTarget.value = null;
+    clearAutoExpand();
+    return;
+  }
+  const cRect = container.getBoundingClientRect();
+  if (
+    clientX < cRect.left - 24 ||
+    clientX > cRect.right + 24 ||
+    clientY < cRect.top - 16 ||
+    clientY > cRect.bottom + 24
+  ) {
+    dropTarget.value = null;
+    clearAutoExpand();
+    return;
+  }
+
+  const rows = Array.from(container.querySelectorAll<HTMLElement>('[data-tree-row-id]'));
+  if (rows.length === 0) {
+    dropTarget.value = null;
+    clearAutoExpand();
+    return;
+  }
+
+  let matchedRow: HTMLElement | null = null;
+  let matchedRect: DOMRect | null = null;
+  for (const row of rows) {
+    const r = row.getBoundingClientRect();
+    if (clientY >= r.top && clientY <= r.bottom) {
+      matchedRow = row;
+      matchedRect = r;
+      break;
+    }
+  }
+
+  if (matchedRow && matchedRect) {
+    const rowId = Number(matchedRow.dataset.treeRowId);
+    const targetNode = nodeById.value.get(rowId);
+    if (!targetNode || blockedTargetIds.has(rowId)) {
+      dropTarget.value = null;
+      clearAutoExpand();
+      return;
+    }
+
+    const ratio = (clientY - matchedRect.top) / Math.max(matchedRect.height, 1);
+    let position: 'before' | 'inside' | 'after';
+    if (ratio < 0.28) {
+      position = 'before';
+      clearAutoExpand();
+    } else if (ratio > 0.72) {
+      position = 'after';
+      clearAutoExpand();
+    } else {
+      position = 'inside';
+      scheduleAutoExpand(rowId);
+    }
+
+    dropTarget.value = {
+      type: 'node',
+      targetId: rowId,
+      targetTitle: targetNode.title,
+      position,
+    };
+    return;
+  }
+
+  clearAutoExpand();
+  const firstRow = rows[0];
+  const lastRow = rows[rows.length - 1];
+  const firstRect = firstRow.getBoundingClientRect();
+  const lastRect = lastRow.getBoundingClientRect();
+
+  if (clientY < firstRect.top) {
+    const firstId = Number(firstRow.dataset.treeRowId);
+    const firstNode = nodeById.value.get(firstId);
+    if (firstNode && !blockedTargetIds.has(firstId)) {
+      dropTarget.value = {
+        type: 'node',
+        targetId: firstId,
+        targetTitle: firstNode.title,
+        position: 'before',
+      };
+      return;
+    }
+  } else if (clientY > lastRect.bottom) {
+    dropTarget.value = { type: 'root-end' };
+    return;
+  }
+
+  dropTarget.value = null;
+}
+
+function cleanupPointerDrag() {
+  if (longPressTimer !== null) {
+    clearTimeout(longPressTimer);
+    longPressTimer = null;
+  }
+  clearAutoExpand();
+  stopAutoScroll();
+  pressingNodeId.value = null;
+  pressCandidate = null;
+  dragState.active = false;
+  dragState.sourceId = null;
+  dragState.sourceTitle = '';
+  dropTarget.value = null;
+  blockedTargetIds = new Set();
+  document.body.classList.remove('select-none', 'cursor-grabbing');
+  window.removeEventListener('pointermove', onWindowPointerMove);
+  window.removeEventListener('pointerup', onWindowPointerUp);
+  window.removeEventListener('pointercancel', onWindowPointerCancel);
+  window.removeEventListener('keydown', onWindowKeyDown);
+}
+
+function commitDrop() {
+  const sourceId = dragState.sourceId;
+  const target = dropTarget.value;
+  if (sourceId === null || !target) return;
+
+  if (target.type === 'root-end') {
+    const rootSiblings = props.nodes
+      .filter((n) => n.parentId === null && n.id !== sourceId)
+      .sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
+    emit('move-node', {
+      id: sourceId,
+      newParentId: null,
+      newSortOrder: rootSiblings.length,
+    });
+    return;
+  }
+
+  const targetNode = nodeById.value.get(target.targetId);
+  if (!targetNode || sourceId === targetNode.id || blockedTargetIds.has(targetNode.id)) return;
+
+  if (target.position === 'inside') {
+    expandedIds.add(targetNode.id);
+    const childCount = props.nodes.filter(
+      (n) => n.parentId === targetNode.id && n.id !== sourceId
+    ).length;
+    emit('move-node', {
+      id: sourceId,
+      newParentId: targetNode.id,
+      newSortOrder: childCount,
+    });
+  } else {
+    const siblings = props.nodes
+      .filter((n) => n.parentId === targetNode.parentId && n.id !== sourceId)
+      .sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
+    const idx = siblings.findIndex((n) => n.id === targetNode.id);
+    const newOrder = target.position === 'before' ? Math.max(0, idx) : idx + 1;
+    emit('move-node', {
+      id: sourceId,
+      newParentId: targetNode.parentId,
+      newSortOrder: newOrder,
+    });
+  }
+}
+
+function onWindowPointerMove(e: PointerEvent) {
+  if (!dragState.active) {
+    const dist = Math.hypot(e.clientX - pressStartX, e.clientY - pressStartY);
+    if (dist > MOVE_CANCEL_PX) {
+      cleanupPointerDrag();
+    }
+    return;
+  }
+  e.preventDefault();
+  dragState.pointerX = e.clientX;
+  dragState.pointerY = e.clientY;
+  updateDropTarget(e.clientX, e.clientY);
+}
+
+function onWindowPointerUp() {
+  if (dragState.active) {
+    suppressedClickUntil = Date.now() + 260;
+    commitDrop();
+  }
+  cleanupPointerDrag();
+}
+
+function onWindowPointerCancel() {
+  if (dragState.active) {
+    suppressedClickUntil = Date.now() + 260;
+  }
+  cleanupPointerDrag();
+}
+
+function onWindowKeyDown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && (dragState.active || pressingNodeId.value !== null)) {
+    e.preventDefault();
+    if (dragState.active) {
+      suppressedClickUntil = Date.now() + 260;
+    }
+    cleanupPointerDrag();
+  }
+}
+
+function handleRowPointerDown(payload: { node: TreeNode; event: PointerEvent }) {
+  if (modalOpen.value) return;
+  cleanupPointerDrag();
+  const { node, event } = payload;
+  pressCandidate = node;
+  pressStartX = event.clientX;
+  pressStartY = event.clientY;
+  pressingNodeId.value = node.id;
+
+  window.addEventListener('pointermove', onWindowPointerMove, { passive: false });
+  window.addEventListener('pointerup', onWindowPointerUp);
+  window.addEventListener('pointercancel', onWindowPointerCancel);
+  window.addEventListener('keydown', onWindowKeyDown);
+
+  longPressTimer = setTimeout(() => {
+    if (!pressCandidate) return;
+    longPressTimer = null;
+    dragState.active = true;
+    dragState.sourceId = pressCandidate.id;
+    dragState.sourceTitle = pressCandidate.title;
+    dragState.pointerX = pressStartX;
+    dragState.pointerY = pressStartY;
+    blockedTargetIds = collectSubtreeIds(pressCandidate.id);
+    document.body.classList.add('select-none', 'cursor-grabbing');
+    updateDropTarget(pressStartX, pressStartY);
+    runAutoScrollLoop();
+  }, LONG_PRESS_MS);
+}
+
+onBeforeUnmount(() => {
+  cleanupPointerDrag();
+});
+
+function handleSelectNode(id: number) {
+  if (Date.now() < suppressedClickUntil || dragState.active) return;
+  emit('select', id);
+}
 
 function toggleExpand(id: number) {
   if (expandedIds.has(id)) expandedIds.delete(id);
@@ -151,36 +524,7 @@ function handleDuplicate(node: TreeNode) {
 }
 
 function handleDelete(node: TreeNode) {
-  const extra = node.children.length > 0 ? `及其下全部 ${node.children.length} 个子章节` : '';
-  if (window.confirm(`确定要删除章节「${node.title}」${extra}吗？此操作不可撤销。`)) {
-    emit('delete-node', node.id);
-  }
-}
-
-function handleDrop(payload: { sourceId: number; targetNode: TreeNode; position: 'before' | 'inside' | 'after' }) {
-  draggedNodeId.value = null;
-  const { sourceId, targetNode, position } = payload;
-  if (sourceId === targetNode.id) return;
-
-  if (position === 'inside') {
-    expandedIds.add(targetNode.id);
-    emit('move-node', {
-      id: sourceId,
-      newParentId: targetNode.id,
-      newSortOrder: targetNode.children.length,
-    });
-  } else {
-    const siblings = props.nodes
-      .filter((n) => n.parentId === targetNode.parentId && n.id !== sourceId)
-      .sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
-    const idx = siblings.findIndex((n) => n.id === targetNode.id);
-    const newOrder = position === 'before' ? Math.max(0, idx) : idx + 1;
-    emit('move-node', {
-      id: sourceId,
-      newParentId: targetNode.parentId,
-      newSortOrder: newOrder,
-    });
-  }
+  emit('delete-node', node.id);
 }
 
 function enqueueSelected() {
@@ -302,7 +646,7 @@ defineExpose({ expandAll });
     </div>
 
     <!-- Tree List -->
-    <div class="flex-1 overflow-y-auto p-2 space-y-0.5" @dragend="draggedNodeId = null">
+    <div ref="treeScrollRef" class="flex-1 overflow-y-auto p-2 space-y-0.5">
       <div
         v-if="visibleTree.length === 0"
         class="flex flex-col items-center justify-center py-14 text-center text-xs text-slate-400"
@@ -326,23 +670,55 @@ defineExpose({ expandAll });
         :expanded-ids="expandedIds"
         :select-mode="selectMode"
         :checked-ids="checkedIds"
-        :dragged-node-id="draggedNodeId"
-        @select="emit('select', $event)"
+        :pressing-node-id="pressingNodeId"
+        :dragged-node-id="dragState.active ? dragState.sourceId : null"
+        :drop-target-node-id="dropTargetNodeId"
+        :drop-target-position="dropTargetPosition"
+        @select="handleSelectNode"
         @toggle-expand="toggleExpand"
         @toggle-check="toggleCheck"
         @add-child="openCreateModal"
         @edit-node="openEditModal"
         @duplicate-node="handleDuplicate"
         @delete-node="handleDelete"
-        @drag-start="draggedNodeId = $event"
-        @drop-node="handleDrop"
+        @row-pointer-down="handleRowPointerDown"
       />
+
+      <!-- Root-level drop target hint at list bottom -->
+      <div
+        v-if="dragState.active && visibleTree.length > 0"
+        class="mt-2 rounded-md border border-dashed px-2.5 py-2 text-center text-[11px] transition-colors"
+        :class="
+          dropTarget?.type === 'root-end'
+            ? 'border-blue-500 bg-blue-50 font-medium text-blue-700'
+            : 'border-slate-200 text-slate-400'
+        "
+      >
+        {{ dropTarget?.type === 'root-end' ? '松手移至根目录末尾' : '拖到此处可移至根目录末尾' }}
+      </div>
     </div>
 
     <!-- Footer Hint -->
     <div class="border-t border-slate-100 px-3 py-2 text-[11px] text-slate-400">
-      支持拖拽排序或拖入其他章节成为子标题
+      长按章节可拖拽排序，或拖入其他章节成为子标题
     </div>
+
+    <!-- Floating Drag Ghost -->
+    <Teleport to="body">
+      <div
+        v-if="dragState.active"
+        class="pointer-events-none fixed z-[60] max-w-xs rounded-lg border border-blue-200 bg-white/95 px-3 py-2 shadow-xl backdrop-blur-xs"
+        :style="{ left: `${dragState.pointerX + 14}px`, top: `${dragState.pointerY + 14}px` }"
+      >
+        <div class="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+          <GripVertical class="h-3.5 w-3.5 shrink-0 text-blue-600" />
+          <span class="truncate">{{ dragState.sourceTitle }}</span>
+        </div>
+        <div class="mt-1 truncate text-[11px] text-blue-600">
+          {{ dragHintText }}
+        </div>
+      </div>
+    </Teleport>
 
     <!-- Create / Edit Node Modal -->
     <div

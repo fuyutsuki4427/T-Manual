@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed } from 'vue';
 import {
   AlertTriangle,
   CheckSquare,
@@ -23,7 +23,10 @@ const props = defineProps<{
   expandedIds: Set<number>;
   selectMode: boolean;
   checkedIds: Set<number>;
+  pressingNodeId: number | null;
   draggedNodeId: number | null;
+  dropTargetNodeId: number | null;
+  dropTargetPosition: 'before' | 'inside' | 'after' | null;
 }>();
 
 const emit = defineEmits<{
@@ -34,87 +37,65 @@ const emit = defineEmits<{
   (e: 'edit-node', node: TreeNode): void;
   (e: 'duplicate-node', node: TreeNode): void;
   (e: 'delete-node', node: TreeNode): void;
-  (e: 'drag-start', id: number): void;
-  (e: 'drop-node', payload: { sourceId: number; targetNode: TreeNode; position: 'before' | 'inside' | 'after' }): void;
+  (e: 'row-pointer-down', payload: { node: TreeNode; event: PointerEvent }): void;
 }>();
-
-const dropPosition = ref<'before' | 'inside' | 'after' | null>(null);
 
 const isExpanded = computed(() => props.expandedIds.has(props.node.id));
 const isSelected = computed(() => props.selectedNodeId === props.node.id);
 const isChecked = computed(() => props.checkedIds.has(props.node.id));
 const hasChildren = computed(() => props.node.children.length > 0);
+const isPressing = computed(
+  () => props.pressingNodeId === props.node.id && props.draggedNodeId !== props.node.id
+);
+const isDragged = computed(() => props.draggedNodeId === props.node.id);
+const activeDropPos = computed(() =>
+  props.dropTargetNodeId === props.node.id ? props.dropTargetPosition : null
+);
 
-function onDragStart(e: DragEvent) {
-  e.stopPropagation();
-  if (e.dataTransfer) {
-    e.dataTransfer.effectAllowed = 'move';
-    e.dataTransfer.setData('text/plain', String(props.node.id));
-  }
-  emit('drag-start', props.node.id);
-}
-
-function onDragOver(e: DragEvent) {
-  if (props.draggedNodeId === null || props.draggedNodeId === props.node.id) return;
-  e.preventDefault();
-  e.stopPropagation();
-  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-  const y = e.clientY - rect.top;
-  if (y < rect.height * 0.28) {
-    dropPosition.value = 'before';
-  } else if (y > rect.height * 0.72) {
-    dropPosition.value = 'after';
-  } else {
-    dropPosition.value = 'inside';
-  }
-}
-
-function onDragLeave() {
-  dropPosition.value = null;
-}
-
-function onDrop(e: DragEvent) {
-  e.preventDefault();
-  e.stopPropagation();
-  const pos = dropPosition.value ?? 'inside';
-  dropPosition.value = null;
-  if (props.draggedNodeId !== null && props.draggedNodeId !== props.node.id) {
-    emit('drop-node', {
-      sourceId: props.draggedNodeId,
-      targetNode: props.node,
-      position: pos,
-    });
-  }
+function onRowPointerDown(e: PointerEvent) {
+  if (e.button !== 0) return;
+  const target = e.target as HTMLElement | null;
+  if (target?.closest('button, input')) return;
+  emit('row-pointer-down', { node: props.node, event: e });
 }
 </script>
 
 <template>
   <div>
     <div
-      class="group relative flex items-center gap-1.5 rounded-md px-2 py-1.5 text-sm transition-colors cursor-pointer select-none"
+      :data-tree-row-id="node.id"
+      class="group relative flex items-center gap-1.5 rounded-md px-2 py-1.5 text-sm transition-colors select-none"
       :class="[
-        isSelected
-          ? 'bg-blue-50 text-blue-900 font-medium ring-1 ring-blue-200'
-          : 'text-slate-700 hover:bg-slate-100',
-        dropPosition === 'inside' ? 'ring-2 ring-blue-500 bg-blue-50/70' : '',
+        draggedNodeId !== null ? 'cursor-grabbing' : 'cursor-pointer',
+        isDragged
+          ? 'opacity-45 bg-blue-50/50 text-blue-800 ring-1 ring-dashed ring-blue-400'
+          : activeDropPos === 'inside'
+            ? 'bg-blue-50/90 text-blue-900 ring-2 ring-blue-500'
+            : isPressing
+              ? 'bg-blue-50/70 text-blue-900 ring-1 ring-blue-300'
+              : isSelected
+                ? 'bg-blue-50 text-blue-900 font-medium ring-1 ring-blue-200'
+                : 'text-slate-700 hover:bg-slate-100',
       ]"
       :style="{ paddingLeft: `${depth * 16 + 8}px` }"
-      draggable="true"
+      @pointerdown="onRowPointerDown"
       @click="emit('select', node.id)"
-      @dragstart="onDragStart"
-      @dragover="onDragOver"
-      @dragleave="onDragLeave"
-      @drop="onDrop"
     >
       <!-- Drop indicator lines -->
       <div
-        v-if="dropPosition === 'before'"
-        class="pointer-events-none absolute left-2 right-2 top-0 h-0.5 bg-blue-600 rounded"
-      />
+        v-if="activeDropPos === 'before'"
+        class="pointer-events-none absolute left-2 right-2 -top-0.5 z-10 flex items-center"
+      >
+        <span class="h-2 w-2 -ml-1 rounded-full bg-blue-600 shadow-xs" />
+        <span class="h-0.5 flex-1 rounded bg-blue-600" />
+      </div>
       <div
-        v-if="dropPosition === 'after'"
-        class="pointer-events-none absolute left-2 right-2 bottom-0 h-0.5 bg-blue-600 rounded"
-      />
+        v-if="activeDropPos === 'after'"
+        class="pointer-events-none absolute left-2 right-2 -bottom-0.5 z-10 flex items-center"
+      >
+        <span class="h-2 w-2 -ml-1 rounded-full bg-blue-600 shadow-xs" />
+        <span class="h-0.5 flex-1 rounded bg-blue-600" />
+      </div>
 
       <!-- Expand / Collapse -->
       <button
@@ -181,8 +162,9 @@ function onDrop(e: DragEvent) {
         </div>
       </div>
 
-      <!-- Hover actions -->
+      <!-- Hover actions (hidden while dragging) -->
       <div
+        v-if="draggedNodeId === null"
         class="hidden shrink-0 items-center gap-0.5 rounded bg-white/90 px-1 py-0.5 shadow-sm ring-1 ring-slate-200/80 group-hover:flex"
         @click.stop
       >
@@ -232,7 +214,10 @@ function onDrop(e: DragEvent) {
         :expanded-ids="expandedIds"
         :select-mode="selectMode"
         :checked-ids="checkedIds"
+        :pressing-node-id="pressingNodeId"
         :dragged-node-id="draggedNodeId"
+        :drop-target-node-id="dropTargetNodeId"
+        :drop-target-position="dropTargetPosition"
         @select="emit('select', $event)"
         @toggle-expand="emit('toggle-expand', $event)"
         @toggle-check="emit('toggle-check', $event)"
@@ -240,8 +225,7 @@ function onDrop(e: DragEvent) {
         @edit-node="emit('edit-node', $event)"
         @duplicate-node="emit('duplicate-node', $event)"
         @delete-node="emit('delete-node', $event)"
-        @drag-start="emit('drag-start', $event)"
-        @drop-node="emit('drop-node', $event)"
+        @row-pointer-down="emit('row-pointer-down', $event)"
       />
     </div>
   </div>

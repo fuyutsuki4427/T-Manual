@@ -31,6 +31,7 @@ import VariablePanel from './components/VariablePanel.vue';
 import CopyQueueDrawer from './components/CopyQueueDrawer.vue';
 import PresetManagerModal from './components/PresetManagerModal.vue';
 import BackupModal from './components/BackupModal.vue';
+import ConfirmModal from './components/ConfirmModal.vue';
 
 const appInfo = ref<AppInfo | null>(null);
 const nodes = ref<NodeSummary[]>([]);
@@ -55,6 +56,61 @@ const backupModalOpen = ref(false);
 const queueOpen = ref(false);
 const copyQueue = ref<CopyQueueItem[]>([]);
 const queueIndex = ref(0);
+
+// In-app confirmation modal (avoids Tauri dialog plugin async window.confirm bug)
+const confirmState = reactive({
+  open: false,
+  title: '',
+  message: '',
+  confirmText: '确认',
+  cancelText: '取消',
+  danger: true,
+});
+let confirmResolver: ((result: boolean) => void) | null = null;
+
+function askConfirm(opts: {
+  title: string;
+  message: string;
+  confirmText?: string;
+  cancelText?: string;
+  danger?: boolean;
+}): Promise<boolean> {
+  if (confirmResolver) {
+    confirmResolver(false);
+    confirmResolver = null;
+  }
+  confirmState.title = opts.title;
+  confirmState.message = opts.message;
+  confirmState.confirmText = opts.confirmText ?? '确认';
+  confirmState.cancelText = opts.cancelText ?? '取消';
+  confirmState.danger = opts.danger ?? true;
+  confirmState.open = true;
+  return new Promise((resolve) => {
+    confirmResolver = resolve;
+  });
+}
+
+function resolveConfirm(result: boolean) {
+  confirmState.open = false;
+  const resolver = confirmResolver;
+  confirmResolver = null;
+  resolver?.(result);
+}
+
+function countDescendants(nodeId: number): number {
+  const seen = new Set<number>([nodeId]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const n of nodes.value) {
+      if (n.parentId !== null && seen.has(n.parentId) && !seen.has(n.id)) {
+        seen.add(n.id);
+        changed = true;
+      }
+    }
+  }
+  return seen.size - 1;
+}
 
 // Toast notifications
 interface ToastItem {
@@ -219,6 +275,18 @@ async function handleDuplicateNode(id: number, includeChildren: boolean) {
 }
 
 async function handleDeleteNode(id: number) {
+  const target = nodes.value.find((n) => n.id === id);
+  if (!target) return;
+  const descendantCount = countDescendants(id);
+  const extra = descendantCount > 0 ? `及其下全部 ${descendantCount} 个子章节` : '';
+  const confirmed = await askConfirm({
+    title: '删除章节',
+    message: `确定要删除章节「${target.title}」${extra}吗？\n删除后将一并清除关联的说明书片段与变量绑定，此操作不可撤销。`,
+    confirmText: '确认删除',
+    danger: true,
+  });
+  if (!confirmed) return;
+
   try {
     await api.deleteNode(id);
     if (selectedNodeId.value === id) selectedNodeId.value = null;
@@ -272,7 +340,13 @@ async function handleCopyRaw() {
 
 async function handleDeleteFragment() {
   if (selectedNodeId.value === null) return;
-  if (!window.confirm('确定清空此节点的说明书片段及其变量绑定吗？')) return;
+  const confirmed = await askConfirm({
+    title: '清空说明书片段',
+    message: '确定清空此节点的说明书片段及其全部变量绑定吗？此操作不可撤销。',
+    confirmText: '确认清空',
+    danger: true,
+  });
+  if (!confirmed) return;
   try {
     await api.deleteFragment(selectedNodeId.value);
     currentFragment.value = null;
@@ -522,7 +596,14 @@ async function handleSavePresetValues(presetId: number, values: Record<string, s
 }
 
 async function handleDeletePreset(id: number) {
-  if (!window.confirm('确定删除此机型方案吗？')) return;
+  const preset = presets.value.find((p) => p.id === id);
+  const confirmed = await askConfirm({
+    title: '删除机型方案',
+    message: `确定删除机型方案${preset ? `「${preset.name}」` : ''}吗？此操作不可撤销。`,
+    confirmText: '确认删除',
+    danger: true,
+  });
+  if (!confirmed) return;
   try {
     await api.deletePreset(id);
     await refreshGlobalState();
@@ -544,7 +625,14 @@ async function handleUpsertVariable(input: UpsertVariableInput) {
 }
 
 async function handleDeleteVariable(id: number) {
-  if (!window.confirm('确定删除此变量及其在所有片段中的绑定吗？')) return;
+  const variable = variables.value.find((v) => v.id === id);
+  const confirmed = await askConfirm({
+    title: '删除变量定义',
+    message: `确定删除变量${variable ? `「${variable.label}」` : ''}及其在所有片段中的绑定吗？此操作不可撤销。`,
+    confirmText: '确认删除',
+    danger: true,
+  });
+  if (!confirmed) return;
   try {
     await api.deleteVariable(id);
     await refreshGlobalState();
@@ -575,9 +663,13 @@ async function handleImportZip() {
   try {
     const path = await api.pickBackupOpenPath();
     if (!path) return;
-    if (!window.confirm('导入将覆盖当前模板库数据（系统会自动保留原 .bak 备份），确认继续吗？')) {
-      return;
-    }
+    const confirmed = await askConfirm({
+      title: '确认导入备份',
+      message: '导入将覆盖当前模板库数据（系统会自动保留原 .bak 备份），确认继续吗？',
+      confirmText: '确认导入',
+      danger: true,
+    });
+    if (!confirmed) return;
     loading.value = true;
     await api.importBackupZip(path);
     clearOverrides();
@@ -754,6 +846,17 @@ onMounted(async () => {
       @close="backupModalOpen = false"
       @export-zip="handleExportZip"
       @import-zip="handleImportZip"
+    />
+
+    <ConfirmModal
+      :open="confirmState.open"
+      :title="confirmState.title"
+      :message="confirmState.message"
+      :confirm-text="confirmState.confirmText"
+      :cancel-text="confirmState.cancelText"
+      :danger="confirmState.danger"
+      @confirm="resolveConfirm(true)"
+      @cancel="resolveConfirm(false)"
     />
 
     <!-- Toast Stack -->
