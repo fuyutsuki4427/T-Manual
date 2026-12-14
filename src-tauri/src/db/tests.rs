@@ -107,6 +107,55 @@ fn recapture_flags_exact_binding_until_explicit_rebind_and_preset_precedence() {
 }
 
 #[test]
+fn opening_and_restoring_refreshes_recoverable_fragment_metadata() {
+    let dir = TestDir::new();
+    let path = dir.path().join("tmanual.db");
+    let backup = dir.path().join("legacy.zip");
+    let db = Database::open(&path).unwrap();
+    let node = create(&db, None, "Legacy fragment");
+    let malformed = create(&db, None, "Malformed fragment");
+    let raw = br"{\rtf1 A\'00100}";
+    let capture = db.save_fragment(node.id, raw, None, vec![], vec![]).unwrap();
+    let fragment = capture.fragment;
+    let malformed_raw = br"{\rtf1 missing root close";
+    db.save_fragment(malformed.id, malformed_raw, None, vec![], vec![]).unwrap();
+    db.connection().unwrap().execute(
+        "UPDATE fragments SET rtf_meta_json = ?1, plain_text = 'old text', parser_version = 0",
+        [r#"{"editable":false}"#],
+    ).unwrap();
+    db.export_backup_zip(&backup).unwrap();
+    drop(db);
+
+    let check_metadata = |db: &Database| {
+        let conn = db.connection().unwrap();
+        let (meta, plain_text, version, stored_raw, hash, updated_at): (RtfMeta, String, i64, Vec<u8>, String, String) =
+            conn.query_row(
+                "SELECT rtf_meta_json, plain_text, parser_version, raw_rtf, content_hash, updated_at
+                 FROM fragments WHERE id = ?1",
+                [fragment.id],
+                |row| Ok((json_column(row, 0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            ).unwrap();
+        assert!(meta.editable);
+        assert!(meta.parse_warnings.is_empty());
+        assert_eq!(plain_text, "A100");
+        assert_eq!(version, PARSER_VERSION);
+        assert_eq!(stored_raw, raw);
+        assert_eq!(hash, fragment.content_hash);
+        assert_eq!(updated_at, fragment.updated_at);
+        let broken_version: i64 = conn.query_row(
+            "SELECT parser_version FROM fragments WHERE node_id = ?1",
+            [malformed.id],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(broken_version, 0);
+    };
+    let mut reopened = Database::open(&path).unwrap();
+    check_metadata(&reopened);
+    reopened.import_backup_zip(&backup).unwrap();
+    check_metadata(&reopened);
+}
+
+#[test]
 fn backup_restores_snapshot_keeps_previous_database_and_rejects_invalid_payload() {
     let dir = TestDir::new();
     let path = dir.path().join("tmanual.db");

@@ -118,6 +118,7 @@ impl Database {
                 error.into()
             }
         })?;
+        fragments::refresh_non_editable_metadata(&conn)?;
         Ok(Self { conn: Some(conn), path: path.to_owned() })
     }
 

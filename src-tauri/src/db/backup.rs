@@ -190,7 +190,12 @@ impl Database {
             ))?);
             return Err(error.into());
         }
-        match open_existing(&self.path) {
+        let restored = (|| -> Result<Connection> {
+            let conn = open_existing(&self.path)?;
+            fragments::refresh_non_editable_metadata(&conn)?;
+            Ok(conn)
+        })();
+        match restored {
             Ok(conn) => self.conn = Some(conn),
             Err(error) => {
                 let restored = (|| -> Result<Connection> {

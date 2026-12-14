@@ -32,9 +32,52 @@ fn replacement_preserves_binary_and_structure_byte_for_byte() {
     let mut clipboard = [raw.as_slice(), &[0, 0, 0]].concat();
     trim_clipboard_padding(&mut clipboard);
     assert_eq!(clipboard, raw);
-    let mut truncated = b"{\\rtf1{\\pict\\bin3 X}\0".to_vec();
-    trim_clipboard_padding(&mut truncated);
-    assert!(truncated.ends_with(&[b'}', 0]));
+}
+
+#[test]
+fn clipboard_padding_stops_at_the_root_terminator() {
+    for (input, expected) in [
+        (b"{\\rtf1 ok}\0\xAB\xCD" as &[u8], br"{\rtf1 ok}" as &[u8]),
+        (b"{\\rtf1 ok}\r\n \0\xAB", b"{\\rtf1 ok}\r\n "),
+        (b"{\\rtf1{\\pict\\bin3 X}\0", b"{\\rtf1{\\pict\\bin3 X}\0"),
+        (b"{\\rtf1 ok}extra", b"{\\rtf1 ok}extra"),
+        (b"{\\rtf1 ok}extra\0", b"{\\rtf1 ok}extra\0"),
+    ] {
+        let mut clipboard = input.to_vec();
+        trim_clipboard_padding(&mut clipboard);
+        assert_eq!(clipboard, expected);
+    }
+    assert!(parse(b"{\\rtf1 ok}\0 \0\r\n").meta.editable);
+    for raw in [b"{\\rtf1 ok}extra" as &[u8], b"{\\rtf1 ok}\0extra"] {
+        let parsed = parse(raw);
+        assert!(!parsed.meta.editable);
+        assert_eq!(parsed.meta.parse_warnings, ["Unexpected bytes after the RTF root group"]);
+    }
+}
+
+#[test]
+fn hex_nuls_are_invisible_and_preserved_in_body_shape_and_metadata() {
+    let raw = br"{\rtf1 A\'00100{\shp{\*\shpinst{\sp{\sn wzName}{\sv Picture 1\'00}}{\shptxt A\'00100}}}}";
+    let parsed = parse(raw);
+    assert!(parsed.meta.editable);
+    assert!(parsed.meta.parse_warnings.is_empty());
+    assert_eq!(parsed.plain_text(), "A100\nA100");
+    let rendered = replacer::render(raw, &parsed, "hash", &[global(1, "A100")], &values(&[(1, "Z")]), true);
+    let (actual, result) = rendered.into_copy(false).unwrap();
+    assert_eq!((result.replaced_count, result.shape_replaced_count), (2, 1));
+    assert_eq!(actual, br"{\rtf1 {\uc1 Z}\'00{\shp{\*\shpinst{\sp{\sn wzName}{\sv Picture 1\'00}}{\shptxt {\uc1 Z}\'00}}}}");
+}
+
+#[test]
+fn raw_nuls_are_invisible_and_preserved_in_body_and_excluded_groups() {
+    let raw = b"{\\rtf1{\\*\\datastore hidden\0data}{\\*\\'00 hidden}{\\*\0 hidden}A\x00100}";
+    let parsed = parse(raw);
+    assert!(parsed.meta.editable);
+    assert!(parsed.meta.parse_warnings.is_empty());
+    assert_eq!(parsed.plain_text(), "A100");
+    let rendered = replacer::render(raw, &parsed, "hash", &[global(1, "A100")], &values(&[(1, "Z")]), true);
+    let (actual, _) = rendered.into_copy(false).unwrap();
+    assert_eq!(actual, b"{\\rtf1{\\*\\datastore hidden\0data}{\\*\\'00 hidden}{\\*\0 hidden}{\\uc1 Z}\0}");
 }
 
 #[test]
@@ -114,11 +157,34 @@ fn code_pages_fallbacks_and_surrogate_pairs_round_trip() {
 }
 
 #[test]
+fn wps_code_page_zero_and_unsigned_unicode_keep_fragments_editable() {
+    let raw = b"{\\rtf1\\ansicpg0 \\'bb\\'fa\\uc2\\u22411\0\\'00\\uc1\\u40000?\\u55357?\\u56832?}";
+    let parsed = parse(raw);
+    assert!(parsed.meta.editable);
+    assert!(parsed.meta.parse_warnings.is_empty());
+    assert_eq!(parsed.meta.ansi_code_page, 936);
+    assert_eq!(parsed.plain_text(), "\u{673a}\u{578b}\u{9c40}\u{1f600}");
+}
+
+#[test]
+fn invalid_ansi_byte_warns_but_allows_replacements_elsewhere() {
+    let raw = br"{\rtf1\ansicpg936 \'b0 A100}";
+    let parsed = parse(raw);
+    assert!(parsed.meta.editable);
+    assert_eq!(parsed.plain_text(), "\u{fffd} A100");
+    assert_eq!(parsed.meta.parse_warnings, ["Invalid character sequence for the RTF ANSI code page"]);
+    let rendered = replacer::render(raw, &parsed, "hash", &[global(1, "A100")], &values(&[(1, "Z")]), true);
+    let (actual, _) = rendered.into_copy(false).unwrap();
+    assert_eq!(actual, br"{\rtf1\ansicpg936 \'b0 {\uc1 Z}}");
+}
+
+#[test]
 fn malformed_rtf_cannot_be_rendered_and_unresolved_copy_requires_override() {
     for raw in [
         b"" as &[u8], br"{\rtf1 missing", br"{\rtf1 excess}}",
         br"{\rtf1{\pict\bin18446744073709551616 q}}", br"{\rtf1\uc-1 X}",
-        br"{\rtf1\u-10179?}", br"{\rtf1\'zz}",
+        br"{\rtf1\u-10179?}", br"{\rtf1\'zz}", br"{\rtf1\",
+        br"{\rtf1\u-32769?}", br"{\rtf1\u65536?}",
     ] {
         assert!(!parse(raw).meta.editable, "{raw:?}");
     }

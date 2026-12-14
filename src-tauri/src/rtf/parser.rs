@@ -111,7 +111,8 @@ enum Token<'a> {
     Close,
     Word(&'a [u8], Option<i64>, bool),
     Symbol(u8),
-    Byte(u8),
+    HexByte(u8),
+    RawByte(u8),
     Ignored,
 }
 
@@ -122,13 +123,13 @@ fn token(bytes: &[u8], start: usize) -> Result<(Token<'_>, usize), &'static str>
         b'}' => return Ok((Token::Close, next)),
         b'\r' | b'\n' => return Ok((Token::Ignored, next)),
         b'\\' => *bytes.get(next).ok_or("Incomplete control sequence")?,
-        byte => return Ok((Token::Byte(byte), next)),
+        byte => return Ok((Token::RawByte(byte), next)),
     };
     if symbol == b'\'' {
         let digits = bytes.get(next + 1..next + 3).ok_or("Incomplete hexadecimal escape")?;
         let high = (digits[0] as char).to_digit(16).ok_or("Invalid hexadecimal escape")?;
         let low = (digits[1] as char).to_digit(16).ok_or("Invalid hexadecimal escape")?;
-        return Ok((Token::Byte((high * 16 + low) as u8), next + 3));
+        return Ok((Token::HexByte((high * 16 + low) as u8), next + 3));
     }
     if !symbol.is_ascii_alphabetic() {
         let mut end = next + 1;
@@ -351,7 +352,7 @@ impl<'a> Parser<'a> {
                 }
                 offset += length;
             } else {
-                self.malformed("Invalid character sequence for the RTF ANSI code page");
+                self.warn("Invalid character sequence for the RTF ANSI code page");
                 self.emit(self.atom(char::REPLACEMENT_CHARACTER, span.clone()));
                 offset += 1;
             }
@@ -419,18 +420,18 @@ impl<'a> Parser<'a> {
                 self.segment_index((SegmentKind::ShapeText, span.start), span.end);
                 return;
             }
-            b"ansicpg" => {
-                if let Some(page) = number.and_then(|n| u32::try_from(n).ok()) {
+            b"ansicpg" => match number.and_then(|n| u32::try_from(n).ok()) {
+                Some(0) => {}
+                Some(page) => {
                     self.parsed.meta.ansi_code_page = page;
                     if let Some(encoding) = encoding(page) {
                         self.group.encoding = encoding;
                     } else {
                         self.malformed("Unsupported RTF ANSI code page");
                     }
-                } else {
-                    self.malformed("Invalid RTF ANSI code page");
                 }
-            }
+                None => self.malformed("Invalid RTF ANSI code page"),
+            },
             b"mac" | b"pc" | b"pca" => {
                 let page = match word { b"mac" => 10000, _ => 866 };
                 self.parsed.meta.ansi_code_page = page;
@@ -441,15 +442,17 @@ impl<'a> Parser<'a> {
                 None => self.malformed("Invalid Unicode fallback length"),
             },
             _ if self.group.shape_metadata => return,
-            b"u" => match number.and_then(|n| i16::try_from(n).ok()) {
+            b"u" => match number.and_then(|n| {
+                i16::try_from(n).map(|v| v as u16).or_else(|_| u16::try_from(n)).ok()
+            }) {
                 Some(unit) => {
-                    self.parsed_unit = Some((unit as u16, self.atom(char::REPLACEMENT_CHARACTER, span)));
+                    self.parsed_unit = Some((unit, self.atom(char::REPLACEMENT_CHARACTER, span)));
                     self.fallback = self.group.uc;
                     if self.fallback == 0 {
                         self.finish_unit();
                     }
                 }
-                None => self.malformed("Invalid signed UTF-16 code unit"),
+                None => self.malformed("Invalid UTF-16 code unit"),
             },
             b"trowd" => {
                 self.parsed.meta.has_tables = true;
@@ -526,7 +529,7 @@ impl<'a> Parser<'a> {
         let mut closed = false;
         while offset < self.raw.len() {
             if closed {
-                if self.raw[offset..].iter().any(|byte| !byte.is_ascii_whitespace()) {
+                if self.raw[offset..].iter().any(|&byte| byte != 0 && !byte.is_ascii_whitespace()) {
                     self.malformed("Unexpected bytes after the RTF root group");
                 }
                 break;
@@ -558,7 +561,7 @@ impl<'a> Parser<'a> {
                 }
                 self.finish_unit();
             }
-            if !matches!(token, Token::Byte(_)) {
+            if !matches!(token, Token::HexByte(_) | Token::RawByte(_)) {
                 self.flush_ansi();
             }
             match token {
@@ -605,8 +608,13 @@ impl<'a> Parser<'a> {
                         self.emit(self.atom(ch, span));
                     }
                 }
-                Token::Byte(0) => self.malformed("NUL outside a binary RTF span"),
-                Token::Byte(byte) if self.group.kind().is_some() => {
+                Token::HexByte(0) | Token::RawByte(0) => {
+                    self.flush_ansi();
+                    if self.group.starred {
+                        self.group.excluded = true;
+                    }
+                }
+                Token::HexByte(byte) | Token::RawByte(byte) if self.group.kind().is_some() => {
                     if self.group.starred {
                         self.group.excluded = true;
                     } else {
@@ -632,25 +640,22 @@ pub fn parse(raw: &[u8]) -> ParsedRtf {
 
 #[cfg(any(windows, test))]
 pub fn trim_clipboard_padding(bytes: &mut Vec<u8>) {
-    let Some(last) = bytes.iter().rposition(|&byte| byte != 0) else { return };
-    let end = last + 1;
-    if end == bytes.len() {
-        return;
-    }
     let mut offset = bytes.iter().position(|byte| !byte.is_ascii_whitespace()).unwrap_or(0);
     if bytes.get(offset) != Some(&b'{') {
         return;
     }
     let mut depth = 0usize;
-    while offset < end {
+    while offset < bytes.len() {
         let Ok((token, next)) = token(bytes, offset) else { return };
         match token {
             Token::Open => depth += 1,
             Token::Close => {
                 depth -= 1;
                 if depth == 0 {
-                    if next <= end && bytes[next..end].iter().all(u8::is_ascii_whitespace) {
-                        bytes.truncate(end);
+                    let after_ws = next + bytes[next..].iter()
+                        .take_while(|byte| byte.is_ascii_whitespace()).count();
+                    if bytes.get(after_ws) == Some(&0) {
+                        bytes.truncate(after_ws);
                     }
                     return;
                 }

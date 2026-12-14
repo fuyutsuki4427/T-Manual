@@ -18,6 +18,30 @@ struct Fragment {
 const FRAGMENT_SELECT: &str =
     "SELECT id, node_id, raw_rtf, content_hash, parser_version, preview_html, updated_at FROM fragments";
 
+pub(super) fn refresh_non_editable_metadata(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let ids = collect(&tx,
+        "SELECT id FROM fragments WHERE json_extract(rtf_meta_json, '$.editable') IS NOT 1",
+        [], |row| row.get::<_, i64>(0),
+    )?;
+    let mut read = tx.prepare("SELECT raw_rtf FROM fragments WHERE id = ?1")?;
+    let mut update = tx.prepare(
+        "UPDATE fragments SET rtf_meta_json = ?2, plain_text = ?3, parser_version = ?4 WHERE id = ?1",
+    )?;
+    for id in ids {
+        let raw: Vec<u8> = read.query_row([id], |row| row.get(0))?;
+        let parsed = rtf::parse(&raw);
+        if parsed.meta.editable {
+            update.execute(params![id, serde_json::to_string(&parsed.meta)?,
+                parsed.plain_text(), PARSER_VERSION])?;
+        }
+    }
+    drop(read);
+    drop(update);
+    tx.commit()?;
+    Ok(())
+}
+
 fn fragment_row(row: &Row<'_>) -> rusqlite::Result<Fragment> {
     Ok(Fragment {
         id: row.get(0)?, node_id: row.get(1)?, raw: row.get(2)?, content_hash: row.get(3)?,
