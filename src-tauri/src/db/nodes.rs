@@ -2,6 +2,16 @@ use super::*;
 use crate::models::{CreateNodeInput, MoveNodeInput, NodeSummary, UpdateNodeInput};
 use crate::rtf::PARSER_VERSION;
 use rusqlite::params;
+use std::collections::HashSet;
+
+fn normalize_tags(tags: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    tags.iter()
+        .map(|tag| tag.trim())
+        .filter(|tag| !tag.is_empty() && seen.insert(*tag))
+        .map(str::to_owned)
+        .collect()
+}
 
 const NODE_SELECT: &str = "
 SELECT n.id, n.parent_id, n.sort_order, n.title, n.condition_note, n.tags_json,
@@ -56,6 +66,28 @@ fn list_nodes(conn: &Connection) -> Result<Vec<NodeSummary>> {
         [PARSER_VERSION], node_row)?)
 }
 
+fn change_node_tags(
+    conn: &Connection,
+    change: impl Fn(Vec<String>) -> Option<Vec<String>>,
+) -> Result<Vec<NodeSummary>> {
+    let tx = conn.unchecked_transaction()?;
+    let rows = collect(&tx, "SELECT id, tags_json FROM nodes", [], |row| {
+        Ok((row.get::<_, i64>(0)?, json_column::<Vec<String>>(row, 1)?))
+    })?;
+    let timestamp = now();
+    {
+        let mut stmt = tx.prepare("UPDATE nodes SET tags_json = ?1, updated_at = ?2 WHERE id = ?3")?;
+        for (id, tags) in rows {
+            if let Some(tags) = change(tags) {
+                stmt.execute(params![serde_json::to_string(&tags)?, timestamp, id])?;
+            }
+        }
+    }
+    let summaries = list_nodes(&tx)?;
+    tx.commit()?;
+    Ok(summaries)
+}
+
 fn duplicate_one(conn: &Connection, source: i64, parent: Option<i64>, timestamp: &str) -> Result<i64> {
     conn.execute(
         "INSERT INTO nodes(parent_id, sort_order, title, condition_note, tags_json, created_at, updated_at)
@@ -106,7 +138,7 @@ impl Database {
             "INSERT INTO nodes(parent_id, sort_order, title, condition_note, tags_json, created_at, updated_at)
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
             params![input.parent_id, siblings.len() as i64, input.title, input.condition_note.unwrap_or_default(),
-                serde_json::to_string(&input.tags.unwrap_or_default())?, timestamp],
+                serde_json::to_string(&normalize_tags(input.tags.unwrap_or_default()))?, timestamp],
         )?;
         let summary = node(&tx, tx.last_insert_rowid())?;
         tx.commit()?;
@@ -122,11 +154,39 @@ impl Database {
             "UPDATE nodes SET title = coalesce(?2, title), condition_note = coalesce(?3, condition_note),
                     tags_json = coalesce(?4, tags_json), updated_at = ?5 WHERE id = ?1",
             params![input.id, input.title, input.condition_note,
-                input.tags.map(|tags| serde_json::to_string(&tags)).transpose()?, now()],
+                input.tags.map(|tags| serde_json::to_string(&normalize_tags(tags))).transpose()?, now()],
         )?, "Node", input.id)?;
         let summary = node(&tx, input.id)?;
         tx.commit()?;
         Ok(summary)
+    }
+
+    pub fn rename_node_tag(&self, old_tag: &str, new_tag: &str) -> Result<Vec<NodeSummary>> {
+        let old_tag = old_tag.trim();
+        let new_tag = new_tag.trim();
+        ensure_named(old_tag, "Old tag")?;
+        ensure_named(new_tag, "New tag")?;
+        let conn = self.connection()?;
+        if old_tag == new_tag {
+            return list_nodes(conn);
+        }
+        change_node_tags(conn, |tags| {
+            let tags = normalize_tags(tags);
+            let renamed = normalize_tags(tags.iter().map(|tag| {
+                if tag == old_tag { new_tag.to_owned() } else { tag.clone() }
+            }).collect());
+            (renamed != tags).then_some(renamed)
+        })
+    }
+
+    pub fn delete_node_tag(&self, tag: &str) -> Result<Vec<NodeSummary>> {
+        let tag = tag.trim();
+        ensure_named(tag, "Tag")?;
+        change_node_tags(self.connection()?, |mut tags| {
+            let count = tags.len();
+            tags.retain(|stored_tag| stored_tag.trim() != tag);
+            (tags.len() != count).then_some(tags)
+        })
     }
 
     pub fn move_node(&self, input: MoveNodeInput) -> Result<Vec<NodeSummary>> {

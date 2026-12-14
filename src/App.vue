@@ -298,6 +298,32 @@ async function handleDeleteNode(id: number) {
   }
 }
 
+async function handleRenameTag(oldTag: string, newTag: string) {
+  try {
+    nodes.value = await api.renameNodeTag(oldTag, newTag);
+    notify(`标签「${oldTag}」已重命名为「${newTag}」`, 'success');
+  } catch (err) {
+    notify(`重命名标签失败：${formatError(err)}`, 'error');
+  }
+}
+
+async function handleDeleteTag(tag: string) {
+  const confirmed = await askConfirm({
+    title: '删除自定义标签',
+    message: `确定从所有章节中移除标签「${tag}」吗？章节本身及其内容不会被删除。`,
+    confirmText: '确认移除',
+    danger: true,
+  });
+  if (!confirmed) return;
+
+  try {
+    nodes.value = await api.deleteNodeTag(tag);
+    notify(`已移除标签「${tag}」`, 'info');
+  } catch (err) {
+    notify(`移除标签失败：${formatError(err)}`, 'error');
+  }
+}
+
 // ==================== Fragment & Clipboard Actions ====================
 
 async function handleCaptureClipboard() {
@@ -854,6 +880,8 @@ onMounted(async () => {
         @duplicate-node="handleDuplicateNode"
         @delete-node="handleDeleteNode"
         @enqueue-nodes="handleEnqueueNodes"
+        @rename-tag="handleRenameTag"
+        @delete-tag="handleDeleteTag"
       />
 
       <FragmentWorkspace
@@ -873,6 +901,8 @@ onMounted(async () => {
         @complete-rebind="handleCompleteRebind"
         @cancel-rebind="rebindTargetBindingId = null"
         @select-binding="activeBindingId = $event"
+        @manage-tags="treeRef?.openTagEditor($event)"
+        @toggle-tag-filter="treeRef?.toggleTagFilter($event)"
       />
 
       <VariablePanel

@@ -9,12 +9,14 @@ import {
   FileCode2,
   Image as ImageIcon,
   Layers,
+  Plus,
   Sparkles,
   Table2,
   Tag,
   Trash2,
   X,
 } from 'lucide-vue-next';
+import { tagBadgeStyle } from '../utils/tags';
 import type {
   BindingMode,
   BindingScope,
@@ -62,6 +64,8 @@ const emit = defineEmits<{
   }): void;
   (e: 'cancel-rebind'): void;
   (e: 'select-binding', bindingId: number): void;
+  (e: 'manage-tags', nodeId: number): void;
+  (e: 'toggle-tag-filter', tag: string): void;
 }>();
 
 const activeTab = ref<'binding' | 'html'>('binding');
@@ -311,15 +315,27 @@ defineExpose({ scrollToSegment });
                 {{ node.conditionNote }}
               </span>
             </div>
-            <div v-if="node.tags.length > 0" class="mt-1.5 flex flex-wrap items-center gap-1.5">
-              <span
+            <div class="mt-1.5 flex flex-wrap items-center gap-1.5">
+              <button
                 v-for="tag in node.tags"
                 :key="tag"
-                class="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-600"
+                type="button"
+                class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium ring-1 transition-colors"
+                :class="tagBadgeStyle(tag, false)"
+                :title="`点击在左侧按标签「${tag}」筛选`"
+                @click="emit('toggle-tag-filter', tag)"
               >
-                <Tag class="h-2.5 w-2.5 text-slate-400" />
+                <Tag class="h-2.5 w-2.5 opacity-75" />
                 {{ tag }}
-              </span>
+              </button>
+              <button
+                type="button"
+                class="inline-flex items-center gap-0.5 rounded border border-dashed border-slate-300 bg-white px-1.5 py-0.5 text-[11px] text-slate-500 hover:border-blue-400 hover:bg-blue-50 hover:text-blue-600"
+                @click="emit('manage-tags', node.id)"
+              >
+                <Plus class="h-2.5 w-2.5" />
+                {{ node.tags.length > 0 ? '标签' : '添加标签' }}
+              </button>
             </div>
           </div>
 

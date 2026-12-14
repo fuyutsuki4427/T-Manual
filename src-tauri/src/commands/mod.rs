@@ -52,6 +52,16 @@ pub fn update_node(state: State<'_, AppState>, input: UpdateNodeInput) -> Result
 }
 
 #[tauri::command]
+pub fn rename_node_tag(state: State<'_, AppState>, old_tag: String, new_tag: String) -> Result<Vec<NodeSummary>> {
+    state.database()?.rename_node_tag(&old_tag, &new_tag)
+}
+
+#[tauri::command]
+pub fn delete_node_tag(state: State<'_, AppState>, tag: String) -> Result<Vec<NodeSummary>> {
+    state.database()?.delete_node_tag(&tag)
+}
+
+#[tauri::command]
 pub fn move_node(state: State<'_, AppState>, input: MoveNodeInput) -> Result<Vec<NodeSummary>> {
     state.database()?.move_node(input)
 }

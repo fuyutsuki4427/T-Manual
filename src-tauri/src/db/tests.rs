@@ -34,6 +34,19 @@ fn create(db: &Database, parent_id: Option<i64>, title: &str) -> NodeSummary {
     }).unwrap()
 }
 
+fn create_tagged(db: &Database, parent_id: Option<i64>, title: &str, tags: &[&str]) -> NodeSummary {
+    db.create_node(CreateNodeInput {
+        parent_id,
+        title: title.into(),
+        condition_note: None,
+        tags: Some(tags.iter().map(|tag| (*tag).to_owned()).collect()),
+    }).unwrap()
+}
+
+fn chapter_by_id(chapters: &[NodeSummary], id: i64) -> &NodeSummary {
+    chapters.iter().find(|chapter| chapter.id == id).unwrap()
+}
+
 fn variable(db: &Database) -> VariableDefDto {
     db.upsert_variable(UpsertVariableInput {
         id: None, key: "model".into(), label: "机型".into(), default_value: "default".into(),
@@ -67,6 +80,129 @@ fn chapter_crud_reorders_and_rejects_cycles() {
     assert!(duplicates.iter().any(|n| n.parent_id == Some(cloned_child.id) && n.title == grandchild.title));
     db.delete_node(root.id).unwrap();
     assert_eq!(db.list_nodes().unwrap().len(), 4);
+}
+
+#[test]
+fn create_and_update_normalize_root_and_child_tags() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let root = create_tagged(&db, None, "Root", &[" second ", "", "first", "second", "\t"]);
+    let child = create_tagged(&db, Some(root.id), "Child", &[" beta\t", " ", "alpha", " beta"]);
+    assert_eq!(root.tags, ["second", "first"]);
+    assert_eq!(child.tags, ["beta", "alpha"]);
+
+    for (id, tags, expected) in [
+        (root.id, [" zeta ", "\n", "eta", "zeta\t"], ["zeta", "eta"]),
+        (child.id, [" delta ", "  ", "gamma", "delta\n"], ["delta", "gamma"]),
+    ] {
+        let updated = db.update_node(UpdateNodeInput {
+            id,
+            title: None,
+            condition_note: None,
+            tags: Some(tags.map(str::to_owned).to_vec()),
+        }).unwrap();
+        assert_eq!(updated.tags, expected);
+    }
+
+    db.update_node(UpdateNodeInput {
+        id: root.id,
+        title: Some("Updated root".into()),
+        condition_note: None,
+        tags: None,
+    }).unwrap();
+    let chapters = db.list_nodes().unwrap();
+    assert_eq!(chapter_by_id(&chapters, root.id).tags, ["zeta", "eta"]);
+    assert_eq!(chapter_by_id(&chapters, child.id).tags, ["delta", "gamma"]);
+}
+
+#[test]
+fn duplicate_chapter_preserves_root_and_child_tags() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let root = create_tagged(&db, None, "Root", &["root", "shared"]);
+    let child = create_tagged(&db, Some(root.id), "Child", &["shared", "child"]);
+
+    let chapters = db.duplicate_node(root.id, true).unwrap();
+    let root_copy = chapters.iter().find(|chapter| chapter.parent_id.is_none() && chapter.id != root.id).unwrap();
+    let child_copy = chapters.iter().find(|chapter| chapter.parent_id == Some(root_copy.id)).unwrap();
+    assert_ne!(child_copy.id, child.id);
+    assert_eq!(root_copy.tags, root.tags);
+    assert_eq!(child_copy.tags, child.tags);
+}
+
+#[test]
+fn rename_tag_updates_root_and_child_and_merges_existing_tag() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let root = create_tagged(&db, None, "Root", &["old", "keep", "new"]);
+    let child = create_tagged(&db, Some(root.id), "Child", &["child", "old"]);
+    let unrelated = create_tagged(&db, None, "Other", &["oldest", "new"]);
+    let timestamp = "2000-01-01T00:00:00.000Z";
+    db.connection().unwrap().execute("UPDATE nodes SET updated_at = ?1", [timestamp]).unwrap();
+
+    let same = db.rename_node_tag(" old ", "old").unwrap();
+    assert_eq!(chapter_by_id(&same, root.id).tags, root.tags);
+    assert!(same.iter().all(|chapter| chapter.updated_at == timestamp));
+
+    let chapters = db.rename_node_tag(" old ", "\tnew ").unwrap();
+    let renamed_root = chapter_by_id(&chapters, root.id);
+    let renamed_child = chapter_by_id(&chapters, child.id);
+    let untouched = chapter_by_id(&chapters, unrelated.id);
+    assert_eq!(renamed_root.tags, ["new", "keep"]);
+    assert_eq!(renamed_child.tags, ["child", "new"]);
+    assert_eq!(untouched.tags, unrelated.tags);
+    assert_ne!(renamed_root.updated_at, timestamp);
+    assert_ne!(renamed_child.updated_at, timestamp);
+    assert_eq!(untouched.updated_at, timestamp);
+    assert_eq!(db.list_nodes().unwrap()[0].tags, ["new", "keep"]);
+
+    assert_eq!(db.rename_node_tag(" \t", "new").unwrap_err().code, "INVALID_INPUT");
+    assert_eq!(db.rename_node_tag("new", "").unwrap_err().code, "INVALID_INPUT");
+}
+
+#[test]
+fn delete_tag_updates_root_and_child_and_preserves_other_tags() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let root = create_tagged(&db, None, "Root", &["first", "remove", "last"]);
+    let child = create_tagged(&db, Some(root.id), "Child", &["remove"]);
+    let unrelated = create_tagged(&db, None, "Other", &["removed"]);
+    let timestamp = "2000-01-01T00:00:00.000Z";
+    db.connection().unwrap().execute("UPDATE nodes SET updated_at = ?1", [timestamp]).unwrap();
+
+    let chapters = db.delete_node_tag(" remove\t").unwrap();
+    let updated_root = chapter_by_id(&chapters, root.id);
+    let updated_child = chapter_by_id(&chapters, child.id);
+    let untouched = chapter_by_id(&chapters, unrelated.id);
+    assert_eq!(updated_root.tags, ["first", "last"]);
+    assert!(updated_child.tags.is_empty());
+    assert_eq!(untouched.tags, unrelated.tags);
+    assert_ne!(updated_root.updated_at, timestamp);
+    assert_ne!(updated_child.updated_at, timestamp);
+    assert_eq!(untouched.updated_at, timestamp);
+    assert!(chapter_by_id(&db.list_nodes().unwrap(), child.id).tags.is_empty());
+    assert_eq!(db.delete_node_tag(" \t").unwrap_err().code, "INVALID_INPUT");
+}
+
+#[test]
+fn global_tag_edits_handle_legacy_whitespace_without_rewriting_unrelated_tags() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let root = create(&db, None, "Root");
+    let child = create(&db, Some(root.id), "Child");
+    let conn = db.connection().unwrap();
+    conn.execute("UPDATE nodes SET tags_json = ?1 WHERE id = ?2",
+        params![r#"[" old ","keep","new",""]"#, root.id]).unwrap();
+    conn.execute("UPDATE nodes SET tags_json = ?1 WHERE id = ?2",
+        params![r#"[" remove ","other "," remove"]"#, child.id]).unwrap();
+
+    let chapters = db.rename_node_tag("old", "new").unwrap();
+    assert_eq!(chapter_by_id(&chapters, root.id).tags, ["new", "keep"]);
+    assert_eq!(chapter_by_id(&chapters, child.id).tags, [" remove ", "other ", " remove"]);
+
+    let chapters = db.delete_node_tag("remove").unwrap();
+    assert_eq!(chapter_by_id(&chapters, root.id).tags, ["new", "keep"]);
+    assert_eq!(chapter_by_id(&chapters, child.id).tags, ["other "]);
 }
 
 #[test]

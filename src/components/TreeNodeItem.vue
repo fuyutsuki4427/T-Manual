@@ -12,9 +12,11 @@ import {
   Pencil,
   Plus,
   Square,
+  Tag,
   Trash2,
 } from 'lucide-vue-next';
 import type { TreeNode } from '../types/api';
+import { tagBadgeStyle } from '../utils/tags';
 
 const props = defineProps<{
   node: TreeNode;
@@ -23,6 +25,7 @@ const props = defineProps<{
   expandedIds: Set<number>;
   selectMode: boolean;
   checkedIds: Set<number>;
+  activeTags: Set<string>;
   pressingNodeId: number | null;
   draggedNodeId: number | null;
   dropTargetNodeId: number | null;
@@ -34,6 +37,8 @@ const emit = defineEmits<{
   (e: 'toggle-expand', id: number): void;
   (e: 'toggle-check', id: number): void;
   (e: 'add-child', parentId: number): void;
+  (e: 'manage-tags', node: TreeNode): void;
+  (e: 'toggle-tag-filter', tag: string): void;
   (e: 'edit-node', node: TreeNode): void;
   (e: 'duplicate-node', node: TreeNode): void;
   (e: 'delete-node', node: TreeNode): void;
@@ -160,6 +165,22 @@ function onRowPointerDown(e: PointerEvent) {
         >
           {{ node.conditionNote }}
         </div>
+        <div
+          v-if="node.tags.length > 0"
+          class="mt-1 flex flex-wrap items-center gap-1"
+        >
+          <button
+            v-for="tag in node.tags"
+            :key="tag"
+            type="button"
+            class="inline-flex max-w-[118px] items-center rounded px-1.5 py-0.2 text-[10px] font-medium ring-1 transition-colors"
+            :class="tagBadgeStyle(tag, activeTags.has(tag))"
+            :title="activeTags.has(tag) ? `点击取消按「${tag}」筛选` : `点击按标签「${tag}」筛选`"
+            @click.stop="emit('toggle-tag-filter', tag)"
+          >
+            <span class="truncate">{{ tag }}</span>
+          </button>
+        </div>
       </div>
 
       <!-- Hover actions (hidden while dragging) -->
@@ -175,6 +196,14 @@ function onRowPointerDown(e: PointerEvent) {
           @click="emit('add-child', node.id)"
         >
           <Plus class="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          class="rounded p-1 text-slate-500 hover:bg-violet-50 hover:text-violet-600"
+          title="添加 / 管理标签"
+          @click="emit('manage-tags', node)"
+        >
+          <Tag class="h-3 w-3" />
         </button>
         <button
           type="button"
@@ -214,6 +243,7 @@ function onRowPointerDown(e: PointerEvent) {
         :expanded-ids="expandedIds"
         :select-mode="selectMode"
         :checked-ids="checkedIds"
+        :active-tags="activeTags"
         :pressing-node-id="pressingNodeId"
         :dragged-node-id="draggedNodeId"
         :drop-target-node-id="dropTargetNodeId"
@@ -222,6 +252,8 @@ function onRowPointerDown(e: PointerEvent) {
         @toggle-expand="emit('toggle-expand', $event)"
         @toggle-check="emit('toggle-check', $event)"
         @add-child="emit('add-child', $event)"
+        @manage-tags="emit('manage-tags', $event)"
+        @toggle-tag-filter="emit('toggle-tag-filter', $event)"
         @edit-node="emit('edit-node', $event)"
         @duplicate-node="emit('duplicate-node', $event)"
         @delete-node="emit('delete-node', $event)"

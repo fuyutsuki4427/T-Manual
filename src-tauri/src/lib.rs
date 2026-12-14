@@ -22,6 +22,8 @@ pub fn run() {
             commands::list_nodes,
             commands::create_node,
             commands::update_node,
+            commands::rename_node_tag,
+            commands::delete_node_tag,
             commands::move_node,
             commands::duplicate_node,
             commands::delete_node,

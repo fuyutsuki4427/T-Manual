@@ -42,6 +42,10 @@ export const api = {
   duplicateNode: (id: number, includeChildren: boolean) =>
     invoke<NodeSummary[]>('duplicate_node', { id, includeChildren }),
   deleteNode: (id: number) => invoke<void>('delete_node', { id }),
+  renameNodeTag: (oldTag: string, newTag: string) =>
+    invoke<NodeSummary[]>('rename_node_tag', { oldTag, newTag }),
+  deleteNodeTag: (tag: string) =>
+    invoke<NodeSummary[]>('delete_node_tag', { tag }),
 
   // Fragments & Clipboard
   getFragment: (nodeId: number) => invoke<FragmentDetail | null>('get_fragment', { nodeId }),
