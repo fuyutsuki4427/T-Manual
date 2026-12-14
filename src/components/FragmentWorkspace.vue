@@ -17,11 +17,14 @@ import {
   Trash2,
   X,
 } from 'lucide-vue-next';
+import { api, formatError } from '../services/tauri';
 import { tagBadgeStyle } from '../utils/tags';
+import FragmentImageGallery from './FragmentImageGallery.vue';
 import type {
   BindingMode,
   BindingScope,
   FragmentDetail,
+  FragmentImageDto,
   MatchHighlightDto,
   NodeSummary,
   RenderPreviewResult,
@@ -69,11 +72,60 @@ const emit = defineEmits<{
   (e: 'toggle-tag-filter', tag: string): void;
 }>();
 
-const activeTab = ref<'binding' | 'html'>('binding');
+const activeTab = ref<'binding' | 'html' | 'images'>('binding');
 const showRenderedPreview = ref(false);
 const segmentRowEls = new Map<number, HTMLElement>();
 const segmentTextEls = new Map<number, HTMLElement>();
 let pendingSelectionSeg: RtfSegmentDto | null = null;
+
+// Chapter images cache keyed by fragment contentHash (on-demand extraction)
+const chapterImageCache = reactive<Record<string, FragmentImageDto[]>>({});
+const loadingChapterImages = ref(false);
+const chapterImagesError = ref<string | null>(null);
+let imageLoadSeq = 0;
+
+const currentChapterImages = computed<FragmentImageDto[]>(() => {
+  const hash = props.fragment?.contentHash;
+  if (!hash) return [];
+  return chapterImageCache[hash] ?? [];
+});
+
+const hasLoadedCurrentImages = computed(() => {
+  const hash = props.fragment?.contentHash;
+  return Boolean(hash && hash in chapterImageCache);
+});
+
+async function ensureChapterImagesLoaded() {
+  const nodeId = props.node?.id;
+  const frag = props.fragment;
+  if (nodeId === undefined || !frag) return;
+  if (frag.contentHash in chapterImageCache) {
+    chapterImagesError.value = null;
+    return;
+  }
+  const seq = ++imageLoadSeq;
+  loadingChapterImages.value = true;
+  chapterImagesError.value = null;
+  try {
+    const imgs = await api.listFragmentImages(nodeId);
+    if (seq !== imageLoadSeq) return;
+    chapterImageCache[frag.contentHash] = imgs;
+  } catch (err) {
+    if (seq === imageLoadSeq) {
+      chapterImagesError.value = formatError(err);
+    }
+  } finally {
+    if (seq === imageLoadSeq) {
+      loadingChapterImages.value = false;
+    }
+  }
+}
+
+watch([activeTab, () => props.fragment?.contentHash], ([tab]) => {
+  if (tab === 'images') {
+    void ensureChapterImagesLoaded();
+  }
+});
 
 // Selection popover state
 const bindModalOpen = ref(false);
@@ -462,6 +514,31 @@ defineExpose({ scrollToSegment });
               <Eye class="h-3.5 w-3.5 shrink-0" />
               图文视觉预览
             </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors"
+              :class="activeTab === 'images' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'"
+              @click="activeTab = 'images'"
+            >
+              <ImageIcon class="h-3.5 w-3.5 shrink-0" />
+              本章图片
+              <span
+                v-if="hasLoadedCurrentImages"
+                class="rounded-full px-1.5 py-0.1 text-[10px] font-semibold"
+                :class="
+                  activeTab === 'images'
+                    ? 'bg-blue-100 text-blue-700'
+                    : 'bg-slate-200/90 text-slate-600'
+                "
+              >
+                {{ currentChapterImages.length }}
+              </span>
+              <span
+                v-else-if="fragment.rtfMeta.hasPictures"
+                class="h-1.5 w-1.5 rounded-full bg-blue-500"
+                title="该章节包含内嵌图片"
+              />
+            </button>
           </div>
 
           <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
@@ -668,15 +745,15 @@ defineExpose({ scrollToSegment });
         </div>
 
         <!-- Tab 2: Sandboxed Offline HTML Visual Preview -->
-        <div v-else class="mx-auto flex h-full max-w-4xl flex-col gap-3">
+        <div v-else-if="activeTab === 'html'" class="mx-auto flex h-full max-w-4xl flex-col gap-3">
           <div class="rounded-lg border border-blue-100 bg-blue-50/70 px-3.5 py-2 text-xs text-blue-800">
-            此视图为离线 HTML 视觉缓存（已剥离脚本与外链、在无权限沙箱内渲染），仅供核对排版结构；标记变量请切回「标变量视图」。
+            此视图为离线图文预览（已剥离脚本与外链、在无权限沙箱内渲染，并自动从 RTF 原稿回填内嵌图片）；标记变量请切回「标变量视图」。
           </div>
           <div
             v-if="!fragment.previewHtml"
             class="flex flex-1 items-center justify-center rounded-xl border border-slate-200 bg-white p-10 text-xs text-slate-400"
           >
-            此次从 WPS 复制的内容未包含 HTML 预览缓存（不影响原生 RTF 储存与高保真复制）。
+            此次从 WPS 复制的内容未包含 HTML 预览缓存（不影响原生 RTF 储存与高保真复制，可切至「本章图片」查看内嵌图片）。
           </div>
           <iframe
             v-else
@@ -684,6 +761,16 @@ defineExpose({ scrollToSegment });
             :srcdoc="safeHtmlSrcDoc"
             class="min-h-[520px] flex-1 w-full rounded-xl border border-slate-200 bg-white shadow-xs"
             title="离线图文视觉预览"
+          />
+        </div>
+
+        <!-- Tab 3: Chapter Pictures Gallery (Way B) -->
+        <div v-else class="mx-auto max-w-5xl">
+          <FragmentImageGallery
+            :images="currentChapterImages"
+            :loading="loadingChapterImages"
+            :error="chapterImagesError"
+            :chapter-title="node.title"
           />
         </div>
       </div>

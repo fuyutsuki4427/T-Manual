@@ -3,12 +3,15 @@ use crate::db::Database;
 use crate::error::{AppError, Result};
 use crate::html_preview;
 use crate::models::*;
+use crate::rtf::{self, ExtractedPicture};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tauri::{AppHandle, State, WebviewWindow};
 
 pub struct AppState {
     db: Mutex<Database>,
+    pictures: Mutex<VecDeque<(String, Arc<Vec<ExtractedPicture>>)>>,
     data_dir: PathBuf,
     db_path: PathBuf,
 }
@@ -18,11 +21,27 @@ impl AppState {
         let db = Database::portable()?;
         let db_path = db.path.clone();
         let data_dir = db_path.parent().expect("portable database directory").to_owned();
-        Ok(Self { db: Mutex::new(db), data_dir, db_path })
+        Ok(Self { db: Mutex::new(db), pictures: Mutex::new(VecDeque::new()), data_dir, db_path })
     }
 
     fn database(&self) -> Result<MutexGuard<'_, Database>> {
         self.db.lock().map_err(|_| AppError::new("DATABASE_ERROR", "Database lock was poisoned"))
+    }
+
+    fn fragment_pictures(&self, hash: &str, raw: &[u8]) -> Arc<Vec<ExtractedPicture>> {
+        const CACHE_CAPACITY: usize = 16;
+        let Ok(mut cache) = self.pictures.lock() else {
+            return Arc::new(rtf::extract_pictures(raw));
+        };
+        if let Some((_, pictures)) = cache.iter().find(|(key, _)| key == hash) {
+            return Arc::clone(pictures);
+        }
+        let pictures = Arc::new(rtf::extract_pictures(raw));
+        if cache.len() == CACHE_CAPACITY {
+            cache.pop_front();
+        }
+        cache.push_back((hash.to_owned(), Arc::clone(&pictures)));
+        pictures
     }
 }
 
@@ -78,7 +97,16 @@ pub fn delete_node(state: State<'_, AppState>, id: i64) -> Result<()> {
 
 #[tauri::command]
 pub fn get_fragment(state: State<'_, AppState>, node_id: i64) -> Result<Option<FragmentDetail>> {
-    state.database()?.get_fragment(node_id)
+    state.database()?.get_fragment_with_picture_cache(node_id, |hash, raw| state.fragment_pictures(hash, raw))
+}
+
+#[tauri::command]
+pub fn list_fragment_images(state: State<'_, AppState>, node_id: i64) -> Result<Vec<FragmentImageDto>> {
+    let fragment = state.database()?.fragment_rtf_for_images(node_id)?;
+    let Some((hash, raw)) = fragment else {
+        return Ok(Vec::new());
+    };
+    Ok(rtf::to_dto(&state.fragment_pictures(&hash, &raw)))
 }
 
 #[tauri::command]

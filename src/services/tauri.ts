@@ -10,6 +10,7 @@ import type {
   CreateBindingResult,
   CreateNodeInput,
   FragmentDetail,
+  FragmentImageDto,
   ManualAssemblyExportResult,
   ManualAssemblyPreviewResult,
   MatchHighlightDto,
@@ -51,6 +52,8 @@ export const api = {
 
   // Fragments & Clipboard
   getFragment: (nodeId: number) => invoke<FragmentDetail | null>('get_fragment', { nodeId }),
+  listFragmentImages: (nodeId: number) =>
+    invoke<FragmentImageDto[]>('list_fragment_images', { nodeId }),
   captureFragmentFromClipboard: (nodeId: number) =>
     invoke<CaptureResult>('capture_fragment_from_clipboard', { nodeId }),
   deleteFragment: (nodeId: number) => invoke<void>('delete_fragment', { nodeId }),

@@ -772,6 +772,49 @@ fn preview_assets_compress_bmp_and_preserve_png_and_resolved_data_urls() {
 }
 
 #[test]
+fn fragment_detail_backfills_missing_preview_images_from_rtf() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let node = create(&db, None, "RTF picture");
+    assert!(db.fragment_rtf_for_images(node.id).unwrap().is_none());
+    let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jq2kAAAAASUVORK5CYII=").unwrap();
+    let encoded = hex::encode(&png);
+    let raw = format!(r"{{\rtf1{{\*\shppict{{\pict\pngblip {encoded}}}}}}}");
+    let preview = HtmlPreview {
+        html: r#"<img width="456" height="325" align="left">"#.into(),
+        assets: vec![],
+    };
+    db.save_fragment(node.id, raw.as_bytes(), Some(preview), vec![], vec![]).unwrap();
+
+    let detail = db.get_fragment(node.id).unwrap().unwrap();
+    let (content_hash, stored_rtf) = db.fragment_rtf_for_images(node.id).unwrap().unwrap();
+    assert_eq!(detail.content_hash, content_hash);
+    assert_eq!(stored_rtf, raw.as_bytes());
+    let pictures = crate::rtf::extract_pictures(&stored_rtf);
+    let [picture] = pictures.as_slice() else { panic!("expected one picture") };
+    assert_eq!(picture.data, png);
+    let dtos = crate::rtf::to_dto(&pictures);
+    let dto = &dtos[0];
+    assert_eq!(dto.index, 1);
+    assert_eq!(dto.hash, hex::encode(Sha256::digest(&png)));
+    assert_eq!(dto.mime, "image/png");
+    assert_eq!(dto.original_format, "png");
+    assert_eq!(dto.source_kind, "inline");
+    assert_eq!((dto.width, dto.height), (Some(1), Some(1)));
+    assert_eq!(dto.bytes_len, png.len());
+    assert_eq!(dto.data_url, format!("data:image/png;base64,{}", STANDARD.encode(&png)));
+    let html = detail.preview_html.unwrap();
+    assert!(html.contains(&format!(r#"<img src="{}" width="456" height="325" align="left">"#, dto.data_url)), "{html}");
+
+    let cached = db.get_fragment_with_picture_cache(node.id, |hash, raw| {
+        assert_eq!(hash, content_hash);
+        assert_eq!(raw, stored_rtf);
+        std::sync::Arc::new(pictures)
+    }).unwrap().unwrap();
+    assert_eq!(cached.preview_html.as_deref(), Some(html.as_str()));
+}
+
+#[test]
 fn backup_restores_snapshot_keeps_previous_database_and_rejects_invalid_payload() {
     let dir = TestDir::new();
     let path = dir.path().join("tmanual.db");

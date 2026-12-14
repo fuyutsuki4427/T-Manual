@@ -1,10 +1,11 @@
 use super::*;
 use crate::html_preview::{self, HtmlPreview, PreviewAsset};
 use crate::models::*;
-use crate::rtf::{self, replacer, ParsedRtf, PARSER_VERSION};
+use crate::rtf::{self, replacer, ExtractedPicture, ParsedRtf, PARSER_VERSION};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 struct Fragment {
     id: i64,
@@ -126,7 +127,11 @@ fn mark_stale(binding: &mut VariableBindingDto, parsed: &ParsedRtf, hash: &str) 
     binding.stale = binding.stale_reason.is_some();
 }
 
-fn detail(conn: &Connection, fragment: Fragment) -> Result<FragmentDetail> {
+fn detail(
+    conn: &Connection,
+    fragment: Fragment,
+    get_or_extract: impl FnOnce(&str, &[u8]) -> Arc<Vec<ExtractedPicture>>,
+) -> Result<FragmentDetail> {
     let parsed = rtf::parse(&fragment.raw);
     let mut bindings = bindings(conn, fragment.id)?;
     for binding in &mut bindings {
@@ -144,7 +149,13 @@ fn detail(conn: &Connection, fragment: Fragment) -> Result<FragmentDetail> {
         for asset in &mut assets {
             asset.data = storage::decode_asset(std::mem::take(&mut asset.data))?;
         }
-        Some(html_preview::resolve(html, assets))
+        let resolved = html_preview::resolve(html, assets);
+        if html_preview::has_missing_images(&resolved) {
+            let pictures = get_or_extract(&fragment.content_hash, &fragment.raw);
+            Some(html_preview::backfill_missing_images(&resolved, &pictures))
+        } else {
+            Some(resolved)
+        }
     } else {
         None
     };
@@ -229,8 +240,23 @@ pub struct RenderedAssembly {
 
 impl Database {
     pub fn get_fragment(&self, node_id: i64) -> Result<Option<FragmentDetail>> {
+        self.get_fragment_with_picture_cache(node_id, |_, raw| Arc::new(rtf::extract_pictures(raw)))
+    }
+
+    pub fn fragment_rtf_for_images(&self, node_id: i64) -> Result<Option<(String, Vec<u8>)>> {
+        Ok(read_fragment(self.connection()?, "f.node_id", node_id, false)?
+            .map(|fragment| (fragment.content_hash, fragment.raw)))
+    }
+
+    pub fn get_fragment_with_picture_cache(
+        &self,
+        node_id: i64,
+        get_or_extract: impl FnOnce(&str, &[u8]) -> Arc<Vec<ExtractedPicture>>,
+    ) -> Result<Option<FragmentDetail>> {
         let conn = self.connection()?;
-        fragment_for_node(conn, node_id)?.map(|fragment| detail(conn, fragment)).transpose()
+        fragment_for_node(conn, node_id)?
+            .map(|fragment| detail(conn, fragment, get_or_extract))
+            .transpose()
     }
 
     pub fn save_fragment(
@@ -291,7 +317,8 @@ impl Database {
         if overwritten || unused_blobs != 0 || unused_assets != 0 {
             storage::incremental_vacuum(conn)?;
         }
-        let fragment = detail(conn, required_fragment(conn, node_id)?)?;
+        let fragment = self.get_fragment(node_id)?
+            .ok_or_else(|| AppError::new("FRAGMENT_NOT_FOUND", format!("Node {node_id} has no fragment")))?;
         warnings.extend(fragment.rtf_meta.parse_warnings.iter().cloned());
         let stale_bindings_count = fragment.bindings.iter().filter(|binding| binding.stale).count();
         Ok(CaptureResult { fragment, captured_formats, stale_bindings_count, warnings })

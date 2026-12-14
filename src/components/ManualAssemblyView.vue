@@ -31,6 +31,7 @@ import type {
   AssemblyChapterPreviewDto,
   AssemblyVariableUsageDto,
   FragmentDetail,
+  FragmentImageDto,
   ManualAssemblyPreviewResult,
   NodeSummary,
   PresetDto,
@@ -40,6 +41,7 @@ import type {
 } from '../types/api';
 import { tagBadgeStyle } from '../utils/tags';
 import AssemblyTreeBranch from './AssemblyTreeBranch.vue';
+import FragmentImageGallery from './FragmentImageGallery.vue';
 
 const LAST_SELECTION_STORAGE_KEY = 't-manual:assembly-last-selection:v1';
 const ASSEMBLY_LAYOUT_STORAGE_KEY = 't-manual:assembly-layout-widths:v1';
@@ -587,13 +589,37 @@ function toggleExpand(id: number) {
 
 // ==================== Preview Engine (Single Chapter & Full Flow) ====================
 const previewMode = ref<'single' | 'flow'>('single');
-const singleSubView = ref<'html' | 'text'>('html');
+const singleSubView = ref<'html' | 'text' | 'images'>('html');
 const flowSubView = ref<'html' | 'text'>('html');
 const previewNodeId = ref<number | null>(null);
 
-// Fragment HTML/detail cache (avoids re-fetching base64 images on every variable keystroke)
+// Fragment HTML/detail & images cache (avoids re-fetching on every variable keystroke)
 const fragmentCache = reactive<Record<number, FragmentDetail | null>>({});
 const loadingFragments = reactive(new Set<number>());
+const imageCache = reactive<Record<number, FragmentImageDto[]>>({});
+const loadingImages = reactive(new Set<number>());
+const imageErrorMap = reactive<Record<number, string | null>>({});
+
+const focusedImages = computed<FragmentImageDto[]>(() =>
+  previewNodeId.value !== null ? (imageCache[previewNodeId.value] ?? []) : []
+);
+
+async function ensureFocusedImagesLoaded(nodeId: number) {
+  if (nodeId in imageCache || loadingImages.has(nodeId)) return;
+  if (!nodeById.value.get(nodeId)?.hasFragment) {
+    imageCache[nodeId] = [];
+    return;
+  }
+  loadingImages.add(nodeId);
+  imageErrorMap[nodeId] = null;
+  try {
+    imageCache[nodeId] = await api.listFragmentImages(nodeId);
+  } catch (err) {
+    imageErrorMap[nodeId] = formatError(err);
+  } finally {
+    loadingImages.delete(nodeId);
+  }
+}
 
 // Single-chapter live render preview (works even when the focused chapter is NOT yet checked!)
 const focusedRenderPreview = ref<RenderPreviewResult | null>(null);
@@ -748,8 +774,17 @@ function scheduleRefreshPreviews() {
   }, 150);
 }
 
-watch(previewNodeId, () => {
+watch(previewNodeId, (id) => {
   void refreshFocusedPreview();
+  if (id !== null && previewMode.value === 'single' && singleSubView.value === 'images') {
+    void ensureFocusedImagesLoaded(id);
+  }
+});
+
+watch([previewMode, singleSubView], ([mode, sub]) => {
+  if (mode === 'single' && sub === 'images' && previewNodeId.value !== null) {
+    void ensureFocusedImagesLoaded(previewNodeId.value);
+  }
 });
 
 watch(orderedCheckedNodeIds, (ids) => {
@@ -1343,8 +1378,8 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
-          <!-- Sub-View Switcher (Visual HTML vs Replaced Text) -->
-          <div class="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]">
+          <!-- Sub-View Switcher (Visual HTML vs Replaced Text vs Chapter Images) -->
+          <div class="flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]">
             <button
               type="button"
               class="inline-flex items-center gap-1 whitespace-nowrap rounded px-2.5 py-1 font-medium transition-colors"
@@ -1355,7 +1390,7 @@ onBeforeUnmount(() => {
               "
               @click="previewMode === 'single' ? (singleSubView = 'html') : (flowSubView = 'html')"
             >
-              <ImageIcon class="h-3 w-3 shrink-0" />
+              <Eye class="h-3 w-3 shrink-0" />
               图文视觉
             </button>
             <button
@@ -1370,6 +1405,26 @@ onBeforeUnmount(() => {
             >
               <Sparkles class="h-3 w-3 shrink-0 text-emerald-600" />
               变量替换对照
+            </button>
+            <button
+              v-if="previewMode === 'single'"
+              type="button"
+              class="inline-flex items-center gap-1 whitespace-nowrap rounded px-2.5 py-1 font-medium transition-colors"
+              :class="
+                singleSubView === 'images'
+                  ? 'bg-white text-slate-900 shadow-2xs'
+                  : 'text-slate-500 hover:text-slate-800'
+              "
+              @click="singleSubView = 'images'"
+            >
+              <ImageIcon class="h-3 w-3 shrink-0 text-blue-600" />
+              本章图片
+              <span
+                v-if="previewNodeId !== null && previewNodeId in imageCache"
+                class="rounded-full bg-blue-100 px-1.5 py-0.1 text-[10px] font-semibold text-blue-700"
+              >
+                {{ focusedImages.length }}
+              </span>
             </button>
           </div>
         </div>
@@ -1535,6 +1590,16 @@ onBeforeUnmount(() => {
             :srcdoc="singleHtmlSrcDoc"
             class="min-h-0 w-full flex-1 rounded-xl border border-slate-200 bg-white shadow-xs"
             title="单章图文视觉预览"
+          />
+        </div>
+
+        <!-- Single: Chapter Images Gallery Sub-view -->
+        <div v-else-if="singleSubView === 'images'" class="flex-1 overflow-y-auto pr-0.5">
+          <FragmentImageGallery
+            :images="focusedImages"
+            :loading="previewNodeId !== null && loadingImages.has(previewNodeId)"
+            :error="previewNodeId !== null ? imageErrorMap[previewNodeId] : null"
+            :chapter-title="focusedNode.title"
           />
         </div>
 

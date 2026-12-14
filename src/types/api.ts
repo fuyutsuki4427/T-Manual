@@ -308,3 +308,15 @@ export interface ManualAssemblyExportResult {
   engine: string | null;
   warnings: string[];
 }
+
+export interface FragmentImageDto {
+  index: number;
+  hash: string;
+  mime: string;
+  originalFormat: 'png' | 'jpeg' | 'emf' | string;
+  sourceKind: 'inline' | 'shape_base' | 'shape_inline' | string;
+  width: number | null;
+  height: number | null;
+  bytesLen: number;
+  dataUrl: string;
+}

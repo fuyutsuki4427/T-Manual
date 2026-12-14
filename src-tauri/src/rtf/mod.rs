@@ -1,9 +1,11 @@
 mod parser;
+mod pictures;
 mod wps;
 pub use wps::prepare_clipboard;
 pub mod replacer;
 
 pub use parser::{parse, ParsedRtf, Segment};
+pub use pictures::{extract_pictures, to_dto, ExtractedPicture};
 #[cfg(any(windows, test))]
 pub use parser::trim_clipboard_padding;
 

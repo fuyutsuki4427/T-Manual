@@ -1,3 +1,4 @@
+use crate::rtf::ExtractedPicture;
 use ammonia::{Builder, UrlRelative};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
@@ -317,11 +318,190 @@ pub fn resolve(html: &str, assets: Vec<PreviewAsset>) -> String {
     format!("{CSP}{clean}")
 }
 
+struct ImageSlot {
+    insert_at: usize,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+fn image_slot(mut attributes: &[u8], insert_at: usize) -> Option<ImageSlot> {
+    let mut slot = ImageSlot { insert_at, width: None, height: None };
+    loop {
+        attributes = attributes.trim_ascii_start();
+        if attributes.is_empty() {
+            return Some(slot);
+        }
+        let name_end = attributes.iter().position(|b| b.is_ascii_whitespace() || matches!(b, b'=' | b'/'))
+            .unwrap_or(attributes.len());
+        let name = &attributes[..name_end];
+        if name.is_empty() {
+            attributes = &attributes[1..];
+            continue;
+        }
+        attributes = attributes[name_end..].trim_ascii_start();
+        let Some(value) = attributes.strip_prefix(b"=") else { continue };
+        if name.eq_ignore_ascii_case(b"src") {
+            return None;
+        }
+        let value = value.trim_ascii_start();
+        let (start, end, next) = match value.first() {
+            Some(&quote @ (b'\'' | b'"')) => {
+                let end = value[1..].iter().position(|&b| b == quote)? + 1;
+                (1, end, end + 1)
+            }
+            _ => {
+                let end = value.iter().position(u8::is_ascii_whitespace).unwrap_or(value.len());
+                (0, end, end)
+            }
+        };
+        let dimension = || std::str::from_utf8(value[start..end].trim_ascii()).ok()?.parse().ok();
+        if name.eq_ignore_ascii_case(b"width") {
+            slot.width = dimension();
+        } else if name.eq_ignore_ascii_case(b"height") {
+            slot.height = dimension();
+        }
+        attributes = &value[next..];
+    }
+}
+
+fn missing_image_tags(html: &str) -> impl Iterator<Item = ImageSlot> + '_ {
+    let mut rest = html;
+    std::iter::from_fn(move || loop {
+        let open = rest.find('<')?;
+        rest = &rest[open + 1..];
+        if let Some(comment) = rest.strip_prefix("!--") {
+            rest = &comment[comment.find("-->")? + 3..];
+            continue;
+        }
+        if !rest.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'!')) {
+            continue;
+        }
+        let mut quote = None;
+        let end = rest.bytes().position(|b| match quote {
+            Some(delimiter) => {
+                if b == delimiter {
+                    quote = None;
+                }
+                false
+            }
+            None if matches!(b, b'\'' | b'"') => {
+                quote = Some(b);
+                false
+            }
+            None => b == b'>',
+        })?;
+        let tag = &rest.as_bytes()[..end];
+        let insert_at = html.len() - rest.len() + 3;
+        rest = &rest[end + 1..];
+        if tag.get(..3).is_some_and(|name| name.eq_ignore_ascii_case(b"img"))
+            && tag.get(3).is_none_or(|b| b.is_ascii_whitespace() || *b == b'/')
+        {
+            if let Some(slot) = image_slot(&tag[3..], insert_at) {
+                return Some(slot);
+            }
+        }
+    })
+}
+
+pub(crate) fn has_missing_images(html: &str) -> bool {
+    missing_image_tags(html).next().is_some()
+}
+
+pub fn backfill_missing_images(html: &str, pictures: &[ExtractedPicture]) -> String {
+    if pictures.is_empty() {
+        return html.to_owned();
+    }
+    let slots: Vec<_> = missing_image_tags(html).collect();
+    if slots.is_empty() {
+        return html.to_owned();
+    }
+
+    let mut candidates: Vec<_> = pictures.iter().collect();
+    if candidates.len() != slots.len() {
+        let top_level: Vec<_> = pictures.iter().filter(|p| !p.in_shptxt).collect();
+        if top_level.len() >= slots.len() {
+            candidates = top_level;
+            if candidates.len() > slots.len()
+                && slots.iter().all(|slot| slot.width.max(slot.height) >= Some(100))
+            {
+                let large: Vec<_> = candidates.iter().copied().filter(|p| {
+                    p.width.max(p.height).map_or(p.data.len() >= 16_384, |size| size >= 100)
+                }).collect();
+                if large.len() >= slots.len() {
+                    candidates = large;
+                }
+            }
+        }
+    }
+
+    let mut filled = String::with_capacity(html.len());
+    let mut copied = 0;
+    for (slot, picture) in slots.iter().zip(candidates) {
+        filled.push_str(&html[copied..slot.insert_at]);
+        filled.push_str(" src=\"data:");
+        filled.push_str(&picture.mime);
+        filled.push_str(";base64,");
+        STANDARD.encode_string(&picture.data, &mut filled);
+        filled.push('"');
+        copied = slot.insert_at;
+    }
+    filled.push_str(&html[copied..]);
+    filled
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::TestDir;
     use std::fs;
+
+    fn picture(data: &[u8], width: u32, in_shptxt: bool) -> ExtractedPicture {
+        ExtractedPicture {
+            hash: hex::encode(Sha256::digest(data)),
+            mime: "image/png".into(),
+            original_format: "png",
+            source_kind: if in_shptxt { "shape_inline" } else { "inline" },
+            width: Some(width),
+            height: None,
+            data: data.to_vec(),
+            in_shptxt,
+            in_shpgrp: false,
+        }
+    }
+
+    #[test]
+    fn backfill_preserves_existing_sources_and_aligns_top_level_pictures() {
+        let html = concat!(
+            r#"<img width="456" height="325">"#,
+            r#"<img SRC = "data:image/png;base64,existing">"#,
+            r#"<span title="<img>"><IMG title='src="fake"> text' width=120 align=left></span>"#,
+            "<!-- <img> -->",
+        );
+        let pictures = [picture(b"a", 456, false), picture(b"b", 120, true), picture(b"c", 120, false)];
+        assert_eq!(backfill_missing_images(html, &pictures), concat!(
+            r#"<img src="data:image/png;base64,YQ==" width="456" height="325">"#,
+            r#"<img SRC = "data:image/png;base64,existing">"#,
+            r#"<span title="<img>"><IMG src="data:image/png;base64,Yw==" title='src="fake"> text' width=120 align=left></span>"#,
+            "<!-- <img> -->",
+        ));
+    }
+
+    #[test]
+    fn backfill_matches_exact_counts_prefers_large_pictures_and_leaves_excess_slots() {
+        let pictures = [picture(b"a", 24, false), picture(b"b", 120, false), picture(b"c", 120, true)];
+        let large_slot = r#"<img width="24" height="100" />"#;
+        assert_eq!(
+            backfill_missing_images(large_slot, &pictures),
+            r#"<img src="data:image/png;base64,Yg==" width="24" height="100" />"#,
+        );
+        let imgs = |n| "<img>".repeat(n);
+        let filled = backfill_missing_images(&imgs(3), &pictures);
+        assert!(filled.ends_with(r#"<img src="data:image/png;base64,Yw==">"#));
+        assert_eq!(backfill_missing_images(&imgs(4), &pictures), format!("{filled}<img>"));
+        assert_eq!(backfill_missing_images(large_slot, &[]), large_slot);
+        let existing = r#"<img src=data:image/png;base64,YQ==>"#;
+        assert_eq!(backfill_missing_images(existing, &pictures), existing);
+    }
 
     fn cf_html(html: &str) -> Vec<u8> {
         fn header(a: usize, b: usize, c: usize, d: usize) -> String {

@@ -28,6 +28,7 @@ pub fn run() {
             commands::duplicate_node,
             commands::delete_node,
             commands::get_fragment,
+            commands::list_fragment_images,
             commands::capture_fragment_from_clipboard,
             commands::delete_fragment,
             commands::preview_rendered_fragment,

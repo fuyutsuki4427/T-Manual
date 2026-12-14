@@ -105,6 +105,20 @@ pub struct FragmentDetail {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FragmentImageDto {
+    pub index: usize,
+    pub hash: String,
+    pub mime: String,
+    pub original_format: String,
+    pub source_kind: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub bytes_len: usize,
+    pub data_url: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RtfMeta {
