@@ -128,6 +128,42 @@ pub fn copy_rendered_fragment_to_clipboard(
 }
 
 #[tauri::command]
+pub async fn export_rendered_fragment_to_word(
+    state: State<'_, AppState>,
+    node_id: i64,
+    preset_id: Option<i64>,
+    overrides: Option<VariableValues>,
+    target_path: String,
+    allow_unresolved: Option<bool>,
+) -> Result<WordExportResult> {
+    let target = PathBuf::from(&target_path);
+    crate::word_export::ExportFormat::from_path(&target)?;
+    let (mut bytes, result) = {
+        let rendered = state.database()?.render_fragment(node_id, preset_id, overrides, true)?;
+        rendered.into_copy(allow_unresolved.unwrap_or(false))?
+    };
+    crate::rtf::prepare_clipboard(&mut bytes);
+    let rtf_bytes_len = bytes.len();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        crate::word_export::export_rtf(&bytes, &target)
+    })
+    .await
+    .map_err(|error| AppError::new("WORD_EXPORT_ERROR", format!("后台导出任务异常中止: {error}")))??;
+
+    Ok(WordExportResult {
+        ok: true,
+        path: outcome.path,
+        format: outcome.format.to_string(),
+        bytes_len: outcome.bytes_len,
+        rtf_bytes_len,
+        replaced_count: result.replaced_count,
+        shape_replaced_count: result.shape_replaced_count,
+        engine: outcome.engine.map(str::to_string),
+        warnings: result.warnings,
+    })
+}
+
+#[tauri::command]
 pub fn copy_raw_fragment_to_clipboard(state: State<'_, AppState>, window: WebviewWindow, node_id: i64) -> Result<CopyResult> {
     let mut raw = state.database()?.raw_fragment(node_id)?;
     publish(&window, &mut raw)?;

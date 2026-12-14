@@ -19,6 +19,7 @@ import type {
   UpsertVariableInput,
   VariableBindingDto,
   VariableDefDto,
+  WordExportResult,
 } from '../types/api';
 
 export function formatError(err: unknown): string {
@@ -71,6 +72,37 @@ export const api = {
     }),
   copyRawFragmentToClipboard: (nodeId: number) =>
     invoke<CopyResult>('copy_raw_fragment_to_clipboard', { nodeId }),
+  pickWordSavePath: async (defaultBaseName: string): Promise<string | null> => {
+    const safeName =
+      defaultBaseName
+        .replace(/[\\/:*?"<>|]/g, '_')
+        .replace(/\s+/g, ' ')
+        .replace(/[. ]+$/g, '')
+        .trim() || '说明书成品';
+    const chosen = await save({
+      title: '导出成品为 Word 文档',
+      defaultPath: `${safeName}.docx`,
+      filters: [
+        { name: 'Word 文档 (*.docx)', extensions: ['docx'] },
+        { name: 'RTF 富文本文档 (*.rtf)', extensions: ['rtf'] },
+      ],
+    });
+    return typeof chosen === 'string' ? chosen : null;
+  },
+  exportRenderedFragmentToWord: (
+    nodeId: number,
+    presetId: number | null,
+    overrides: Record<string, string> | null,
+    targetPath: string,
+    allowUnresolved = false
+  ) =>
+    invoke<WordExportResult>('export_rendered_fragment_to_word', {
+      nodeId,
+      presetId,
+      overrides,
+      targetPath,
+      allowUnresolved,
+    }),
 
   // Variables & Bindings
   listVariables: () => invoke<VariableDefDto[]>('list_variables'),

@@ -165,6 +165,18 @@ export interface CopyResult {
   warnings: string[];
 }
 
+export interface WordExportResult {
+  ok: boolean;
+  path: string;
+  format: 'docx' | 'doc' | 'rtf' | string;
+  bytesLen: number;
+  rtfBytesLen: number;
+  replacedCount: number;
+  shapeReplacedCount: number;
+  engine: string | null;
+  warnings: string[];
+}
+
 export interface VariableDefDto {
   id: number;
   key: string;

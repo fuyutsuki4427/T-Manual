@@ -5,7 +5,9 @@ import {
   AlertTriangle,
   ClipboardCopy,
   Crosshair,
+  FileDown,
   ListPlus,
+  Loader2,
   RefreshCw,
   Save,
   SlidersHorizontal,
@@ -28,6 +30,7 @@ const props = defineProps<{
   activeBindingId: number | null;
   renderPreview: RenderPreviewResult | null;
   copying: boolean;
+  exporting: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -39,6 +42,7 @@ const emit = defineEmits<{
   (e: 'rebind-stale', bindingId: number): void;
   (e: 'delete-binding', bindingId: number): void;
   (e: 'copy-rendered', allowUnresolved: boolean): void;
+  (e: 'export-word'): void;
   (e: 'enqueue-current'): void;
 }>();
 
@@ -130,7 +134,7 @@ function modeLabel(b: VariableBindingDto): string {
         >
           <div class="flex items-center gap-1.5 font-semibold">
             <AlertOctagon class="h-4 w-4 shrink-0 text-rose-600" />
-            检测到变量区域重叠冲突（已阻止复制）
+            检测到变量区域重叠冲突（已阻止复制/导出）
           </div>
           <div
             v-for="(c, idx) in renderPreview!.conflicts"
@@ -287,8 +291,19 @@ function modeLabel(b: VariableBindingDto): string {
 
       <button
         type="button"
+        class="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:bg-emerald-700 disabled:opacity-40"
+        :disabled="exporting || copying || hasConflicts"
+        @click="emit('export-word')"
+      >
+        <Loader2 v-if="exporting" class="h-4 w-4 animate-spin" />
+        <FileDown v-else class="h-4 w-4" />
+        {{ exporting ? '正在导出到 Word...' : '一键导出到 Word' }}
+      </button>
+
+      <button
+        type="button"
         class="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:bg-blue-700 disabled:opacity-40"
-        :disabled="copying || hasConflicts"
+        :disabled="copying || exporting || hasConflicts"
         @click="emit('copy-rendered', false)"
       >
         <ClipboardCopy class="h-4 w-4" />
@@ -300,7 +315,7 @@ function modeLabel(b: VariableBindingDto): string {
           v-if="hasUnresolved && !hasConflicts"
           type="button"
           class="flex-1 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100"
-          :disabled="copying"
+          :disabled="copying || exporting"
           @click="emit('copy-rendered', true)"
         >
           忽略失效项强行复制

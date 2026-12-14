@@ -5,6 +5,7 @@ mod error;
 mod html_preview;
 mod models;
 mod rtf;
+mod word_export;
 
 use tauri::Manager;
 
@@ -29,6 +30,7 @@ pub fn run() {
             commands::delete_fragment,
             commands::preview_rendered_fragment,
             commands::copy_rendered_fragment_to_clipboard,
+            commands::export_rendered_fragment_to_word,
             commands::copy_raw_fragment_to_clipboard,
             commands::list_variables,
             commands::upsert_variable,

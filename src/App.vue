@@ -49,6 +49,7 @@ const rebindTargetBindingId = ref<number | null>(null);
 const overrides = reactive<Record<string, string>>({});
 const loading = ref(false);
 const copying = ref(false);
+const exporting = ref(false);
 
 // Modals & Drawers
 const presetModalOpen = ref(false);
@@ -501,6 +502,56 @@ async function handleCopyRendered(allowUnresolved: boolean) {
   }
 }
 
+async function handleExportWord() {
+  if (selectedNodeId.value === null || !currentFragment.value) return;
+  if ((renderPreview.value?.conflicts.length ?? 0) > 0) {
+    notify('当前片段存在变量区域重叠冲突，请先处理冲突后再导出', 'error');
+    return;
+  }
+
+  let allowUnresolved = false;
+  const unresolvedCount = renderPreview.value?.unresolvedBindings.length ?? 0;
+  if (unresolvedCount > 0) {
+    const confirmed = await askConfirm({
+      title: '存在未匹配或失效的变量绑定',
+      message: `当前片段有 ${unresolvedCount} 个绑定未匹配或已失效，是否忽略失效项并继续导出为 Word 文档？`,
+      confirmText: '忽略并继续导出',
+      danger: false,
+    });
+    if (!confirmed) return;
+    allowUnresolved = true;
+  }
+
+  const nodeTitle = selectedNode.value?.title?.trim() || '说明书成品';
+  const defaultBaseName =
+    activePresetId.value !== null ? `${nodeTitle}-${activePresetName.value}` : nodeTitle;
+
+  try {
+    const targetPath = await api.pickWordSavePath(defaultBaseName);
+    if (!targetPath) return;
+
+    exporting.value = true;
+    const res = await api.exportRenderedFragmentToWord(
+      selectedNodeId.value,
+      activePresetId.value,
+      getOverridesPayload(),
+      targetPath,
+      allowUnresolved
+    );
+    const fileName = res.path.split(/[\\/]/).pop() || res.path;
+    const shapeInfo = res.shapeReplacedCount > 0 ? `，含 ${res.shapeReplacedCount} 处组合图标注` : '';
+    const formatLabel = res.format === 'rtf' ? 'RTF 文档' : 'Word 文档';
+    notify(
+      `已导出 ${formatLabel}「${fileName}」（${formatBytes(res.bytesLen)}，共替换 ${res.replacedCount} 处${shapeInfo}）`,
+      'success'
+    );
+  } catch (err) {
+    notify(`导出 Word 失败：${formatError(err)}`, 'error');
+  } finally {
+    exporting.value = false;
+  }
+}
+
 // ==================== Ordered Copy Queue ====================
 
 function handleEnqueueNodes(nodeIds: number[]) {
@@ -833,6 +884,7 @@ onMounted(async () => {
         :active-binding-id="activeBindingId"
         :render-preview="renderPreview"
         :copying="copying"
+        :exporting="exporting"
         @change-preset="activePresetId = $event"
         @open-preset-manager="presetModalOpen = true"
         @update-override="handleUpdateOverride"
@@ -841,6 +893,7 @@ onMounted(async () => {
         @rebind-stale="rebindTargetBindingId = $event"
         @delete-binding="handleDeleteBinding"
         @copy-rendered="handleCopyRendered"
+        @export-word="handleExportWord"
         @enqueue-current="handleEnqueueCurrent"
       />
     </div>

@@ -250,6 +250,20 @@ pub struct CopyResult {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WordExportResult {
+    pub ok: bool,
+    pub path: String,
+    pub format: String,
+    pub bytes_len: u64,
+    pub rtf_bytes_len: usize,
+    pub replaced_count: usize,
+    pub shape_replaced_count: usize,
+    pub engine: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VariableDefDto {
     pub id: i64,
     pub key: String,
