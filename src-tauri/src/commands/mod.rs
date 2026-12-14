@@ -99,7 +99,7 @@ pub fn preview_rendered_fragment(
     Ok(state.database()?.render_fragment(node_id, preset_id, overrides, false)?.preview)
 }
 
-fn publish(window: &WebviewWindow, bytes: &mut [u8]) -> Result<()> {
+fn publish(window: &WebviewWindow, bytes: &mut Vec<u8>) -> Result<()> {
     crate::rtf::prepare_clipboard(bytes);
     #[cfg(windows)]
     let owner = window.hwnd().map_err(|error| AppError::new("CLIPBOARD_ERROR", error.to_string()))?.0;
@@ -121,8 +121,9 @@ pub fn copy_rendered_fragment_to_clipboard(
     allow_unresolved: Option<bool>,
 ) -> Result<CopyResult> {
     let rendered = state.database()?.render_fragment(node_id, preset_id, overrides, true)?;
-    let (mut bytes, result) = rendered.into_copy(allow_unresolved.unwrap_or(false))?;
+    let (mut bytes, mut result) = rendered.into_copy(allow_unresolved.unwrap_or(false))?;
     publish(&window, &mut bytes)?;
+    result.rtf_bytes_len = bytes.len();
     Ok(result)
 }
 

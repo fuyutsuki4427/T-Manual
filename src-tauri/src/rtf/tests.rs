@@ -199,7 +199,7 @@ fn malformed_rtf_cannot_be_rendered_and_unresolved_copy_requires_override() {
 const ROTATED_LABEL: &str = concat!(
     r"{\shp {\*\shpinst \shplid1050 ",
     r"{\sp {\sn shapeType}{\sv 202}}{\sp {\sn Rotation}{\sv -5898240}}",
-    r"{\sp {\sn txflTextFlow}{\sv 0}}{\sp {\sn fFilled}{\sv 0}}{\sp {\sn fLine}{\sv 0}}",
+    r"{\sp {\sn anchorText}{\sv 0}}{\sp {\sn txflTextFlow}{\sv 0}}{\sp {\sn fFilled}{\sv 0}}{\sp {\sn fLine}{\sv 0}}",
     r"{\shptxt \pard \plain \ql {\fs28 F}{\par }}}{\shprslt {\pict }}}",
 );
 
@@ -208,6 +208,11 @@ fn wps_rotated_label_survives_clipboard_preparation() {
     let sibling = ROTATED_LABEL.replace("-5898240", "0").replace("28 F", "28 B");
     let raw = format!(r"{{\rtf1{{\shpgrp {{\*\shpinst {ROTATED_LABEL}{sibling}}}}}}}");
     let expected = raw.replace("-5898240", "00000000")
+        .replacen(r"anchorText}{\sv 0", r"anchorText}{\sv 1", 1)
+        .replacen(r"{\shptxt", concat!(
+            r"{\sp {\sn dxTextLeft}{\sv 0}}{\sp {\sn dyTextTop}{\sv 0}}",
+            r"{\sp {\sn dxTextRight}{\sv 0}}{\sp {\sn dyTextBottom}{\sv 0}}{\shptxt",
+        ), 1)
         .replacen(r"txflTextFlow}{\sv 0", r"txflTextFlow}{\sv 2", 1)
         .replacen(r"\ql ", r"\qc ", 1);
     let mut copy = raw.into_bytes();
@@ -218,6 +223,18 @@ fn wps_rotated_label_survives_clipboard_preparation() {
     assert_eq!(parse(&copy).plain_text(), original);
     super::prepare_clipboard(&mut copy);
     assert_eq!(copy, expected.as_bytes());
+}
+
+#[test]
+fn wps_preserves_explicit_insets_between_two_default_labels() {
+    let custom = ROTATED_LABEL.replace(r"{\shptxt", r"{\sp {\sn dxTextLeft}{\sv 12700}}{\shptxt");
+    let mut copy = format!(r"{{\rtf1{{\shpgrp {ROTATED_LABEL}{custom}{ROTATED_LABEL}}}}}").into_bytes();
+    super::prepare_clipboard(&mut copy);
+    let text = std::str::from_utf8(&copy).unwrap();
+    assert_eq!(text.matches(r"dxTextLeft}{\sv 0").count(), 2);
+    assert_eq!(text.matches(r"dxTextLeft}{\sv 12700").count(), 1);
+    assert_eq!(text.matches(r"txflTextFlow}{\sv 2").count(), 3);
+    assert!(parse(&copy).meta.editable);
 }
 
 #[test]
