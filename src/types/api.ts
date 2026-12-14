@@ -15,10 +15,13 @@ export interface AppInfo {
   reclaimableBytesLen: number;
 }
 
+export type NodeKind = 'normal' | 'parallel';
+
 export interface NodeSummary {
   id: number;
   parentId: number | null;
   sortOrder: number;
+  kind: NodeKind;
   title: string;
   conditionNote: string;
   tags: string[];
@@ -36,6 +39,7 @@ export interface TreeNode extends NodeSummary {
 
 export interface CreateNodeInput {
   parentId?: number | null;
+  kind?: NodeKind;
   title: string;
   conditionNote?: string;
   tags?: string[];
@@ -43,6 +47,7 @@ export interface CreateNodeInput {
 
 export interface UpdateNodeInput {
   id: number;
+  kind?: NodeKind;
   title?: string;
   conditionNote?: string;
   tags?: string[];

@@ -9,6 +9,7 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  GitBranch,
   Pencil,
   Plus,
   Square,
@@ -36,7 +37,7 @@ const emit = defineEmits<{
   (e: 'select', id: number): void;
   (e: 'toggle-expand', id: number): void;
   (e: 'toggle-check', id: number): void;
-  (e: 'add-child', parentId: number): void;
+  (e: 'open-add-menu', payload: { node: TreeNode; anchorRect: DOMRect }): void;
   (e: 'manage-tags', node: TreeNode): void;
   (e: 'toggle-tag-filter', tag: string): void;
   (e: 'edit-node', node: TreeNode): void;
@@ -48,7 +49,11 @@ const emit = defineEmits<{
 const isExpanded = computed(() => props.expandedIds.has(props.node.id));
 const isSelected = computed(() => props.selectedNodeId === props.node.id);
 const isChecked = computed(() => props.checkedIds.has(props.node.id));
+const isParallel = computed(() => props.node.kind === 'parallel');
 const hasChildren = computed(() => props.node.children.length > 0);
+const parallelChildCount = computed(
+  () => props.node.children.filter((c) => c.kind === 'parallel').length
+);
 const isPressing = computed(
   () => props.pressingNodeId === props.node.id && props.draggedNodeId !== props.node.id
 );
@@ -62,6 +67,15 @@ function onRowPointerDown(e: PointerEvent) {
   const target = e.target as HTMLElement | null;
   if (target?.closest('button, input')) return;
   emit('row-pointer-down', { node: props.node, event: e });
+}
+
+function onOpenAddMenu(e: MouseEvent) {
+  const target = e.currentTarget as HTMLElement | null;
+  if (!target) return;
+  emit('open-add-menu', {
+    node: props.node,
+    anchorRect: target.getBoundingClientRect(),
+  });
 }
 </script>
 
@@ -78,9 +92,13 @@ function onRowPointerDown(e: PointerEvent) {
             ? 'bg-blue-50/90 text-blue-900 ring-2 ring-blue-500'
             : isPressing
               ? 'bg-blue-50/70 text-blue-900 ring-1 ring-blue-300'
-              : isSelected
-                ? 'bg-blue-50 text-blue-900 font-medium ring-1 ring-blue-200'
-                : 'text-slate-700 hover:bg-slate-100',
+              : isParallel
+                ? isSelected
+                  ? 'border-l-2 border-violet-600 bg-violet-100/80 text-violet-950 font-medium ring-1 ring-violet-300'
+                  : 'border-l-2 border-violet-400/80 bg-violet-50/45 text-slate-800 hover:bg-violet-50/90'
+                : isSelected
+                  ? 'bg-blue-50 text-blue-900 font-medium ring-1 ring-blue-200'
+                  : 'text-slate-700 hover:bg-slate-100',
       ]"
       :style="{ paddingLeft: `${depth * 16 + 8}px` }"
       @pointerdown="onRowPointerDown"
@@ -127,9 +145,20 @@ function onRowPointerDown(e: PointerEvent) {
       </button>
 
       <!-- Icon -->
-      <span class="shrink-0">
+      <span class="relative shrink-0">
+        <template v-if="isParallel">
+          <GitBranch
+            class="h-4 w-4"
+            :class="node.hasFragment ? 'text-violet-600' : 'text-violet-400'"
+          />
+          <span
+            v-if="node.hasFragment"
+            class="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full bg-emerald-500 ring-1 ring-white"
+            title="已录入说明书片段"
+          />
+        </template>
         <FileText
-          v-if="node.hasFragment"
+          v-else-if="node.hasFragment"
           class="h-4 w-4"
           :class="isSelected ? 'text-blue-600' : 'text-emerald-600'"
         />
@@ -143,7 +172,21 @@ function onRowPointerDown(e: PointerEvent) {
       <!-- Title & Meta -->
       <div class="min-w-0 flex-1">
         <div class="flex items-center gap-1.5">
+          <span
+            v-if="isParallel"
+            class="shrink-0 rounded bg-violet-100 px-1 py-0.2 text-[10px] font-semibold text-violet-700 ring-1 ring-violet-200/80"
+            title="同级备选并行子章节"
+          >
+            并行
+          </span>
           <span class="truncate">{{ node.title }}</span>
+          <span
+            v-if="parallelChildCount > 0"
+            class="shrink-0 rounded bg-violet-50 px-1.5 py-0.2 text-[10px] font-medium text-violet-700 ring-1 ring-violet-200/70"
+            :title="`包含 ${parallelChildCount} 个并行备选子章节`"
+          >
+            {{ parallelChildCount }}并行
+          </span>
           <span
             v-if="node.staleBindingCount > 0"
             class="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-100 px-1 py-0.2 text-[10px] font-medium text-amber-800"
@@ -192,8 +235,8 @@ function onRowPointerDown(e: PointerEvent) {
         <button
           type="button"
           class="rounded p-1 text-slate-500 hover:bg-blue-50 hover:text-blue-600"
-          title="新建子章节"
-          @click="emit('add-child', node.id)"
+          title="新建下一级章节"
+          @click="onOpenAddMenu"
         >
           <Plus class="h-3.5 w-3.5" />
         </button>
@@ -251,7 +294,7 @@ function onRowPointerDown(e: PointerEvent) {
         @select="emit('select', $event)"
         @toggle-expand="emit('toggle-expand', $event)"
         @toggle-check="emit('toggle-check', $event)"
-        @add-child="emit('add-child', $event)"
+        @open-add-menu="emit('open-add-menu', $event)"
         @manage-tags="emit('manage-tags', $event)"
         @toggle-tag-filter="emit('toggle-tag-filter', $event)"
         @edit-node="emit('edit-node', $event)"

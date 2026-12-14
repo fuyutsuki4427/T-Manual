@@ -26,11 +26,29 @@ pub struct CompactResult {
     pub migrated_fragments: usize,
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeKind {
+    #[default]
+    Normal,
+    Parallel,
+}
+
+impl NodeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Parallel => "parallel",
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeSummary {
     pub id: i64,
     pub parent_id: Option<i64>,
+    pub kind: NodeKind,
     pub sort_order: i64,
     pub title: String,
     pub condition_note: String,
@@ -47,6 +65,7 @@ pub struct NodeSummary {
 #[serde(rename_all = "camelCase")]
 pub struct CreateNodeInput {
     pub parent_id: Option<i64>,
+    pub kind: Option<NodeKind>,
     pub title: String,
     pub condition_note: Option<String>,
     pub tags: Option<Vec<String>>,
@@ -56,6 +75,7 @@ pub struct CreateNodeInput {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateNodeInput {
     pub id: i64,
+    pub kind: Option<NodeKind>,
     pub title: Option<String>,
     pub condition_note: Option<String>,
     pub tags: Option<Vec<String>>,

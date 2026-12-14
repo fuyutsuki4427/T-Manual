@@ -7,6 +7,7 @@ import {
   Copy,
   Eye,
   FileCode2,
+  GitBranch,
   Image as ImageIcon,
   Layers,
   Plus,
@@ -307,6 +308,14 @@ defineExpose({ scrollToSegment });
         <div class="flex flex-wrap items-start justify-between gap-3">
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-2">
+              <span
+                v-if="node.kind === 'parallel'"
+                class="inline-flex shrink-0 items-center gap-1 rounded-full bg-violet-100 px-2 py-0.5 text-[11px] font-medium text-violet-700 ring-1 ring-violet-200/80"
+                title="同级备选并行子章节"
+              >
+                <GitBranch class="h-3 w-3" />
+                并行子章节
+              </span>
               <h1 class="truncate text-base font-semibold text-slate-900">{{ node.title }}</h1>
               <span
                 v-if="node.conditionNote"

@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS nodes(
     condition_note TEXT NOT NULL DEFAULT '',
     tags_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'normal' CHECK(kind IN ('normal','parallel'))
 );
 CREATE TABLE IF NOT EXISTS fragments(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -122,6 +123,7 @@ impl Database {
                 error.into()
             }
         })?;
+        nodes::migrate_nodes(&conn)?;
         storage::migrate_storage(&conn)?;
         fragments::refresh_non_editable_metadata(&conn)?;
         Ok(Self { conn: Some(conn), path: path.to_owned() })

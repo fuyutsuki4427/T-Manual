@@ -30,7 +30,17 @@ impl Drop for TestDir {
 
 fn create(db: &Database, parent_id: Option<i64>, title: &str) -> NodeSummary {
     db.create_node(CreateNodeInput {
-        parent_id, title: title.into(), condition_note: None, tags: None,
+        parent_id, title: title.into(), condition_note: None, tags: None, kind: None,
+    }).unwrap()
+}
+
+fn create_parallel(db: &Database, parent_id: i64, title: &str) -> NodeSummary {
+    db.create_node(CreateNodeInput {
+        parent_id: Some(parent_id),
+        title: title.into(),
+        condition_note: None,
+        tags: None,
+        kind: Some(NodeKind::Parallel),
     }).unwrap()
 }
 
@@ -40,6 +50,7 @@ fn create_tagged(db: &Database, parent_id: Option<i64>, title: &str, tags: &[&st
         title: title.into(),
         condition_note: None,
         tags: Some(tags.iter().map(|tag| (*tag).to_owned()).collect()),
+        kind: None,
     }).unwrap()
 }
 
@@ -68,7 +79,7 @@ fn chapter_crud_reorders_and_rejects_cycles() {
     assert_eq!(error.code, "NODE_CYCLE");
     let updated = db.update_node(UpdateNodeInput {
         id: child.id, title: Some("Updated".into()), condition_note: Some("condition".into()),
-        tags: Some(vec!["tag".into()]),
+        tags: Some(vec!["tag".into()]), kind: None,
     }).unwrap();
     assert_eq!(updated.tags, ["tag"]);
     let reordered = db.move_node(MoveNodeInput { id: other.id, new_parent_id: None, new_sort_order: 0 }).unwrap();
@@ -80,6 +91,85 @@ fn chapter_crud_reorders_and_rejects_cycles() {
     assert!(duplicates.iter().any(|n| n.parent_id == Some(cloned_child.id) && n.title == grandchild.title));
     db.delete_node(root.id).unwrap();
     assert_eq!(db.list_nodes().unwrap().len(), 4);
+}
+
+#[test]
+fn chapter_kind_can_change_on_children_and_rejects_parallel_roots() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let root = create(&db, None, "Root");
+    let child = create(&db, Some(root.id), "Child");
+    let parallel = create_parallel(&db, root.id, "Alternative");
+    assert_eq!(root.kind, NodeKind::Normal);
+    assert_eq!(child.kind, NodeKind::Normal);
+    assert_eq!(parallel.kind, NodeKind::Parallel);
+
+    let rejected_create = db.create_node(CreateNodeInput {
+        parent_id: None,
+        title: "Invalid root".into(),
+        condition_note: None,
+        tags: None,
+        kind: Some(NodeKind::Parallel),
+    }).unwrap_err();
+    let update_kind = |id, kind| db.update_node(UpdateNodeInput {
+        id, title: None, condition_note: None, tags: None, kind,
+    });
+    let rejected_update = update_kind(root.id, Some(NodeKind::Parallel)).unwrap_err();
+    for error in [rejected_create, rejected_update] {
+        assert_eq!(error.code, "INVALID_INPUT");
+        assert_eq!(error.message, "Root chapters cannot be parallel child chapters");
+    }
+
+    for (kind, expected) in [
+        (Some(NodeKind::Parallel), NodeKind::Parallel),
+        (None, NodeKind::Parallel),
+        (Some(NodeKind::Normal), NodeKind::Normal),
+    ] {
+        assert_eq!(update_kind(child.id, kind).unwrap().kind, expected);
+    }
+    let chapters = db.list_nodes().unwrap();
+    assert_eq!(chapters.len(), 3);
+    assert_eq!(chapter_by_id(&chapters, root.id).kind, NodeKind::Normal);
+    assert_eq!(chapter_by_id(&chapters, child.id).kind, NodeKind::Normal);
+    assert_eq!(chapter_by_id(&chapters, parallel.id).kind, NodeKind::Parallel);
+}
+
+#[test]
+fn duplicate_chapter_preserves_kinds_in_nested_subtree() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let root = create(&db, None, "Root");
+    let parallel = create_parallel(&db, root.id, "Alternative");
+    let normal = create(&db, Some(parallel.id), "Regular child");
+    let nested_parallel = create_parallel(&db, normal.id, "Nested alternative");
+
+    let chapters = db.duplicate_node(root.id, true).unwrap();
+    let mut parent_id = None;
+    for original in [root, parallel, normal, nested_parallel] {
+        let cloned = chapters.iter().find(|chapter| {
+            chapter.id != original.id && chapter.parent_id == parent_id && chapter.title == original.title
+        }).unwrap();
+        assert_eq!(cloned.kind, original.kind);
+        parent_id = Some(cloned.id);
+    }
+}
+
+#[test]
+fn moving_parallel_chapter_preserves_kind_under_parent_and_resets_at_root() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let root = create(&db, None, "Root");
+    let other = create(&db, None, "Other");
+    let parallel = create_parallel(&db, root.id, "Alternative");
+
+    for (new_parent_id, expected) in [(Some(other.id), NodeKind::Parallel), (None, NodeKind::Normal)] {
+        let chapters = db.move_node(MoveNodeInput {
+            id: parallel.id, new_parent_id, new_sort_order: 0,
+        }).unwrap();
+        let moved = chapter_by_id(&chapters, parallel.id);
+        assert_eq!(moved.parent_id, new_parent_id);
+        assert_eq!(moved.kind, expected);
+    }
 }
 
 #[test]
@@ -100,6 +190,7 @@ fn create_and_update_normalize_root_and_child_tags() {
             title: None,
             condition_note: None,
             tags: Some(tags.map(str::to_owned).to_vec()),
+            kind: None,
         }).unwrap();
         assert_eq!(updated.tags, expected);
     }
@@ -109,6 +200,7 @@ fn create_and_update_normalize_root_and_child_tags() {
         title: Some("Updated root".into()),
         condition_note: None,
         tags: None,
+        kind: None,
     }).unwrap();
     let chapters = db.list_nodes().unwrap();
     assert_eq!(chapter_by_id(&chapters, root.id).tags, ["zeta", "eta"]);
@@ -439,9 +531,11 @@ fn legacy_database_open_and_backup_restore_migrate_and_compact_losslessly() {
     {
         let conn = open_connection(&legacy_path).unwrap();
         conn.execute_batch(SCHEMA[0]).unwrap();
-        conn.execute(
-            "INSERT INTO nodes(id, sort_order, title, created_at, updated_at)
-             VALUES (1, 0, 'Legacy', 'created', 'updated')", [],
+        conn.execute_batch(
+            "ALTER TABLE nodes DROP COLUMN kind;
+             INSERT INTO nodes(id, parent_id, title, created_at, updated_at) VALUES
+             (1, NULL, 'Legacy', 'created', 'updated'),
+             (2, 1, 'Legacy child', 'created', 'updated');",
         ).unwrap();
         conn.execute(
             "INSERT INTO fragments(id, node_id, raw_rtf, content_hash, parser_version, plain_text,
@@ -456,6 +550,12 @@ fn legacy_database_open_and_backup_restore_migrate_and_compact_losslessly() {
     let legacy_size = fs::metadata(&legacy_path).unwrap().len();
     zip_fixture(&legacy_path, &backup_path);
     let check_migration = |db: &Database| {
+        let chapters = db.list_nodes().unwrap();
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapter_by_id(&chapters, 1).kind, NodeKind::Normal);
+        let child = chapter_by_id(&chapters, 2);
+        assert_eq!(child.parent_id, Some(1));
+        assert_eq!(child.kind, NodeKind::Normal);
         assert_eq!(db.raw_fragment(1).unwrap(), raw);
         assert_eq!(pragma(db, "auto_vacuum"), 2);
         assert_eq!(pragma(db, "freelist_count"), 0);
@@ -550,5 +650,42 @@ fn backup_restores_snapshot_keeps_previous_database_and_rejects_invalid_payload(
     assert_eq!(conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)).unwrap(), "delete");
     for (pragma, value) in [("synchronous", 2), ("foreign_keys", 1), ("busy_timeout", 5000)] {
         assert_eq!(conn.query_row(&format!("PRAGMA {pragma}"), [], |r| r.get::<_, i64>(0)).unwrap(), value);
+    }
+}
+
+#[test]
+fn backup_preserves_parallel_chapters_and_rejects_invalid_kinds() {
+    let dir = TestDir::new();
+    let mut db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let root = create(&db, None, "Root");
+    let parallel = create_parallel(&db, root.id, "Alternative");
+    let backup_path = dir.path().join("backup.zip");
+    db.export_backup_zip(&backup_path).unwrap();
+    db.delete_node(parallel.id).unwrap();
+    db.import_backup_zip(&backup_path).unwrap();
+    let chapters = db.list_nodes().unwrap();
+    let restored = chapter_by_id(&chapters, parallel.id);
+    assert_eq!(restored.parent_id, Some(root.id));
+    assert_eq!(restored.kind, NodeKind::Parallel);
+
+    // Remove the CHECK so integrity_check passes and restore must validate the stored kinds.
+    let schema = SCHEMA[0].replace(" CHECK(kind IN ('normal','parallel'))", "");
+    for kind in ["corrupted", "parallel"] {
+        let bad_db = dir.path().join(format!("{kind}.db"));
+        let bad_zip = dir.path().join(format!("{kind}.zip"));
+        {
+            let conn = open_connection(&bad_db).unwrap();
+            conn.execute_batch(&schema).unwrap();
+            conn.execute(
+                "INSERT INTO nodes(title, created_at, updated_at, kind)
+                 VALUES ('Invalid root', 'created', 'updated', ?1)",
+                [kind],
+            ).unwrap();
+        }
+        zip_fixture(&bad_db, &bad_zip);
+        let error = db.import_backup_zip(&bad_zip).unwrap_err();
+        assert_eq!(error.code, "INVALID_BACKUP");
+        assert_eq!(error.message, "Invalid chapter kind");
+        assert_eq!(chapter_by_id(&db.list_nodes().unwrap(), parallel.id).kind, NodeKind::Parallel);
     }
 }

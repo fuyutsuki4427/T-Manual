@@ -1,8 +1,22 @@
 use super::*;
-use crate::models::{CreateNodeInput, MoveNodeInput, NodeSummary, UpdateNodeInput};
+use crate::models::{CreateNodeInput, MoveNodeInput, NodeKind, NodeSummary, UpdateNodeInput};
 use crate::rtf::PARSER_VERSION;
 use rusqlite::params;
 use std::collections::HashSet;
+
+const PARALLEL_ROOT_ERROR: &str = "Root chapters cannot be parallel child chapters";
+
+pub(super) fn migrate_nodes(conn: &Connection) -> Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !tx.prepare("SELECT 1 FROM pragma_table_info('nodes') WHERE name = 'kind'")?.exists([])? {
+        tx.execute_batch(
+            "ALTER TABLE nodes ADD COLUMN kind TEXT NOT NULL DEFAULT 'normal'
+             CHECK(kind IN ('normal','parallel'))",
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
 
 fn normalize_tags(tags: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
@@ -24,15 +38,24 @@ SELECT n.id, n.parent_id, n.sort_order, n.title, n.condition_note, n.tags_json,
               json_extract(b.locator_json, '$.parserVersion') IS NOT ?1 OR
               json_extract(f.rtf_meta_json, '$.editable') IS NOT 1
               ELSE 1 END),
-       substr(coalesce(f.plain_text, ''), 1, 160), n.created_at, n.updated_at
+       substr(coalesce(f.plain_text, ''), 1, 160), n.created_at, n.updated_at, n.kind
 FROM nodes n LEFT JOIN fragments f ON f.node_id = n.id";
 
 fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeSummary> {
+    let kind = match row.get::<_, String>(12)?.as_str() {
+        "normal" => NodeKind::Normal,
+        "parallel" => NodeKind::Parallel,
+        value => return Err(rusqlite::Error::FromSqlConversionFailure(
+            12,
+            rusqlite::types::Type::Text,
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("Unknown node kind {value:?}")).into(),
+        )),
+    };
     Ok(NodeSummary {
         id: row.get(0)?, parent_id: row.get(1)?, sort_order: row.get(2)?, title: row.get(3)?,
         condition_note: row.get(4)?, tags: json_column(row, 5)?, has_fragment: row.get(6)?,
         binding_count: row.get(7)?, stale_binding_count: row.get(8)?, plain_preview: row.get(9)?,
-        created_at: row.get(10)?, updated_at: row.get(11)?,
+        created_at: row.get(10)?, updated_at: row.get(11)?, kind,
     })
 }
 
@@ -90,8 +113,8 @@ fn change_node_tags(
 
 fn duplicate_one(conn: &Connection, source: i64, parent: Option<i64>, timestamp: &str) -> Result<i64> {
     conn.execute(
-        "INSERT INTO nodes(parent_id, sort_order, title, condition_note, tags_json, created_at, updated_at)
-            SELECT ?2, sort_order, title, condition_note, tags_json, ?3, ?3 FROM nodes WHERE id = ?1",
+        "INSERT INTO nodes(parent_id, sort_order, title, condition_note, tags_json, created_at, updated_at, kind)
+            SELECT ?2, sort_order, title, condition_note, tags_json, ?3, ?3, kind FROM nodes WHERE id = ?1",
         params![source, parent, timestamp],
     )?;
     let id = conn.last_insert_rowid();
@@ -127,6 +150,10 @@ impl Database {
 
     pub fn create_node(&self, input: CreateNodeInput) -> Result<NodeSummary> {
         ensure_named(&input.title, "Title")?;
+        let kind = input.kind.unwrap_or_default();
+        if input.parent_id.is_none() && kind == NodeKind::Parallel {
+            return Err(AppError::invalid(PARALLEL_ROOT_ERROR));
+        }
         let tx = self.connection()?.unchecked_transaction()?;
         if let Some(parent) = input.parent_id {
             ensure_node(&tx, parent)?;
@@ -135,10 +162,10 @@ impl Database {
         let siblings = siblings(&tx, input.parent_id)?;
         order_siblings(&tx, &siblings, &timestamp)?;
         tx.execute(
-            "INSERT INTO nodes(parent_id, sort_order, title, condition_note, tags_json, created_at, updated_at)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            "INSERT INTO nodes(parent_id, sort_order, title, condition_note, tags_json, created_at, updated_at, kind)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
             params![input.parent_id, siblings.len() as i64, input.title, input.condition_note.unwrap_or_default(),
-                serde_json::to_string(&normalize_tags(input.tags.unwrap_or_default()))?, timestamp],
+                serde_json::to_string(&normalize_tags(input.tags.unwrap_or_default()))?, timestamp, kind.as_str()],
         )?;
         let summary = node(&tx, tx.last_insert_rowid())?;
         tx.commit()?;
@@ -150,11 +177,20 @@ impl Database {
             ensure_named(title, "Title")?;
         }
         let tx = self.connection()?.unchecked_transaction()?;
+        if input.kind == Some(NodeKind::Parallel) {
+            let parent_id: Option<i64> = require_row(tx.query_row(
+                "SELECT parent_id FROM nodes WHERE id = ?1", [input.id], |row| row.get(0),
+            ), "Node", input.id)?;
+            if parent_id.is_none() {
+                return Err(AppError::invalid(PARALLEL_ROOT_ERROR));
+            }
+        }
         changed(tx.execute(
             "UPDATE nodes SET title = coalesce(?2, title), condition_note = coalesce(?3, condition_note),
-                    tags_json = coalesce(?4, tags_json), updated_at = ?5 WHERE id = ?1",
+                    tags_json = coalesce(?4, tags_json), kind = coalesce(?5, kind), updated_at = ?6 WHERE id = ?1",
             params![input.id, input.title, input.condition_note,
-                input.tags.map(|tags| serde_json::to_string(&normalize_tags(tags))).transpose()?, now()],
+                input.tags.map(|tags| serde_json::to_string(&normalize_tags(tags))).transpose()?,
+                input.kind.map(NodeKind::as_str), now()],
         )?, "Node", input.id)?;
         let summary = node(&tx, input.id)?;
         tx.commit()?;
@@ -211,8 +247,11 @@ impl Database {
         let mut destination = siblings(&tx, input.new_parent_id)?;
         destination.retain(|&id| id != input.id);
         destination.insert(index.min(destination.len()), input.id);
-        tx.execute("UPDATE nodes SET parent_id = ?2, updated_at = ?3 WHERE id = ?1",
-            params![input.id, input.new_parent_id, timestamp])?;
+        tx.execute(
+            "UPDATE nodes SET parent_id = ?2, updated_at = ?3,
+                    kind = CASE WHEN ?2 IS NULL THEN 'normal' ELSE kind END WHERE id = ?1",
+            params![input.id, input.new_parent_id, timestamp],
+        )?;
         if old_parent != input.new_parent_id {
             order_siblings(&tx, &siblings(&tx, old_parent)?, &timestamp)?;
         }

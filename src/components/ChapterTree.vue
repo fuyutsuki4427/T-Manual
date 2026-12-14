@@ -2,7 +2,9 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import {
   Check,
+  CornerDownRight,
   FolderPlus,
+  GitBranch,
   GripVertical,
   ListChecks,
   Pencil,
@@ -13,7 +15,7 @@ import {
   Trash2,
   X,
 } from 'lucide-vue-next';
-import type { CreateNodeInput, NodeSummary, TreeNode, UpdateNodeInput } from '../types/api';
+import type { CreateNodeInput, NodeKind, NodeSummary, TreeNode, UpdateNodeInput } from '../types/api';
 import { normalizeTags, parseTagInput, tagBadgeStyle } from '../utils/tags';
 import TreeNodeItem from './TreeNodeItem.vue';
 
@@ -39,7 +41,7 @@ const MOVE_CANCEL_PX = 6;
 const AUTO_EXPAND_MS = 550;
 
 const searchQuery = ref('');
-const filterMode = ref<'all' | 'with_fragment' | 'stale'>('all');
+const filterMode = ref<'all' | 'with_fragment' | 'parallel' | 'stale'>('all');
 const selectedTags = reactive(new Set<string>());
 const expandedIds = reactive(new Set<number>());
 const selectMode = ref(false);
@@ -77,11 +79,22 @@ const modalMode = ref<'create' | 'edit'>('create');
 const modalForm = reactive({
   id: 0,
   parentId: null as number | null,
+  kind: 'normal' as NodeKind,
   title: '',
   conditionNote: '',
   tags: [] as string[],
   tagDraft: '',
 });
+
+// Floating "Create next-level chapter" choice menu
+const addMenu = reactive({
+  open: false,
+  parentId: 0,
+  parentTitle: '',
+  left: 0,
+  top: 0,
+});
+const addMenuRef = ref<HTMLElement | null>(null);
 
 // Quick chapter tag editor modal state
 const tagEditorOpen = ref(false);
@@ -133,6 +146,10 @@ const hasActiveFilters = computed(
   () => Boolean(searchQuery.value.trim()) || filterMode.value !== 'all' || selectedTags.size > 0
 );
 
+const parallelNodesCount = computed(
+  () => props.nodes.filter((n) => n.kind === 'parallel').length
+);
+
 const childrenCountById = computed(() => {
   const counts = new Map<number, number>();
   for (const n of props.nodes) {
@@ -166,6 +183,7 @@ function matchesFilter(node: TreeNode, q: string, effectiveTags: ReadonlySet<str
   const passesMode =
     filterMode.value === 'all' ||
     (filterMode.value === 'with_fragment' && node.hasFragment) ||
+    (filterMode.value === 'parallel' && node.kind === 'parallel') ||
     (filterMode.value === 'stale' && node.staleBindingCount > 0);
   if (!passesMode) return false;
   if (selectedTags.size > 0) {
@@ -210,11 +228,16 @@ const dropTargetPosition = computed(() =>
 
 const dragHintText = computed(() => {
   if (!dropTarget.value) return '拖至左侧章节目录松手放置（Esc 取消）';
-  if (dropTarget.value.type === 'root-end') return '移至根目录末尾';
+  if (dropTarget.value.type === 'root-end') {
+    const source = dragState.sourceId !== null ? nodeById.value.get(dragState.sourceId) : null;
+    return source?.kind === 'parallel'
+      ? '移至根目录末尾（转为常规根章节）'
+      : '移至根目录末尾';
+  }
   const name = dropTarget.value.targetTitle;
   if (dropTarget.value.position === 'before') return `插到「${name}」上方`;
   if (dropTarget.value.position === 'after') return `插到「${name}」下方`;
-  return `放入「${name}」作为子章节`;
+  return `放入「${name}」作为下一级章节`;
 });
 
 function collectSubtreeIds(rootId: number): Set<number> {
@@ -490,8 +513,53 @@ function onWindowKeyDown(e: KeyboardEvent) {
   }
 }
 
+function closeAddMenu() {
+  if (!addMenu.open) return;
+  addMenu.open = false;
+  window.removeEventListener('pointerdown', onAddMenuOutsidePointerDown, true);
+  window.removeEventListener('keydown', onAddMenuKeyDown);
+}
+
+function onAddMenuOutsidePointerDown(e: PointerEvent) {
+  const target = e.target as Node | null;
+  if (target && addMenuRef.value?.contains(target)) return;
+  closeAddMenu();
+}
+
+function onAddMenuKeyDown(e: KeyboardEvent) {
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    closeAddMenu();
+  }
+}
+
+function openAddMenu(payload: { node: TreeNode; anchorRect: DOMRect }) {
+  if (addMenu.open && addMenu.parentId === payload.node.id) {
+    closeAddMenu();
+    return;
+  }
+  closeAddMenu();
+  const menuWidth = 232;
+  const menuHeight = 132;
+  const maxLeft = Math.max(8, window.innerWidth - menuWidth - 8);
+  const maxTop = Math.max(8, window.innerHeight - menuHeight - 8);
+  addMenu.parentId = payload.node.id;
+  addMenu.parentTitle = payload.node.title;
+  addMenu.left = Math.min(Math.max(8, payload.anchorRect.left), maxLeft);
+  addMenu.top = Math.min(payload.anchorRect.bottom + 6, maxTop);
+  addMenu.open = true;
+  window.addEventListener('pointerdown', onAddMenuOutsidePointerDown, true);
+  window.addEventListener('keydown', onAddMenuKeyDown);
+}
+
+function chooseAddNextLevel(kind: NodeKind) {
+  const parentId = addMenu.parentId;
+  closeAddMenu();
+  openCreateModal(parentId, kind);
+}
+
 function handleRowPointerDown(payload: { node: TreeNode; event: PointerEvent }) {
-  if (modalOpen.value || tagEditorOpen.value || tagManagerOpen.value) return;
+  if (modalOpen.value || tagEditorOpen.value || tagManagerOpen.value || addMenu.open) return;
   cleanupPointerDrag();
   const { node, event } = payload;
   pressCandidate = node;
@@ -521,6 +589,7 @@ function handleRowPointerDown(payload: { node: TreeNode; event: PointerEvent }) 
 
 onBeforeUnmount(() => {
   cleanupPointerDrag();
+  closeAddMenu();
 });
 
 function handleSelectNode(id: number) {
@@ -571,10 +640,12 @@ function toggleModalTag(tag: string) {
   }
 }
 
-function openCreateModal(parentId: number | null) {
+function openCreateModal(parentId: number | null, kind: NodeKind = 'normal') {
+  closeAddMenu();
   modalMode.value = 'create';
   modalForm.id = 0;
   modalForm.parentId = parentId;
+  modalForm.kind = parentId === null ? 'normal' : kind;
   modalForm.title = '';
   modalForm.conditionNote = '';
   modalForm.tags = [];
@@ -583,9 +654,11 @@ function openCreateModal(parentId: number | null) {
 }
 
 function openEditModal(node: TreeNode) {
+  closeAddMenu();
   modalMode.value = 'edit';
   modalForm.id = node.id;
   modalForm.parentId = node.parentId;
+  modalForm.kind = node.parentId === null ? 'normal' : node.kind;
   modalForm.title = node.title;
   modalForm.conditionNote = node.conditionNote;
   modalForm.tags = normalizeTags(node.tags);
@@ -598,11 +671,13 @@ function submitModal() {
   if (!title) return;
   addModalTagDraft();
   const tags = normalizeTags(modalForm.tags);
+  const kind: NodeKind = modalForm.parentId === null ? 'normal' : modalForm.kind;
 
   if (modalMode.value === 'create') {
     if (modalForm.parentId !== null) expandedIds.add(modalForm.parentId);
     emit('create-node', {
       parentId: modalForm.parentId,
+      kind,
       title,
       conditionNote: modalForm.conditionNote.trim(),
       tags,
@@ -610,6 +685,7 @@ function submitModal() {
   } else {
     emit('update-node', {
       id: modalForm.id,
+      kind,
       title,
       conditionNote: modalForm.conditionNote.trim(),
       tags,
@@ -766,7 +842,7 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
       </div>
 
       <!-- Quick filter pills -->
-      <div class="flex items-center gap-1 text-[11px]">
+      <div class="flex flex-wrap items-center gap-1 text-[11px]">
         <button
           type="button"
           class="rounded px-2 py-0.5 transition-colors"
@@ -782,6 +858,14 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
           @click="filterMode = 'with_fragment'"
         >
           已有片段
+        </button>
+        <button
+          type="button"
+          class="rounded px-2 py-0.5 transition-colors"
+          :class="filterMode === 'parallel' ? 'bg-violet-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'"
+          @click="filterMode = 'parallel'"
+        >
+          并行{{ parallelNodesCount > 0 ? ` (${parallelNodesCount})` : '' }}
         </button>
         <button
           type="button"
@@ -860,7 +944,7 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
     </div>
 
     <!-- Tree List -->
-    <div ref="treeScrollRef" class="flex-1 overflow-y-auto p-2 space-y-0.5">
+    <div ref="treeScrollRef" class="flex-1 overflow-y-auto p-2 space-y-0.5" @scroll="closeAddMenu">
       <div
         v-if="visibleTree.length === 0"
         class="flex flex-col items-center justify-center py-14 text-center text-xs text-slate-400"
@@ -900,7 +984,7 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
         @select="handleSelectNode"
         @toggle-expand="toggleExpand"
         @toggle-check="toggleCheck"
-        @add-child="openCreateModal"
+        @open-add-menu="openAddMenu"
         @manage-tags="openTagEditor"
         @toggle-tag-filter="toggleTagFilter"
         @edit-node="openEditModal"
@@ -945,6 +1029,42 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
       </div>
     </Teleport>
 
+    <!-- Next-Level Chapter Type Popover -->
+    <Teleport to="body">
+      <div
+        v-if="addMenu.open"
+        ref="addMenuRef"
+        class="fixed z-[55] w-58 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl ring-1 ring-slate-900/5"
+        :style="{ left: `${addMenu.left}px`, top: `${addMenu.top}px` }"
+      >
+        <div class="truncate border-b border-slate-100 px-2 py-1 text-[11px] font-medium text-slate-400">
+          在「{{ addMenu.parentTitle }}」下新建
+        </div>
+        <button
+          type="button"
+          class="mt-1 flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-blue-50"
+          @click="chooseAddNextLevel('normal')"
+        >
+          <CornerDownRight class="mt-0.5 h-4 w-4 shrink-0 text-blue-600" />
+          <div class="min-w-0">
+            <div class="text-xs font-semibold text-slate-900">新建子章节</div>
+            <div class="text-[11px] leading-snug text-slate-500">常规下级目录，顺延说明书结构</div>
+          </div>
+        </button>
+        <button
+          type="button"
+          class="mt-0.5 flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-violet-50"
+          @click="chooseAddNextLevel('parallel')"
+        >
+          <GitBranch class="mt-0.5 h-4 w-4 shrink-0 text-violet-600" />
+          <div class="min-w-0">
+            <div class="text-xs font-semibold text-violet-900">新建并行子章节</div>
+            <div class="text-[11px] leading-snug text-slate-500">同级备选版本（如多套规格参数）</div>
+          </div>
+        </button>
+      </div>
+    </Teleport>
+
     <!-- Create / Edit Node Modal -->
     <div
       v-if="modalOpen"
@@ -954,7 +1074,15 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
       <div class="w-full max-w-md rounded-xl bg-white p-5 shadow-xl ring-1 ring-slate-200">
         <div class="mb-4 flex items-center justify-between">
           <h3 class="text-base font-semibold text-slate-900">
-            {{ modalMode === 'create' ? (modalForm.parentId ? '新建子章节' : '新建根章节') : '编辑章节信息' }}
+            {{
+              modalMode === 'create'
+                ? modalForm.parentId === null
+                  ? '新建根章节'
+                  : modalForm.kind === 'parallel'
+                    ? '新建并行子章节'
+                    : '新建子章节'
+                : '编辑章节信息'
+            }}
           </h3>
           <button type="button" class="text-slate-400 hover:text-slate-600" @click="modalOpen = false">
             <X class="h-4 w-4" />
@@ -962,6 +1090,50 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
         </div>
 
         <form class="space-y-3.5" @submit.prevent="submitModal">
+          <div v-if="modalForm.parentId !== null">
+            <label class="mb-1.5 block text-xs font-medium text-slate-700">章节类型</label>
+            <div class="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                class="flex items-start gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors"
+                :class="
+                  modalForm.kind === 'normal'
+                    ? 'border-blue-500 bg-blue-50/70 ring-1 ring-blue-200'
+                    : 'border-slate-200 bg-white hover:bg-slate-50'
+                "
+                @click="modalForm.kind = 'normal'"
+              >
+                <CornerDownRight
+                  class="mt-0.5 h-3.5 w-3.5 shrink-0"
+                  :class="modalForm.kind === 'normal' ? 'text-blue-600' : 'text-slate-400'"
+                />
+                <div class="min-w-0">
+                  <div class="text-xs font-semibold text-slate-900">常规子章节</div>
+                  <div class="text-[10px] text-slate-500">常规下级目录</div>
+                </div>
+              </button>
+              <button
+                type="button"
+                class="flex items-start gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors"
+                :class="
+                  modalForm.kind === 'parallel'
+                    ? 'border-violet-500 bg-violet-50/80 ring-1 ring-violet-200'
+                    : 'border-slate-200 bg-white hover:bg-slate-50'
+                "
+                @click="modalForm.kind = 'parallel'"
+              >
+                <GitBranch
+                  class="mt-0.5 h-3.5 w-3.5 shrink-0"
+                  :class="modalForm.kind === 'parallel' ? 'text-violet-600' : 'text-slate-400'"
+                />
+                <div class="min-w-0">
+                  <div class="text-xs font-semibold text-violet-950">并行子章节</div>
+                  <div class="text-[10px] text-slate-500">同级备选版本</div>
+                </div>
+              </button>
+            </div>
+          </div>
+
           <div>
             <label class="mb-1 block text-xs font-medium text-slate-700">章节标题 *</label>
             <input
@@ -969,7 +1141,11 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
               type="text"
               required
               autofocus
-              placeholder="例如：1.2 电气参数表（水冷高配版）"
+              :placeholder="
+                modalForm.kind === 'parallel'
+                  ? '例如：规格参数（水冷高配版 380V）'
+                  : '例如：1.2 电气参数表（水冷高配版）'
+              "
               class="w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
             />
           </div>
@@ -1069,8 +1245,21 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
             <div class="flex items-center gap-1.5">
               <Tag class="h-4 w-4 shrink-0 text-blue-600" />
               <h3 class="truncate text-base font-semibold text-slate-900">管理章节标签</h3>
-              <span class="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
-                {{ tagEditorNode.parentId === null ? '大章节' : '子章节' }}
+              <span
+                class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                :class="
+                  tagEditorNode.kind === 'parallel'
+                    ? 'bg-violet-100 text-violet-700'
+                    : 'bg-slate-100 text-slate-600'
+                "
+              >
+                {{
+                  tagEditorNode.parentId === null
+                    ? '大章节'
+                    : tagEditorNode.kind === 'parallel'
+                      ? '并行子章节'
+                      : '子章节'
+                }}
               </span>
             </div>
             <p class="mt-0.5 truncate text-xs text-slate-500">{{ tagEditorNode.title }}</p>

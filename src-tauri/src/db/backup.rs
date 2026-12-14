@@ -77,8 +77,20 @@ fn validate(conn: &Connection) -> Result<()> {
     if results.as_slice() != ["ok"] {
         return Err(invalid_backup(format!("SQLite integrity check failed: {}", results.join("; "))));
     }
-    const REQUIRED: [(&str, &str); 8] = [
-        ("nodes", "id,parent_id,sort_order,title,condition_note,tags_json,created_at,updated_at"),
+    let has_kind = conn.prepare("SELECT 1 FROM pragma_table_info('nodes') WHERE name = 'kind'")?.exists([])?;
+    let node_columns = if has_kind {
+        "id,parent_id,sort_order,title,condition_note,tags_json,created_at,updated_at,kind"
+    } else {
+        "id,parent_id,sort_order,title,condition_note,tags_json,created_at,updated_at"
+    };
+    validate_table(conn, "nodes", node_columns)?;
+    if has_kind && conn.prepare(
+        "SELECT 1 FROM nodes WHERE kind IS NULL OR kind COLLATE BINARY NOT IN ('normal', 'parallel')
+         OR (parent_id IS NULL AND kind = 'parallel')",
+    )?.exists([])? {
+        return Err(invalid_backup("Invalid chapter kind"));
+    }
+    const REQUIRED: [(&str, &str); 7] = [
         ("fragments", "id,node_id,raw_rtf,content_hash,parser_version,plain_text,preview_html,rtf_meta_json,created_at,updated_at"),
         ("preview_assets", "content_hash,mime_type,data,created_at"),
         ("fragment_assets", "fragment_id,asset_hash"),
@@ -214,6 +226,7 @@ impl Database {
         }
         let restored = (|| -> Result<Connection> {
             let conn = open_existing(&self.path)?;
+            nodes::migrate_nodes(&conn)?;
             storage::migrate_storage(&conn)?;
             fragments::refresh_non_editable_metadata(&conn)?;
             Ok(conn)
