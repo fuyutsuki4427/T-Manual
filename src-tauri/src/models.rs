@@ -284,6 +284,66 @@ pub struct WordExportResult {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AssemblyVariableUsageDto {
+    pub variable_id: i64,
+    pub key: String,
+    pub label: String,
+    pub category: String,
+    pub default_value: String,
+    pub effective_value: String,
+    pub chapter_count: usize,
+    pub occurrence_count: usize,
+    pub unresolved_count: usize,
+    pub node_ids: Vec<i64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssemblyChapterPreviewDto {
+    pub node_id: i64,
+    pub title: String,
+    pub kind: NodeKind,
+    pub condition_note: String,
+    pub tags: Vec<String>,
+    pub has_preview_html: bool,
+    pub ok: bool,
+    pub replaced_count: usize,
+    pub shape_replaced_count: usize,
+    pub unresolved_bindings: Vec<BindingIssue>,
+    pub conflicts: Vec<ConflictIssue>,
+    pub warnings: Vec<String>,
+    pub segment_previews: Vec<SegmentPreviewDto>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualAssemblyPreviewResult {
+    pub ok: bool,
+    pub total_chapters: usize,
+    pub total_replaced_count: usize,
+    pub total_shape_replaced_count: usize,
+    pub conflict_chapter_count: usize,
+    pub unresolved_chapter_count: usize,
+    pub chapters: Vec<AssemblyChapterPreviewDto>,
+    pub variables: Vec<AssemblyVariableUsageDto>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualAssemblyExportResult {
+    pub ok: bool,
+    pub path: String,
+    pub format: String,
+    pub bytes_len: u64,
+    pub chapter_count: usize,
+    pub total_replaced_count: usize,
+    pub total_shape_replaced_count: usize,
+    pub engine: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VariableDefDto {
     pub id: i64,
     pub key: String,

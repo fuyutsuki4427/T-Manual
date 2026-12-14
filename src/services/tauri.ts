@@ -10,6 +10,8 @@ import type {
   CreateBindingResult,
   CreateNodeInput,
   FragmentDetail,
+  ManualAssemblyExportResult,
+  ManualAssemblyPreviewResult,
   MatchHighlightDto,
   MoveNodeInput,
   NodeSummary,
@@ -102,6 +104,49 @@ export const api = {
   ) =>
     invoke<WordExportResult>('export_rendered_fragment_to_word', {
       nodeId,
+      presetId,
+      overrides,
+      targetPath,
+      allowUnresolved,
+    }),
+
+  // Manual Assembly
+  previewManualAssembly: (
+    nodeIds: number[],
+    presetId: number | null,
+    overrides: Record<string, string> | null
+  ) =>
+    invoke<ManualAssemblyPreviewResult>('preview_manual_assembly', {
+      nodeIds,
+      presetId,
+      overrides,
+    }),
+  pickAssemblyWordSavePath: async (defaultBaseName: string): Promise<string | null> => {
+    const safeName =
+      defaultBaseName
+        .replace(/[\\/:*?"<>|]/g, '_')
+        .replace(/\s+/g, ' ')
+        .replace(/[. ]+$/g, '')
+        .trim() || '整份说明书成品';
+    const chosen = await save({
+      title: '导出组装后的整份说明书',
+      defaultPath: `${safeName}.docx`,
+      filters: [
+        { name: 'Word 文档 (*.docx)', extensions: ['docx'] },
+        { name: 'Word 97-2003 文档 (*.doc)', extensions: ['doc'] },
+      ],
+    });
+    return typeof chosen === 'string' ? chosen : null;
+  },
+  exportAssembledManualToWord: (
+    nodeIds: number[],
+    presetId: number | null,
+    overrides: Record<string, string> | null,
+    targetPath: string,
+    allowUnresolved = false
+  ) =>
+    invoke<ManualAssemblyExportResult>('export_assembled_manual_to_word', {
+      nodeIds,
       presetId,
       overrides,
       targetPath,

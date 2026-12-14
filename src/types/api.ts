@@ -256,3 +256,55 @@ export interface CopyQueueItem {
   copied: boolean;
   lastCopiedAt: string | null;
 }
+
+export interface AssemblyVariableUsageDto {
+  variableId: number;
+  key: string;
+  label: string;
+  category: string;
+  defaultValue: string;
+  effectiveValue: string;
+  chapterCount: number;
+  occurrenceCount: number;
+  unresolvedCount: number;
+  nodeIds: number[];
+}
+
+export interface AssemblyChapterPreviewDto {
+  nodeId: number;
+  title: string;
+  kind: NodeKind;
+  conditionNote: string;
+  tags: string[];
+  hasPreviewHtml: boolean;
+  ok: boolean;
+  replacedCount: number;
+  shapeReplacedCount: number;
+  unresolvedBindings: BindingIssue[];
+  conflicts: ConflictIssue[];
+  warnings: string[];
+  segmentPreviews: SegmentPreviewDto[];
+}
+
+export interface ManualAssemblyPreviewResult {
+  ok: boolean;
+  totalChapters: number;
+  totalReplacedCount: number;
+  totalShapeReplacedCount: number;
+  conflictChapterCount: number;
+  unresolvedChapterCount: number;
+  chapters: AssemblyChapterPreviewDto[];
+  variables: AssemblyVariableUsageDto[];
+}
+
+export interface ManualAssemblyExportResult {
+  ok: boolean;
+  path: string;
+  format: 'docx' | 'doc' | 'rtf' | string;
+  bytesLen: number;
+  chapterCount: number;
+  totalReplacedCount: number;
+  totalShapeReplacedCount: number;
+  engine: string | null;
+  warnings: string[];
+}

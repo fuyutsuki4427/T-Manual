@@ -337,6 +337,157 @@ fn recapture_flags_exact_binding_until_explicit_rebind_and_preset_precedence() {
     assert!(db.list_presets().unwrap().iter().all(|preset| preset.values.is_empty()));
 }
 
+fn assembly_variable(db: &Database, key: &str, label: &str, category: &str) -> VariableDefDto {
+    db.upsert_variable(UpsertVariableInput {
+        id: None, key: key.into(), label: label.into(), category: category.into(),
+        default_value: "default".into(), description: String::new(),
+    }).unwrap()
+}
+
+fn assembly_global_binding(
+    db: &Database, fragment_id: i64, variable_id: i64, source: &str, scope: BindingScope,
+) {
+    db.create_binding(CreateBindingInput {
+        fragment_id, variable_id, mode: BindingMode::GlobalText, source_text: source.into(),
+        scope, segment_id: None, char_start: None, char_end: None,
+    }).unwrap();
+}
+
+#[test]
+fn manual_assembly_preview_aggregates_ordered_chapters_and_reports_binding_issues() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let container = create(&db, None, "Container");
+    let normal = create_tagged(&db, Some(container.id), "Standard", &["standard"]);
+    let parallel = db.create_node(CreateNodeInput {
+        parent_id: Some(container.id), title: "Alternative".into(),
+        condition_note: Some("Uses alternative equipment".into()), tags: None,
+        kind: Some(NodeKind::Parallel),
+    }).unwrap();
+    let shared = assembly_variable(&db, "shared", "Model", "B");
+    let preset_only = assembly_variable(&db, "preset_only", "Name", "A");
+    let stale_only = assembly_variable(&db, "stale_only", "Model", "B");
+    let conflict = assembly_variable(&db, "conflict", "Code", "B");
+    let normal_fragment = db.save_fragment(normal.id, br"{\rtf1 MODEL MODEL NAME}", Some(HtmlPreview {
+        html: "<p>MODEL MODEL NAME</p>".into(), assets: vec![],
+    }), vec![], vec![]).unwrap().fragment;
+    let parallel_fragment = db.save_fragment(parallel.id, br"{\rtf1 EXACT MODEL}", None, vec![], vec![])
+        .unwrap().fragment;
+    for fragment_id in [normal_fragment.id, parallel_fragment.id] {
+        assembly_global_binding(&db, fragment_id, shared.id, "MODEL", BindingScope::BodyOnly);
+    }
+    assembly_global_binding(&db, normal_fragment.id, preset_only.id, "NAME", BindingScope::BodyOnly);
+    let preset = db.create_preset("assembly".into(), None, None).unwrap();
+    db.set_preset_values(preset.id, VariableValues::from([
+        (shared.id.to_string(), "preset model".into()),
+        (preset_only.id.to_string(), "preset name".into()),
+    ])).unwrap();
+    let ids = [parallel.id, container.id, normal.id, i64::MAX, parallel.id, normal.id];
+    let preview = || db.preview_manual_assembly(&ids, Some(preset.id), Some(VariableValues::from([
+        (shared.id.to_string(), "override".into()),
+    ]))).unwrap();
+    let result = preview();
+    assert!(result.ok);
+    assert_eq!(result.total_chapters, 2);
+    assert_eq!(result.total_replaced_count, 4);
+    assert_eq!(result.total_shape_replaced_count, 0);
+    let [first, second] = result.chapters.as_slice() else { panic!("expected two chapters") };
+    assert_eq!((first.node_id, first.kind), (parallel.id, NodeKind::Parallel));
+    assert_eq!(first.title, "Alternative");
+    assert_eq!(first.condition_note, "Uses alternative equipment");
+    assert!(!first.has_preview_html);
+    assert_eq!((second.node_id, second.kind), (normal.id, NodeKind::Normal));
+    assert_eq!(second.tags, ["standard"]);
+    assert!(second.has_preview_html);
+    assert_eq!(second.segment_previews[0].rendered_text, "override override preset name");
+    let [name, model] = result.variables.as_slice() else { panic!("expected two variables") };
+    assert_eq!((name.variable_id, name.effective_value.as_str()), (preset_only.id, "preset name"));
+    assert_eq!((model.variable_id, model.key.as_str(), model.default_value.as_str()), (shared.id, "shared", "default"));
+    assert_eq!(model.effective_value, "override");
+    assert_eq!(model.node_ids, [parallel.id, normal.id]);
+    assert_eq!((model.chapter_count, model.occurrence_count, model.unresolved_count), (2, 3, 0));
+
+    for _ in 0..2 {
+        db.create_binding(CreateBindingInput {
+            fragment_id: parallel_fragment.id, variable_id: stale_only.id, mode: BindingMode::ExactOccurrence,
+            source_text: "EXACT".into(), scope: BindingScope::BodyOnly, segment_id: Some(0),
+            char_start: Some(0), char_end: Some(5),
+        }).unwrap();
+    }
+    db.save_fragment(parallel.id, br"{\rtf1 EXACT MODEL updated}", None, vec![], vec![]).unwrap();
+    assembly_global_binding(&db, normal_fragment.id, conflict.id, "MODEL", BindingScope::BodyOnly);
+    let result = preview();
+    assert!(!result.ok);
+    assert_eq!((result.conflict_chapter_count, result.unresolved_chapter_count), (1, 1));
+    assert_eq!(result.total_replaced_count, 1);
+    assert!(!result.chapters[0].ok);
+    assert!(result.chapters[0].conflicts.is_empty());
+    assert_eq!(result.chapters[0].unresolved_bindings.len(), 2);
+    assert!(!result.chapters[1].ok);
+    assert!(result.chapters[1].unresolved_bindings.is_empty());
+    assert_eq!(result.chapters[1].conflicts.len(), 2);
+    assert_eq!(result.variables.iter().map(|variable| variable.variable_id).collect::<Vec<_>>(),
+        [preset_only.id, conflict.id, shared.id, stale_only.id]);
+    let stale = &result.variables[3];
+    assert_eq!(stale.node_ids, [parallel.id]);
+    assert_eq!((stale.chapter_count, stale.occurrence_count, stale.unresolved_count), (1, 0, 2));
+    assert_eq!(stale.effective_value, "default");
+}
+
+#[test]
+fn manual_assembly_render_checks_binding_errors_and_prepares_ordered_rtf_chunks() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let container = create(&db, None, "Container");
+    let body = create(&db, Some(container.id), "Body");
+    let shape = create_parallel(&db, container.id, "Shape");
+    let variable = variable(&db);
+    let rotated = concat!(
+        r"{\rtf1{\shpgrp {\shp {\*\shpinst \shplid1050 ",
+        r"{\sp {\sn shapeType}{\sv 202}}{\sp {\sn Rotation}{\sv -5898240}}",
+        r"{\sp {\sn anchorText}{\sv 0}}{\sp {\sn txflTextFlow}{\sv 0}}{\sp {\sn fFilled}{\sv 0}}{\sp {\sn fLine}{\sv 0}}",
+        r"{\shptxt \pard \plain \ql {\fs28 F}{\par }}}{\shprslt {\pict }}}}}",
+    );
+    let shape_fragment = db.save_fragment(shape.id, rotated.as_bytes(), None, vec![], vec![]).unwrap().fragment;
+    let body_fragment = db.save_fragment(body.id, br"{\rtf1 A100 unchanged}", None, vec![], vec![])
+        .unwrap().fragment;
+    assembly_global_binding(&db, shape_fragment.id, variable.id, "F", BindingScope::ShapeOnly);
+    assembly_global_binding(&db, body_fragment.id, variable.id, "A100", BindingScope::BodyOnly);
+    db.create_binding(CreateBindingInput {
+        fragment_id: body_fragment.id, variable_id: variable.id, mode: BindingMode::ExactOccurrence,
+        source_text: "unchanged".into(), scope: BindingScope::BodyOnly, segment_id: Some(0),
+        char_start: Some(5), char_end: Some(14),
+    }).unwrap();
+    db.save_fragment(body.id, br"{\rtf1 A100 unchanged text}", None, vec![], vec![]).unwrap();
+    let ids = [shape.id, container.id, body.id, shape.id];
+    assert_eq!(db.manual_assembly_chapter_count(&ids).unwrap(), 2);
+    let render = |allow| db.render_manual_assembly(&ids, None, Some(VariableValues::from([
+        (variable.id.to_string(), "replacement".into()),
+    ])), allow);
+    let error = render(false).unwrap_err();
+    assert_eq!(error.code, "UNRESOLVED_BINDINGS");
+    assert!(error.message.contains("章节「Body」"));
+    let result = render(true).unwrap();
+    assert_eq!((result.chapter_count, result.total_replaced_count, result.total_shape_replaced_count), (2, 2, 1));
+    assert!(result.warnings.iter().any(|warning| warning.starts_with("「Body」")));
+    let [shape_rtf, body_rtf] = result.rtf_chapters.as_slice() else { panic!("expected two RTF chapters") };
+    let prepared = std::str::from_utf8(shape_rtf).unwrap();
+    assert!(prepared.contains(r"txflTextFlow}{\sv 2"));
+    assert!(prepared.contains("replacement"));
+    assert_eq!(crate::rtf::parse(body_rtf).plain_text(), "replacement unchanged text");
+
+    let conflict = assembly_variable(&db, "conflict", "Conflict", "A");
+    assembly_global_binding(&db, body_fragment.id, conflict.id, "A100", BindingScope::BodyOnly);
+    for allow in [false, true] {
+        let error = render(allow).unwrap_err();
+        assert_eq!(error.code, "BINDING_CONFLICT");
+        assert!(error.message.contains("章节「Body」"));
+    }
+    let error = db.render_manual_assembly(&[container.id, i64::MAX], None, None, true).unwrap_err();
+    assert_eq!(error.code, "INVALID_INPUT");
+    assert_eq!(error.message, "请至少选择一个已录入内容的章节进行组装");
+}
+
 #[test]
 fn opening_and_restoring_refreshes_recoverable_fragment_metadata() {
     let dir = TestDir::new();

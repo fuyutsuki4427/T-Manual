@@ -4,6 +4,7 @@ use crate::models::*;
 use crate::rtf::{self, replacer, ParsedRtf, PARSER_VERSION};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 
 struct Fragment {
     id: i64,
@@ -16,7 +17,8 @@ struct Fragment {
 }
 
 const FRAGMENT_SELECT: &str =
-    "SELECT f.id, f.node_id, f.raw_rtf, f.content_hash, f.parser_version, f.preview_html,
+    "SELECT f.id, f.node_id, f.raw_rtf, f.content_hash, f.parser_version,
+            CASE WHEN ?2 THEN f.preview_html END,
             f.updated_at, b.encoding, b.raw_size, b.data
      FROM fragments f LEFT JOIN rtf_blobs b ON b.content_hash = f.content_hash";
 
@@ -42,9 +44,9 @@ pub(super) fn refresh_non_editable_metadata(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn read_fragment(conn: &Connection, filter: &str, id: i64) -> Result<Option<Fragment>> {
+fn read_fragment(conn: &Connection, filter: &str, id: i64, include_html: bool) -> Result<Option<Fragment>> {
     let mut statement = conn.prepare_cached(&format!("{FRAGMENT_SELECT} WHERE {filter} = ?1"))?;
-    let mut rows = statement.query([id])?;
+    let mut rows = statement.query(params![id, include_html])?;
     rows.next()?.map(fragment_row).transpose()
 }
 
@@ -66,7 +68,7 @@ fn fragment_row(row: &Row<'_>) -> Result<Fragment> {
 }
 
 fn fragment_for_node(conn: &Connection, node_id: i64) -> Result<Option<Fragment>> {
-    read_fragment(conn, "f.node_id", node_id)
+    read_fragment(conn, "f.node_id", node_id, true)
 }
 
 fn required_fragment(conn: &Connection, node_id: i64) -> Result<Fragment> {
@@ -76,7 +78,7 @@ fn required_fragment(conn: &Connection, node_id: i64) -> Result<Fragment> {
 }
 
 fn fragment_by_id(conn: &Connection, id: i64) -> Result<Fragment> {
-    read_fragment(conn, "f.id", id)?.ok_or_else(|| AppError::missing("Fragment", id))
+    read_fragment(conn, "f.id", id, true)?.ok_or_else(|| AppError::missing("Fragment", id))
 }
 
 const BINDING_SELECT: &str = "
@@ -152,6 +154,77 @@ fn detail(conn: &Connection, fragment: Fragment) -> Result<FragmentDetail> {
         plain_text: parsed.plain_text(), preview_html, segments: parsed.segments.iter().map(|s| s.dto()).collect(),
         rtf_meta: parsed.meta, bindings, updated_at: fragment.updated_at,
     })
+}
+
+struct AssemblyChapter {
+    node_id: i64,
+    title: String,
+    kind: NodeKind,
+    condition_note: String,
+    tags: Vec<String>,
+    has_preview_html: bool,
+}
+
+fn assembly_chapters(conn: &Connection, node_ids: &[i64]) -> Result<Vec<AssemblyChapter>> {
+    let mut select = conn.prepare_cached(
+        "SELECT n.title, n.kind, n.condition_note, n.tags_json, f.preview_html IS NOT NULL
+         FROM nodes n JOIN fragments f ON f.node_id = n.id WHERE n.id = ?1",
+    )?;
+    let mut seen = HashSet::new();
+    let mut chapters = Vec::new();
+    for &node_id in node_ids.iter().filter(|&&id| seen.insert(id)) {
+        let chapter = select.query_row([node_id], |row| {
+            let kind = match row.get::<_, String>(1)?.as_str() {
+                "normal" => NodeKind::Normal,
+                "parallel" => NodeKind::Parallel,
+                value => return Err(rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    AppError::invalid(format!("Unknown node kind {value:?}")).into(),
+                )),
+            };
+            Ok(AssemblyChapter {
+                node_id, title: row.get(0)?, kind, condition_note: row.get(2)?,
+                tags: json_column(row, 3)?, has_preview_html: row.get(4)?,
+            })
+        }).optional()?;
+        chapters.extend(chapter);
+    }
+    Ok(chapters)
+}
+
+fn assembly_variables(
+    conn: &Connection,
+    preset_id: Option<i64>,
+    overrides: Option<VariableValues>,
+) -> Result<(VariableValues, Vec<AssemblyVariableUsageDto>)> {
+    let variables = collect(conn,
+        "SELECT id, key, label, category, default_value FROM variable_defs ORDER BY category, label, id",
+        [], |row| Ok(AssemblyVariableUsageDto {
+            variable_id: row.get(0)?, key: row.get(1)?, label: row.get(2)?,
+            category: row.get(3)?, default_value: row.get(4)?, effective_value: String::new(),
+            chapter_count: 0, occurrence_count: 0, unresolved_count: 0, node_ids: Vec::new(),
+        }),
+    )?;
+    let mut values: VariableValues = variables.iter()
+        .map(|variable| (variable.variable_id.to_string(), variable.default_value.clone()))
+        .collect();
+    if let Some(id) = preset_id {
+        values.extend(super::library::preset(conn, id)?.values);
+    }
+    if let Some(overrides) = overrides {
+        values.extend(overrides);
+    }
+    Ok((values, variables))
+}
+
+#[derive(Debug)]
+pub struct RenderedAssembly {
+    pub rtf_chapters: Vec<Vec<u8>>,
+    pub chapter_count: usize,
+    pub total_replaced_count: usize,
+    pub total_shape_replaced_count: usize,
+    pub warnings: Vec<String>,
 }
 
 impl Database {
@@ -264,6 +337,114 @@ impl Database {
             values.extend(overrides);
         }
         Ok(replacer::render(&fragment.raw, &parsed, &fragment.content_hash, &bindings, &values, produce_rtf))
+    }
+
+    pub(crate) fn manual_assembly_chapter_count(&self, node_ids: &[i64]) -> Result<usize> {
+        Ok(assembly_chapters(self.connection()?, node_ids)?.len())
+    }
+
+    pub fn preview_manual_assembly(
+        &self,
+        node_ids: &[i64],
+        preset_id: Option<i64>,
+        overrides: Option<VariableValues>,
+    ) -> Result<ManualAssemblyPreviewResult> {
+        let conn = self.connection()?;
+        let (values, mut variables) = assembly_variables(conn, preset_id, overrides)?;
+        let mut usage: HashMap<_, _> = variables.iter_mut()
+            .map(|variable| (variable.variable_id, variable)).collect();
+        let mut chapters = Vec::new();
+        for chapter in assembly_chapters(conn, node_ids)? {
+            let Some(fragment) = read_fragment(conn, "f.node_id", chapter.node_id, false)? else {
+                continue;
+            };
+            let parsed = rtf::parse(&fragment.raw);
+            let bindings = bindings(conn, fragment.id)?;
+            let preview = replacer::render(
+                &fragment.raw, &parsed, &fragment.content_hash, &bindings, &values, false,
+            ).preview;
+            for binding in &bindings {
+                if let Some(variable) = usage.get_mut(&binding.variable_id) {
+                    if variable.node_ids.last() != Some(&chapter.node_id) {
+                        variable.node_ids.push(chapter.node_id);
+                    }
+                    variable.occurrence_count += replacer::highlights(&parsed, &fragment.content_hash, binding)
+                        .into_iter().filter(|highlight| !highlight.stale).count();
+                }
+            }
+            for issue in &preview.unresolved_bindings {
+                if let Some(variable) = usage.get_mut(&issue.variable_id) {
+                    variable.unresolved_count += 1;
+                }
+            }
+            chapters.push(AssemblyChapterPreviewDto {
+                node_id: chapter.node_id, title: chapter.title, kind: chapter.kind,
+                condition_note: chapter.condition_note, tags: chapter.tags,
+                has_preview_html: chapter.has_preview_html,
+                ok: preview.ok, replaced_count: preview.replaced_count,
+                shape_replaced_count: preview.shape_replaced_count,
+                unresolved_bindings: preview.unresolved_bindings, conflicts: preview.conflicts,
+                warnings: preview.warnings, segment_previews: preview.segment_previews,
+            });
+        }
+        variables.retain(|variable| !variable.node_ids.is_empty());
+        for variable in &mut variables {
+            variable.chapter_count = variable.node_ids.len();
+            variable.effective_value = values[&variable.variable_id.to_string()].clone();
+        }
+        let conflict_chapter_count = chapters.iter().filter(|chapter| !chapter.conflicts.is_empty()).count();
+        let unresolved_chapter_count = chapters.iter().filter(|chapter| !chapter.unresolved_bindings.is_empty()).count();
+        Ok(ManualAssemblyPreviewResult {
+            ok: conflict_chapter_count == 0 && unresolved_chapter_count == 0,
+            total_chapters: chapters.len(),
+            total_replaced_count: chapters.iter().map(|chapter| chapter.replaced_count).sum(),
+            total_shape_replaced_count: chapters.iter().map(|chapter| chapter.shape_replaced_count).sum(),
+            conflict_chapter_count, unresolved_chapter_count, chapters, variables,
+        })
+    }
+
+    pub fn render_manual_assembly(
+        &self,
+        node_ids: &[i64],
+        preset_id: Option<i64>,
+        overrides: Option<VariableValues>,
+        allow_unresolved: bool,
+    ) -> Result<RenderedAssembly> {
+        let conn = self.connection()?;
+        let chapters = assembly_chapters(conn, node_ids)?;
+        if chapters.is_empty() {
+            return Err(AppError::invalid("请至少选择一个已录入内容的章节进行组装"));
+        }
+        let (values, _) = assembly_variables(conn, preset_id, overrides)?;
+        let mut rtf_chapters = Vec::with_capacity(chapters.len());
+        let mut total_replaced_count = 0;
+        let mut total_shape_replaced_count = 0;
+        let mut warnings = Vec::new();
+        for chapter in chapters {
+            let Some(fragment) = read_fragment(conn, "f.node_id", chapter.node_id, false)? else {
+                continue;
+            };
+            let parsed = rtf::parse(&fragment.raw);
+            let bindings = bindings(conn, fragment.id)?;
+            let rendered = replacer::render(
+                &fragment.raw, &parsed, &fragment.content_hash, &bindings, &values, true,
+            );
+            let title = chapter.title;
+            let (mut bytes, result) = rendered.into_copy(allow_unresolved)
+                .map_err(|error| AppError::new(&error.code, format!("章节「{title}」{}", error.message)))?;
+            rtf::prepare_clipboard(&mut bytes);
+            rtf_chapters.push(bytes);
+            total_replaced_count += result.replaced_count;
+            total_shape_replaced_count += result.shape_replaced_count;
+            warnings.extend(result.warnings.into_iter().map(|warning| format!("「{title}」{warning}")));
+        }
+        if rtf_chapters.is_empty() {
+            return Err(AppError::invalid("请至少选择一个已录入内容的章节进行组装"));
+        }
+        Ok(RenderedAssembly {
+            chapter_count: rtf_chapters.len(), rtf_chapters, total_replaced_count,
+            total_shape_replaced_count, warnings,
+        })
     }
 
     pub fn create_binding(&self, input: CreateBindingInput) -> Result<CreateBindingResult> {

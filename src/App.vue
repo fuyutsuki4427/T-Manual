@@ -2,8 +2,10 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
   Archive,
+  ArrowLeft,
   BookOpen,
   CheckCircle2,
+  Layers,
   ListOrdered,
   SlidersHorizontal,
   XCircle,
@@ -28,6 +30,7 @@ import type {
 import ChapterTree from './components/ChapterTree.vue';
 import FragmentWorkspace from './components/FragmentWorkspace.vue';
 import VariablePanel from './components/VariablePanel.vue';
+import ManualAssemblyView from './components/ManualAssemblyView.vue';
 import CopyQueueDrawer from './components/CopyQueueDrawer.vue';
 import PresetManagerModal from './components/PresetManagerModal.vue';
 import BackupModal from './components/BackupModal.vue';
@@ -52,6 +55,7 @@ const copying = ref(false);
 const exporting = ref(false);
 
 // Modals & Drawers
+const activeView = ref<'editor' | 'assembly'>('editor');
 const presetModalOpen = ref(false);
 const backupModalOpen = ref(false);
 const queueOpen = ref(false);
@@ -827,6 +831,36 @@ function handleEnqueueCurrent() {
   }
 }
 
+function handleReplaceCopyQueueFromAssembly(nodeIds: number[]) {
+  const nextQueue: CopyQueueItem[] = [];
+  const seen = new Set<number>();
+  for (const id of nodeIds) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const node = nodes.value.find((n) => n.id === id);
+    if (node && node.hasFragment) {
+      nextQueue.push({
+        nodeId: node.id,
+        title: node.title,
+        conditionNote: node.conditionNote,
+        copied: false,
+        lastCopiedAt: null,
+      });
+    }
+  }
+  copyQueue.value = nextQueue;
+  queueIndex.value = 0;
+  if (nextQueue.length > 0) {
+    queueOpen.value = true;
+    notify(`已将组装清单的 ${nextQueue.length} 个章节导入按序复制队列`, 'success');
+  }
+}
+
+function handleJumpToEditor(nodeId: number) {
+  selectedNodeId.value = nodeId;
+  activeView.value = 'editor';
+}
+
 async function copyQueueCurrent(advance: boolean) {
   const item = copyQueue.value[queueIndex.value];
   if (!item) return;
@@ -1063,6 +1097,21 @@ onBeforeUnmount(() => {
       <div class="flex shrink-0 items-center gap-2">
         <button
           type="button"
+          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors"
+          :class="
+            activeView === 'assembly'
+              ? 'border-violet-600 bg-violet-600 text-white shadow-xs hover:bg-violet-700'
+              : 'border-violet-300 bg-violet-50 text-violet-700 hover:bg-violet-100'
+          "
+          @click="activeView = activeView === 'assembly' ? 'editor' : 'assembly'"
+        >
+          <ArrowLeft v-if="activeView === 'assembly'" class="h-3.5 w-3.5 shrink-0" />
+          <Layers v-else class="h-3.5 w-3.5 shrink-0" />
+          {{ activeView === 'assembly' ? '返回模板编辑' : '说明书组装' }}
+        </button>
+
+        <button
+          type="button"
           class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
           :title="`机型方案：${activePresetName}`"
           @click="presetModalOpen = true"
@@ -1102,8 +1151,8 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <!-- Main 3-Column Workstation -->
-    <div ref="workstationRef" class="flex min-h-0 flex-1 overflow-hidden">
+    <!-- Main 3-Column Workstation (Template Editor) -->
+    <div v-show="activeView === 'editor'" ref="workstationRef" class="flex min-h-0 flex-1 overflow-hidden">
       <ChapterTree
         ref="treeRef"
         :style="{ width: `${panelWidths.left}px` }"
@@ -1218,6 +1267,23 @@ onBeforeUnmount(() => {
         @enqueue-current="handleEnqueueCurrent"
       />
     </div>
+
+    <!-- Full-Width Manual Assembly Workstation -->
+    <ManualAssemblyView
+      v-if="activeView === 'assembly'"
+      :nodes="nodes"
+      :variables="variables"
+      :presets="presets"
+      :active-preset-id="activePresetId"
+      :overrides="overrides"
+      @change-preset="activePresetId = $event"
+      @open-preset-manager="presetModalOpen = true"
+      @update-override="handleUpdateOverride"
+      @save-override-to-preset="handleSaveOverrideToPreset"
+      @send-to-queue="handleReplaceCopyQueueFromAssembly"
+      @jump-to-editor="handleJumpToEditor"
+      @notify="notify($event.text, $event.kind)"
+    />
 
     <!-- Full-screen resize guard overlay (prevents sandboxed iframe from swallowing pointer events) -->
     <div

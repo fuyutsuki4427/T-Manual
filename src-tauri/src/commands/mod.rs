@@ -109,6 +109,16 @@ pub fn preview_rendered_fragment(
     Ok(state.database()?.render_fragment(node_id, preset_id, overrides, false)?.preview)
 }
 
+#[tauri::command]
+pub fn preview_manual_assembly(
+    state: State<'_, AppState>,
+    node_ids: Vec<i64>,
+    preset_id: Option<i64>,
+    overrides: Option<VariableValues>,
+) -> Result<ManualAssemblyPreviewResult> {
+    state.database()?.preview_manual_assembly(&node_ids, preset_id, overrides)
+}
+
 fn publish(window: &WebviewWindow, bytes: &mut Vec<u8>) -> Result<()> {
     crate::rtf::prepare_clipboard(bytes);
     #[cfg(windows)]
@@ -171,6 +181,44 @@ pub async fn export_rendered_fragment_to_word(
         engine: outcome.engine.map(str::to_string),
         warnings: result.warnings,
     })
+}
+
+#[tauri::command]
+pub async fn export_assembled_manual_to_word(
+    state: State<'_, AppState>,
+    node_ids: Vec<i64>,
+    preset_id: Option<i64>,
+    overrides: Option<VariableValues>,
+    target_path: String,
+    allow_unresolved: Option<bool>,
+) -> Result<ManualAssemblyExportResult> {
+    use crate::word_export::{self, ExportFormat};
+
+    let target = PathBuf::from(target_path);
+    let format = ExportFormat::from_path(&target)?;
+    let rendered = {
+        let db = state.database()?;
+        if format == ExportFormat::Rtf {
+            word_export::validate_assembly_format(format, db.manual_assembly_chapter_count(&node_ids)?)?;
+        }
+        db.render_manual_assembly(&node_ids, preset_id, overrides, allow_unresolved.unwrap_or(false))?
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome = word_export::export_merged_rtfs(&rendered.rtf_chapters, &target)?;
+        Ok(ManualAssemblyExportResult {
+            ok: true,
+            path: outcome.path,
+            format: outcome.format.to_owned(),
+            bytes_len: outcome.bytes_len,
+            chapter_count: rendered.chapter_count,
+            total_replaced_count: rendered.total_replaced_count,
+            total_shape_replaced_count: rendered.total_shape_replaced_count,
+            engine: outcome.engine.map(str::to_owned),
+            warnings: rendered.warnings,
+        })
+    })
+    .await
+    .map_err(|error| AppError::new("WORD_EXPORT_ERROR", format!("后台导出任务异常中止: {error}")))?
 }
 
 #[tauri::command]
