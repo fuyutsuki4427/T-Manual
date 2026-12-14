@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<customUI xmlns="http://schemas.microsoft.com/office/2006/01/customui" onLoad="OnAddinLoad">
+    <ribbon startFromScratch="false">
+        <tabs>
+            <tab id="TManualPocTab" label="T-Manual 验证">
+                <group id="TManualPocGroup" label="可行性测试">
+                    <button id="btnOpenTaskPane"
+                            label="打开验证侧边栏"
+                            size="large"
+                            onAction="OnAction"/>
+                </group>
+            </tab>
+        </tabs>
+    </ribbon>
+</customUI>

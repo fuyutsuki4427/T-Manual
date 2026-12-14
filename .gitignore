@@ -1,0 +1,14 @@
+poc/dist/
+poc/dist-rtf/
+poc/*.zip
+poc/poc_data/
+dist/
+data/
+node_modules/
+src-tauri/target/
+*.exe
+*.pdb
+*.log
+.vs/
+bin/
+obj/
