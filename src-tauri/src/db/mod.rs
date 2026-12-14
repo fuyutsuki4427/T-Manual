@@ -2,14 +2,15 @@ mod backup;
 mod fragments;
 mod library;
 mod nodes;
+mod storage;
 
 use crate::error::{AppError, Result};
-use crate::models::AppInfo;
+use crate::models::{AppInfo, CompactResult};
 use rusqlite::{Connection, OptionalExtension, Params, Row};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SCHEMA: &str = r#"
+const SCHEMA: &[&str] = &[r#"
 CREATE TABLE IF NOT EXISTS nodes(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     parent_id INTEGER NULL REFERENCES nodes(id) ON DELETE CASCADE,
@@ -76,7 +77,7 @@ CREATE TABLE IF NOT EXISTS preset_values(
     value TEXT NOT NULL,
     PRIMARY KEY(preset_id, variable_id)
 );
-"#;
+"#, storage::RTF_BLOBS_SCHEMA];
 
 pub struct Database {
     conn: Option<Connection>,
@@ -111,13 +112,17 @@ impl Database {
                 _ => error.into(),
             }
         })?;
-        conn.execute_batch(SCHEMA).map_err(|error| {
+        if conn.pragma_query_value(None, "page_count", |row| row.get::<_, u64>(0))? == 0 {
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+        }
+        conn.execute_batch(&SCHEMA.concat()).map_err(|error| {
             if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly) {
                 AppError::new("DATABASE_NOT_WRITABLE", error.to_string())
             } else {
                 error.into()
             }
         })?;
+        storage::migrate_storage(&conn)?;
         fragments::refresh_non_editable_metadata(&conn)?;
         Ok(Self { conn: Some(conn), path: path.to_owned() })
     }
@@ -127,15 +132,44 @@ impl Database {
     }
 
     pub fn app_info(&self, version: &str, data_dir: &Path, db_path: &Path) -> Result<AppInfo> {
-        Ok(self.connection()?.query_row(
+        let conn = self.connection()?;
+        let page_size: u64 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
+        let free_pages: u64 = conn.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+        let db_bytes_len = match fs::metadata(&self.path) {
+            Ok(metadata) => metadata.len(),
+            Err(_) => {
+                let page_count: u64 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
+                page_count * page_size
+            }
+        };
+        Ok(conn.query_row(
             "SELECT (SELECT count(*) FROM nodes), (SELECT count(*) FROM fragments),
                     (SELECT count(*) FROM variable_defs), (SELECT count(*) FROM presets)",
             [], |row| Ok(AppInfo {
                 version: version.into(), data_dir: data_dir.to_string_lossy().into_owned(),
                 db_path: db_path.to_string_lossy().into_owned(), total_nodes: row.get(0)?,
                 total_fragments: row.get(1)?, total_variables: row.get(2)?, total_presets: row.get(3)?,
+                db_bytes_len, reclaimable_bytes_len: free_pages * page_size,
             }),
         )?)
+    }
+
+    pub fn compact_database(&self) -> Result<CompactResult> {
+        let conn = self.connection()?;
+        let before_bytes_len = fs::metadata(&self.path)?.len();
+        let migrated_fragments = storage::migrate_storage(conn)?;
+        let tx = conn.unchecked_transaction()?;
+        storage::collect_unused_blobs(&tx)?;
+        collect_unused_assets(&tx)?;
+        tx.commit()?;
+        storage::vacuum_incremental_mode(conn)?;
+        let after_bytes_len = fs::metadata(&self.path)?.len();
+        Ok(CompactResult {
+            before_bytes_len,
+            after_bytes_len,
+            reclaimed_bytes_len: before_bytes_len.saturating_sub(after_bytes_len),
+            migrated_fragments,
+        })
     }
 }
 
@@ -200,13 +234,12 @@ fn json_column<T: serde::de::DeserializeOwned>(row: &Row<'_>, column: usize) -> 
     ))
 }
 
-fn collect_unused_assets(conn: &Connection) -> rusqlite::Result<()> {
+fn collect_unused_assets(conn: &Connection) -> rusqlite::Result<usize> {
     conn.execute(
         "DELETE FROM preview_assets WHERE NOT EXISTS
             (SELECT 1 FROM fragment_assets WHERE asset_hash = preview_assets.content_hash)",
         [],
-    )?;
-    Ok(())
+    )
 }
 
 #[cfg(test)]

@@ -11,6 +11,8 @@ export interface AppInfo {
   totalFragments: number;
   totalVariables: number;
   totalPresets: number;
+  dbBytesLen: number;
+  reclaimableBytesLen: number;
 }
 
 export interface NodeSummary {
@@ -221,6 +223,13 @@ export interface BackupResult {
   path: string;
   bytesLen: number;
   dbBytesLen: number;
+}
+
+export interface CompactResult {
+  beforeBytesLen: number;
+  afterBytesLen: number;
+  reclaimedBytesLen: number;
+  migratedFragments: number;
 }
 
 export interface CopyQueueItem {

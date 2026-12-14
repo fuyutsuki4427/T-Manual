@@ -645,6 +645,42 @@ async function handleDeleteVariable(id: number) {
 
 // ==================== Backup / Restore ====================
 
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function openBackupModal() {
+  backupModalOpen.value = true;
+  try {
+    appInfo.value = await api.getAppInfo();
+  } catch {
+    // Keep existing appInfo if refresh fails
+  }
+}
+
+async function handleCompactDatabase() {
+  try {
+    loading.value = true;
+    const res = await api.compactDatabase();
+    appInfo.value = await api.getAppInfo();
+    if (res.reclaimedBytesLen > 0) {
+      notify(
+        `数据库整理完成：${formatBytes(res.beforeBytesLen)} → ${formatBytes(res.afterBytesLen)}（已释放 ${formatBytes(res.reclaimedBytesLen)}）`,
+        'success'
+      );
+    } else {
+      notify(`数据库已是最紧凑状态（当前 ${formatBytes(res.afterBytesLen)}）`, 'info');
+    }
+  } catch (err) {
+    notify(`整理压缩数据库失败：${formatError(err)}`, 'error');
+  } finally {
+    loading.value = false;
+  }
+}
+
 async function handleExportZip() {
   try {
     const path = await api.pickBackupSavePath();
@@ -746,7 +782,7 @@ onMounted(async () => {
         <button
           type="button"
           class="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          @click="backupModalOpen = true"
+          @click="openBackupModal"
         >
           <Archive class="h-3.5 w-3.5 text-slate-500" />
           备份 / 恢复
@@ -846,6 +882,7 @@ onMounted(async () => {
       @close="backupModalOpen = false"
       @export-zip="handleExportZip"
       @import-zip="handleImportZip"
+      @compact-db="handleCompactDatabase"
     />
 
     <ConfirmModal

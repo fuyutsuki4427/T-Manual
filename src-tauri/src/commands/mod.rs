@@ -32,6 +32,11 @@ pub fn get_app_info(app: AppHandle, state: State<'_, AppState>) -> Result<AppInf
 }
 
 #[tauri::command]
+pub fn compact_database(state: State<'_, AppState>) -> Result<CompactResult> {
+    state.database()?.compact_database()
+}
+
+#[tauri::command]
 pub fn list_nodes(state: State<'_, AppState>) -> Result<Vec<NodeSummary>> {
     state.database()?.list_nodes()
 }

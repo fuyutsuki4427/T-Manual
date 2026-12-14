@@ -57,6 +57,21 @@ fn invalid_backup(reason: impl Into<String>) -> AppError {
     AppError::new("INVALID_BACKUP", reason)
 }
 
+fn validate_table(conn: &Connection, table: &str, required_columns: &str) -> Result<()> {
+    let sql: Option<String> = conn.query_row(
+        "SELECT sql FROM sqlite_schema WHERE name = ?1 AND type = 'table'",
+        [table], |row| row.get(0),
+    ).optional()?;
+    let columns = collect(conn, "SELECT name FROM pragma_table_info(?1) ORDER BY cid", [table],
+        |row| row.get::<_, String>(0))?;
+    if !sql.is_some_and(|sql| sql.to_ascii_uppercase().starts_with("CREATE TABLE ")) ||
+        !columns.iter().map(String::as_str).eq(required_columns.split(','))
+    {
+        return Err(invalid_backup(format!("Invalid T-Manual table {table}")));
+    }
+    Ok(())
+}
+
 fn validate(conn: &Connection) -> Result<()> {
     let results = collect(conn, "PRAGMA integrity_check", [], |row| row.get::<_, String>(0))?;
     if results.as_slice() != ["ok"] {
@@ -73,17 +88,24 @@ fn validate(conn: &Connection) -> Result<()> {
         ("preset_values", "preset_id,variable_id,value"),
     ];
     for (table, required_columns) in REQUIRED {
-        let sql: Option<String> = conn.query_row(
-            "SELECT sql FROM sqlite_schema WHERE name = ?1 AND type = 'table'",
-            [table], |row| row.get(0),
-        ).optional()?;
-        let columns = collect(conn, "SELECT name FROM pragma_table_info(?1) ORDER BY cid", [table],
-            |row| row.get::<_, String>(0))?;
-        if !sql.is_some_and(|sql| sql.to_ascii_uppercase().starts_with("CREATE TABLE ")) ||
-            !columns.iter().map(String::as_str).eq(required_columns.split(','))
-        {
-            return Err(invalid_backup(format!("Invalid T-Manual table {table}")));
+        validate_table(conn, table, required_columns)?;
+    }
+    let has_blobs = conn.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'rtf_blobs'")?.exists([])?;
+    let missing_blob_sql = if has_blobs {
+        validate_table(conn, "rtf_blobs", "content_hash,encoding,raw_size,data,created_at")?;
+        if conn.prepare(
+            "SELECT 1 FROM rtf_blobs WHERE encoding IS NULL OR encoding NOT IN ('raw', 'deflate')
+             OR typeof(raw_size) <> 'integer' OR raw_size < 0",
+        )?.exists([])? {
+            return Err(invalid_backup("Invalid stored RTF encoding or size"));
         }
+        "SELECT 1 FROM fragments f WHERE length(f.raw_rtf) = 0 AND NOT EXISTS
+            (SELECT 1 FROM rtf_blobs b WHERE b.content_hash = f.content_hash)"
+    } else {
+        "SELECT 1 FROM fragments WHERE length(raw_rtf) = 0"
+    };
+    if conn.prepare(missing_blob_sql)?.exists([])? {
+        return Err(invalid_backup("A fragment has no stored RTF bytes"));
     }
     let orphan = conn.prepare("PRAGMA foreign_key_check")?.exists([])?;
     let cycle: bool = conn.query_row(
@@ -192,6 +214,7 @@ impl Database {
         }
         let restored = (|| -> Result<Connection> {
             let conn = open_existing(&self.path)?;
+            storage::migrate_storage(&conn)?;
             fragments::refresh_non_editable_metadata(&conn)?;
             Ok(conn)
         })();

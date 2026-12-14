@@ -13,6 +13,17 @@ pub struct AppInfo {
     pub total_fragments: i64,
     pub total_variables: i64,
     pub total_presets: i64,
+    pub db_bytes_len: u64,
+    pub reclaimable_bytes_len: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactResult {
+    pub before_bytes_len: u64,
+    pub after_bytes_len: u64,
+    pub reclaimed_bytes_len: u64,
+    pub migrated_fragments: usize,
 }
 
 #[derive(Debug, Serialize)]

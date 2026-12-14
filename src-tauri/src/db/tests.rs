@@ -1,7 +1,10 @@
 use super::*;
+use crate::html_preview::{HtmlPreview, PreviewAsset};
 use crate::models::*;
 use crate::rtf::PARSER_VERSION;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::params;
+use sha2::{Digest, Sha256};
 
 pub struct TestDir(backup::Scratch, PathBuf);
 
@@ -128,18 +131,18 @@ fn opening_and_restoring_refreshes_recoverable_fragment_metadata() {
 
     let check_metadata = |db: &Database| {
         let conn = db.connection().unwrap();
-        let (meta, plain_text, version, stored_raw, hash, updated_at): (RtfMeta, String, i64, Vec<u8>, String, String) =
+        let (meta, plain_text, version, hash, updated_at): (RtfMeta, String, i64, String, String) =
             conn.query_row(
-                "SELECT rtf_meta_json, plain_text, parser_version, raw_rtf, content_hash, updated_at
+                "SELECT rtf_meta_json, plain_text, parser_version, content_hash, updated_at
                  FROM fragments WHERE id = ?1",
                 [fragment.id],
-                |row| Ok((json_column(row, 0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+                |row| Ok((json_column(row, 0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             ).unwrap();
         assert!(meta.editable);
         assert!(meta.parse_warnings.is_empty());
         assert_eq!(plain_text, "A100");
         assert_eq!(version, PARSER_VERSION);
-        assert_eq!(stored_raw, raw);
+        assert_eq!(db.raw_fragment(node.id).unwrap(), raw);
         assert_eq!(hash, fragment.content_hash);
         assert_eq!(updated_at, fragment.updated_at);
         let broken_version: i64 = conn.query_row(
@@ -153,6 +156,232 @@ fn opening_and_restoring_refreshes_recoverable_fragment_metadata() {
     check_metadata(&reopened);
     reopened.import_backup_zip(&backup).unwrap();
     check_metadata(&reopened);
+}
+
+fn binary_rtf(binary: &[u8]) -> Vec<u8> {
+    let prefix = format!(r"{{\rtf1{{\pict\bin{} ", binary.len());
+    [prefix.as_bytes(), binary, b"}Binary fixture}"].concat()
+}
+
+fn blob_count(db: &Database) -> i64 {
+    db.connection().unwrap().query_row("SELECT count(*) FROM rtf_blobs", [], |row| row.get(0)).unwrap()
+}
+
+fn pragma(db: &Database, name: &str) -> u64 {
+    db.connection().unwrap().pragma_query_value(None, name, |row| row.get(0)).unwrap()
+}
+
+#[test]
+fn compressed_rtf_round_trips_binary_and_reports_corruption() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let node = create(&db, None, "Binary fragment");
+    let raw = binary_rtf(&[0, 0xfe, b'}', b'\\'].repeat(32 * 1024));
+    let saved = db.save_fragment(node.id, &raw, None, vec![], vec![]).unwrap();
+    let conn = db.connection().unwrap();
+    let (inline, encoding, size, stored): (Vec<u8>, String, usize, Vec<u8>) = conn.query_row(
+        "SELECT f.raw_rtf, b.encoding, b.raw_size, b.data FROM fragments f
+         JOIN rtf_blobs b ON b.content_hash = f.content_hash WHERE f.node_id = ?1",
+        [node.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).unwrap();
+    assert!(inline.is_empty());
+    assert_eq!(encoding, "deflate");
+    assert_eq!(size, raw.len());
+    assert!(stored.len() < raw.len());
+    assert_eq!(saved.fragment.rtf_bytes_len, raw.len());
+    assert_eq!(db.raw_fragment(node.id).unwrap(), raw);
+
+    conn.execute("UPDATE rtf_blobs SET raw_size = raw_size - 2", []).unwrap();
+    assert_eq!(db.raw_fragment(node.id).unwrap_err().code, "DATABASE_ERROR");
+    conn.execute("UPDATE rtf_blobs SET raw_size = raw_size + 2, data = substr(data, 1, length(data) - 1)", []).unwrap();
+    assert_eq!(db.raw_fragment(node.id).unwrap_err().code, "DATABASE_ERROR");
+    conn.execute("DELETE FROM rtf_blobs", []).unwrap();
+    assert_eq!(db.raw_fragment(node.id).unwrap_err().code, "DATABASE_ERROR");
+}
+
+#[test]
+fn identical_rtf_is_shared_by_captures_and_duplicates_until_last_reference_is_deleted() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let first = create(&db, None, "Original");
+    let second = create(&db, None, "Second capture");
+    let raw = br"{\rtf1 identical}";
+    for id in [first.id, second.id] {
+        db.save_fragment(id, raw, None, vec![], vec![]).unwrap();
+    }
+    assert_eq!(blob_count(&db), 1);
+    let nodes = db.duplicate_node(first.id, false).unwrap();
+    let duplicate = nodes.iter().find(|node| node.id != first.id && node.title == first.title).unwrap();
+    assert_eq!(blob_count(&db), 1);
+    assert_eq!(db.raw_fragment(duplicate.id).unwrap(), raw);
+
+    db.delete_node(first.id).unwrap();
+    assert_eq!(blob_count(&db), 1);
+    db.delete_fragment(second.id).unwrap();
+    assert_eq!(blob_count(&db), 1);
+    assert_eq!(db.raw_fragment(duplicate.id).unwrap(), raw);
+    db.delete_node(duplicate.id).unwrap();
+    assert_eq!(blob_count(&db), 0);
+}
+
+fn create_freelist(conn: &Connection) {
+    conn.execute_batch(
+        "CREATE TABLE scratch_space(data BLOB);
+         INSERT INTO scratch_space VALUES (zeroblob(1048576));
+         DROP TABLE scratch_space;",
+    ).unwrap();
+}
+
+#[test]
+fn overwrites_deletions_and_explicit_compaction_reclaim_disk_space() {
+    let dir = TestDir::new();
+    let path = dir.path().join("tmanual.db");
+    let db = Database::open(&path).unwrap();
+    assert_eq!(pragma(&db, "auto_vacuum"), 2);
+    let node = create(&db, None, "Large fragment");
+    let mut state = 1u32;
+    let binary: Vec<u8> = (0..512 * 1024).map(|_| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state as u8
+    }).collect();
+    let raw = binary_rtf(&binary);
+    let bytes = || fs::metadata(&path).unwrap().len();
+    db.save_fragment(node.id, &raw, None, vec![], vec![]).unwrap();
+    let conn = db.connection().unwrap();
+    let encoding: String = conn.query_row("SELECT encoding FROM rtf_blobs", [], |row| row.get(0)).unwrap();
+    assert_eq!(encoding, "raw");
+    assert_eq!(db.raw_fragment(node.id).unwrap(), raw);
+
+    let with_large_fragment = bytes();
+    db.save_fragment(node.id, br"{\rtf1 small}", None, vec![], vec![]).unwrap();
+    assert_eq!(blob_count(&db), 1);
+    assert!(bytes() + 400 * 1024 < with_large_fragment);
+    assert_eq!(pragma(&db, "freelist_count"), 0);
+    db.save_fragment(node.id, &raw, None, vec![], vec![]).unwrap();
+    let before_delete = bytes();
+    db.delete_fragment(node.id).unwrap();
+    assert!(bytes() + 400 * 1024 < before_delete);
+    assert_eq!(pragma(&db, "freelist_count"), 0);
+
+    create_freelist(conn);
+    conn.execute("INSERT INTO rtf_blobs VALUES ('orphan', 'raw', 1, x'00', 'fixture')", []).unwrap();
+    conn.execute("INSERT INTO preview_assets VALUES ('orphan', 'image/bmp', x'00', 'fixture')", []).unwrap();
+    let info = || db.app_info("test", dir.path(), &path).unwrap();
+    let before = info();
+    assert_eq!(before.db_bytes_len, bytes());
+    assert_eq!(before.reclaimable_bytes_len, pragma(&db, "freelist_count") * pragma(&db, "page_size"));
+    assert!(before.reclaimable_bytes_len > 0);
+    let compact = db.compact_database().unwrap();
+    assert_eq!(compact.before_bytes_len, before.db_bytes_len);
+    assert_eq!(compact.after_bytes_len, bytes());
+    assert!(compact.before_bytes_len > compact.after_bytes_len);
+    assert_eq!(compact.reclaimed_bytes_len, compact.before_bytes_len - compact.after_bytes_len);
+    assert_eq!(compact.migrated_fragments, 0);
+    assert_eq!(info().reclaimable_bytes_len, 0);
+    assert_eq!(blob_count(&db), 0);
+    assert!(!conn.prepare("SELECT 1 FROM preview_assets").unwrap().exists([]).unwrap());
+}
+
+fn zip_fixture(database: &Path, target: &Path) {
+    use std::io::Write;
+
+    let mut zip = zip::ZipWriter::new(fs::File::create(target).unwrap());
+    zip.start_file("tmanual.db", zip::write::SimpleFileOptions::default()).unwrap();
+    zip.write_all(&fs::read(database).unwrap()).unwrap();
+    zip.finish().unwrap();
+}
+
+#[test]
+fn legacy_database_open_and_backup_restore_migrate_and_compact_losslessly() {
+    let dir = TestDir::new();
+    let legacy_path = dir.path().join("legacy.db");
+    let backup_path = dir.path().join("legacy.zip");
+    let raw = binary_rtf(&[0, 0x91, 0xff, b'}'].repeat(256 * 1024));
+    let hash = hex::encode(Sha256::digest(&raw));
+    {
+        let conn = open_connection(&legacy_path).unwrap();
+        conn.execute_batch(SCHEMA[0]).unwrap();
+        conn.execute(
+            "INSERT INTO nodes(id, sort_order, title, created_at, updated_at)
+             VALUES (1, 0, 'Legacy', 'created', 'updated')", [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO fragments(id, node_id, raw_rtf, content_hash, parser_version, plain_text,
+                                   rtf_meta_json, created_at, updated_at)
+             VALUES (1, 1, ?1, ?2, ?3, 'Binary fixture', '{\"editable\":true}', 'created', 'updated')",
+            params![raw, hash, PARSER_VERSION],
+        ).unwrap();
+        create_freelist(&conn);
+        assert_eq!(conn.pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0)).unwrap(), 0);
+        assert!(conn.pragma_query_value(None, "freelist_count", |row| row.get::<_, i64>(0)).unwrap() > 0);
+    }
+    let legacy_size = fs::metadata(&legacy_path).unwrap().len();
+    zip_fixture(&legacy_path, &backup_path);
+    let check_migration = |db: &Database| {
+        assert_eq!(db.raw_fragment(1).unwrap(), raw);
+        assert_eq!(pragma(db, "auto_vacuum"), 2);
+        assert_eq!(pragma(db, "freelist_count"), 0);
+        assert_eq!(blob_count(db), 1);
+        let (inline, stored_hash, created_at): (usize, String, String) = db.connection().unwrap().query_row(
+            "SELECT length(f.raw_rtf), b.content_hash, b.created_at FROM fragments f
+             JOIN rtf_blobs b ON b.content_hash = f.content_hash",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(inline, 0);
+        assert_eq!(stored_hash, hash);
+        assert_eq!(created_at, "created");
+        assert!(fs::metadata(&db.path).unwrap().len() < legacy_size / 4);
+    };
+    let opened = Database::open(&legacy_path).unwrap();
+    check_migration(&opened);
+
+    let mut restored = Database::open(&dir.path().join("restored.db")).unwrap();
+    let imported = restored.import_backup_zip(&backup_path).unwrap();
+    assert_eq!(imported.db_bytes_len, legacy_size);
+    check_migration(&restored);
+}
+
+#[test]
+fn preview_assets_compress_bmp_and_preserve_png_and_resolved_data_urls() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let node = create(&db, None, "Images");
+    let pixels_size = 256u32 * 256 * 3;
+    let bmp_size = 54 + pixels_size;
+    let mut bmp = vec![0; bmp_size as usize];
+    bmp[..2].copy_from_slice(b"BM");
+    bmp[2..6].copy_from_slice(&bmp_size.to_le_bytes());
+    bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bmp[18..22].copy_from_slice(&256u32.to_le_bytes());
+    bmp[22..26].copy_from_slice(&256u32.to_le_bytes());
+    bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+    bmp[34..38].copy_from_slice(&pixels_size.to_le_bytes());
+    let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jq2kAAAAASUVORK5CYII=").unwrap();
+    let bmp_hash = hex::encode(Sha256::digest(&bmp));
+    let png_hash = hex::encode(Sha256::digest(&png));
+    let preview = HtmlPreview {
+        html: format!(r#"<img src="tmanual-asset://{bmp_hash}"><img src="tmanual-asset://{png_hash}">"#),
+        assets: vec![
+            PreviewAsset { hash: bmp_hash.clone(), mime: "image/bmp".into(), data: bmp.clone() },
+            PreviewAsset { hash: png_hash.clone(), mime: "image/png".into(), data: png.clone() },
+        ],
+    };
+    db.save_fragment(node.id, br"{\rtf1 images}", Some(preview), vec![], vec![]).unwrap();
+    let conn = db.connection().unwrap();
+    let stored = |hash: &str| -> Vec<u8> {
+        conn.query_row("SELECT data FROM preview_assets WHERE content_hash = ?1", [hash], |row| row.get(0)).unwrap()
+    };
+    let stored_bmp = stored(&bmp_hash);
+    assert!(stored_bmp.starts_with(storage::ASSET_DEFLATE_MAGIC));
+    assert!(stored_bmp.len() < bmp.len());
+    assert_eq!(stored(&png_hash), png);
+    let html = db.get_fragment(node.id).unwrap().unwrap().preview_html.unwrap();
+    assert!(html.contains(&format!("data:image/bmp;base64,{}", STANDARD.encode(&bmp))));
+    assert!(html.contains(&format!("data:image/png;base64,{}", STANDARD.encode(&png))));
 }
 
 #[test]
@@ -177,13 +406,7 @@ fn backup_restores_snapshot_keeps_previous_database_and_rejects_invalid_payload(
     conn.execute("INSERT INTO unrelated VALUES (?1)", params![1]).unwrap();
     drop(conn);
     let bad_zip = dir.path().join("bad.zip");
-    {
-        use std::io::Write;
-        let mut zip = zip::ZipWriter::new(fs::File::create(&bad_zip).unwrap());
-        zip.start_file("tmanual.db", zip::write::SimpleFileOptions::default()).unwrap();
-        zip.write_all(&fs::read(bad_db).unwrap()).unwrap();
-        zip.finish().unwrap();
-    }
+    zip_fixture(&bad_db, &bad_zip);
     assert_eq!(db.import_backup_zip(&bad_zip).unwrap_err().code, "INVALID_BACKUP");
     assert_eq!(db.list_nodes().unwrap()[0].title, "Snapshot");
     assert_eq!(previous.list_nodes().unwrap().len(), 2);

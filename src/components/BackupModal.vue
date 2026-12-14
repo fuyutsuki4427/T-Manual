@@ -3,6 +3,7 @@ import {
   Archive,
   Database,
   Download,
+  Minimize2,
   ShieldCheck,
   Upload,
   X,
@@ -19,7 +20,16 @@ const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'export-zip'): void;
   (e: 'import-zip'): void;
+  (e: 'compact-db'): void;
 }>();
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
 </script>
 
 <template>
@@ -47,6 +57,26 @@ const emit = defineEmits<{
         <div class="text-slate-600 break-all">
           数据目录：<span class="font-mono text-slate-800">{{ appInfo.dataDir }}</span>
         </div>
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-slate-600">
+          <div>
+            数据库体积：<span class="font-mono font-semibold text-slate-900">{{ formatBytes(appInfo.dbBytesLen) }}</span>
+            <span
+              v-if="appInfo.reclaimableBytesLen > 0"
+              class="ml-2 inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-medium text-amber-800"
+            >
+              可回收 {{ formatBytes(appInfo.reclaimableBytesLen) }}
+            </span>
+          </div>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+            :disabled="busy"
+            @click="emit('compact-db')"
+          >
+            <Minimize2 class="h-3.5 w-3.5 text-blue-600" />
+            整理压缩数据库
+          </button>
+        </div>
         <div class="grid grid-cols-4 gap-2 pt-1.5 text-center">
           <div class="rounded bg-white p-2 ring-1 ring-slate-200/70">
             <div class="text-base font-bold text-slate-900">{{ appInfo.totalNodes }}</div>
@@ -70,7 +100,7 @@ const emit = defineEmits<{
       <div class="flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 p-3 text-xs text-emerald-900">
         <ShieldCheck class="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
         <div class="leading-relaxed">
-          数据库采用 <strong>SQLite DELETE + FULL 同步模式</strong>，导出备份使用官方热备快照 API，导入前自动执行完整性校验并保留原有 <code>.bak</code> 备份，适配企业透明加密环境。
+          数据库采用 <strong>SQLite DELETE + FULL 同步模式</strong>，RTF 片段自动执行 <strong>100% 字节无损压缩与内容去重</strong>，并支持渐进回收空闲页；导出备份使用官方热备快照 API，导入前自动执行完整性校验并保留原有 <code>.bak</code> 备份，适配企业透明加密环境。
         </div>
       </div>
 

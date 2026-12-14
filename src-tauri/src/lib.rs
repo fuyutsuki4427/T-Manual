@@ -17,6 +17,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info,
+            commands::compact_database,
             commands::list_nodes,
             commands::create_node,
             commands::update_node,

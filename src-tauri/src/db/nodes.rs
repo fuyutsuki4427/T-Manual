@@ -185,7 +185,8 @@ impl Database {
     }
 
     pub fn delete_node(&self, id: i64) -> Result<()> {
-        let tx = self.connection()?.unchecked_transaction()?;
+        let conn = self.connection()?;
+        let tx = conn.unchecked_transaction()?;
         let parent = node(&tx, id)?.parent_id;
         let descendants = collect(&tx,
             "WITH RECURSIVE subtree(id, depth) AS (
@@ -201,8 +202,10 @@ impl Database {
             }
         }
         order_siblings(&tx, &siblings(&tx, parent)?, &now())?;
+        storage::collect_unused_blobs(&tx)?;
         collect_unused_assets(&tx)?;
         tx.commit()?;
+        storage::incremental_vacuum(conn)?;
         Ok(())
     }
 }

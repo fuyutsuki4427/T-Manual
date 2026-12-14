@@ -4,6 +4,7 @@ import type {
   AppInfo,
   BackupResult,
   CaptureResult,
+  CompactResult,
   CopyResult,
   CreateBindingInput,
   CreateBindingResult,
@@ -142,4 +143,5 @@ export const api = {
     invoke<BackupResult>('export_backup_zip', { targetPath }),
   importBackupZip: (zipPath: string) =>
     invoke<BackupResult>('import_backup_zip', { zipPath }),
+  compactDatabase: () => invoke<CompactResult>('compact_database'),
 };

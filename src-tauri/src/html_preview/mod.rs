@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-const IMAGE_LIMIT: usize = 5 * 1024 * 1024;
+pub(crate) const IMAGE_LIMIT: usize = 5 * 1024 * 1024;
 const TOTAL_LIMIT: usize = 20 * 1024 * 1024;
 const ASSET_SCHEME: &str = "tmanual-asset";
 const ASSET_PREFIX: &str = "tmanual-asset://";
