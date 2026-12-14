@@ -100,7 +100,7 @@ function onOpenAddMenu(e: MouseEvent) {
                   ? 'bg-blue-50 text-blue-900 font-medium ring-1 ring-blue-200'
                   : 'text-slate-700 hover:bg-slate-100',
       ]"
-      :style="{ paddingLeft: `${depth * 16 + 8}px` }"
+      :style="{ paddingLeft: `${Math.min(depth, 6) * 14 + 8}px` }"
       @pointerdown="onRowPointerDown"
       @click="emit('select', node.id)"
     >
@@ -226,10 +226,10 @@ function onOpenAddMenu(e: MouseEvent) {
         </div>
       </div>
 
-      <!-- Hover actions (hidden while dragging) -->
+      <!-- Hover actions (anchored inside right edge so narrow widths/deep nesting never clip buttons) -->
       <div
         v-if="draggedNodeId === null"
-        class="hidden shrink-0 items-center gap-0.5 rounded bg-white/90 px-1 py-0.5 shadow-sm ring-1 ring-slate-200/80 group-hover:flex"
+        class="absolute right-1 top-1 z-10 hidden items-center gap-0.5 rounded-md bg-white/95 px-1 py-0.5 shadow-md ring-1 ring-slate-200/90 backdrop-blur-xs group-hover:flex"
         @click.stop
       >
         <button

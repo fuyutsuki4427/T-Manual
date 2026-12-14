@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import {
   AlertTriangle,
   Check,
@@ -71,7 +71,9 @@ const emit = defineEmits<{
 
 const activeTab = ref<'binding' | 'html'>('binding');
 const showRenderedPreview = ref(false);
-const segmentEls = new Map<number, HTMLElement>();
+const segmentRowEls = new Map<number, HTMLElement>();
+const segmentTextEls = new Map<number, HTMLElement>();
+let pendingSelectionSeg: RtfSegmentDto | null = null;
 
 // Selection popover state
 const bindModalOpen = ref(false);
@@ -98,6 +100,7 @@ const bindForm = reactive({
 watch(
   () => props.node?.id,
   () => {
+    clearPendingSelection();
     activeTab.value = 'binding';
     showRenderedPreview.value = false;
     bindModalOpen.value = false;
@@ -140,11 +143,19 @@ const safeHtmlSrcDoc = computed(() => {
 </html>`;
 });
 
-function setSegmentEl(segmentId: number, el: unknown) {
+function setSegmentRowEl(segmentId: number, el: unknown) {
   if (el instanceof HTMLElement) {
-    segmentEls.set(segmentId, el);
+    segmentRowEls.set(segmentId, el);
   } else {
-    segmentEls.delete(segmentId);
+    segmentRowEls.delete(segmentId);
+  }
+}
+
+function setSegmentTextEl(segmentId: number, el: unknown) {
+  if (el instanceof HTMLElement) {
+    segmentTextEls.set(segmentId, el);
+  } else {
+    segmentTextEls.delete(segmentId);
   }
 }
 
@@ -183,7 +194,7 @@ function buildRuns(seg: RtfSegmentDto): TextRun[] {
   return runs;
 }
 
-// Convert UTF-16 DOM selection offset within a segment container into exact Unicode scalar index (matching Rust char offsets)
+// Convert UTF-16 DOM selection offset within a segment text container into exact Unicode scalar index (matching Rust char offsets)
 function computeScalarOffset(container: HTMLElement, targetNode: Node, targetOffset: number): number {
   const range = document.createRange();
   range.selectNodeContents(container);
@@ -192,23 +203,65 @@ function computeScalarOffset(container: HTMLElement, targetNode: Node, targetOff
   return Array.from(prefixText).length;
 }
 
+function clearPendingSelection() {
+  pendingSelectionSeg = null;
+  window.removeEventListener('mouseup', onWindowSelectionMouseUp);
+}
+
+function onSegmentMouseDown(seg: RtfSegmentDto, e: MouseEvent) {
+  if (e.button !== 0 || !props.fragment?.rtfMeta.editable || showRenderedPreview.value) return;
+  pendingSelectionSeg = seg;
+  window.removeEventListener('mouseup', onWindowSelectionMouseUp);
+  window.addEventListener('mouseup', onWindowSelectionMouseUp, { once: true });
+}
+
+function onWindowSelectionMouseUp() {
+  const seg = pendingSelectionSeg;
+  clearPendingSelection();
+  if (seg) {
+    processSegmentSelection(seg);
+  }
+}
+
 function onSegmentMouseUp(seg: RtfSegmentDto) {
+  if (pendingSelectionSeg && pendingSelectionSeg.segmentId !== seg.segmentId) {
+    return;
+  }
+  if (pendingSelectionSeg) {
+    clearPendingSelection();
+  }
+  processSegmentSelection(seg);
+}
+
+function processSegmentSelection(seg: RtfSegmentDto) {
   if (!props.fragment?.rtfMeta.editable || showRenderedPreview.value) return;
   const sel = window.getSelection();
   if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
 
-  const container = segmentEls.get(seg.segmentId);
+  const container = segmentTextEls.get(seg.segmentId);
   if (!container) return;
-  const range = sel.getRangeAt(0);
-  if (!container.contains(range.startContainer) || !container.contains(range.endContainer)) {
+  const rawRange = sel.getRangeAt(0);
+  if (!rawRange.intersectsNode(container)) {
     return;
   }
 
-  const charStart = computeScalarOffset(container, range.startContainer, range.startOffset);
-  const charEnd = computeScalarOffset(container, range.endContainer, range.endOffset);
-  if (charEnd <= charStart) return;
+  // Clamp selection cleanly to this segment's text node bounds so slight mouse overshoot outside the text still works
+  const segRange = document.createRange();
+  segRange.selectNodeContents(container);
+  const clamped = rawRange.cloneRange();
+  if (clamped.compareBoundaryPoints(Range.START_TO_START, segRange) < 0) {
+    clamped.setStart(segRange.startContainer, segRange.startOffset);
+  }
+  if (clamped.compareBoundaryPoints(Range.END_TO_END, segRange) > 0) {
+    clamped.setEnd(segRange.endContainer, segRange.endOffset);
+  }
+  if (clamped.collapsed) return;
 
+  const charStart = computeScalarOffset(container, clamped.startContainer, clamped.startOffset);
+  const charEnd = computeScalarOffset(container, clamped.endContainer, clamped.endOffset);
   const chars = Array.from(seg.text);
+  if (charEnd <= charStart || charStart < 0 || charEnd > chars.length) return;
+
   const selectedText = chars.slice(charStart, charEnd).join('');
   if (!selectedText.trim()) return;
 
@@ -280,18 +333,22 @@ function submitBind() {
 function scrollToSegment(segmentId: number) {
   activeTab.value = 'binding';
   nextTick(() => {
-    const el = segmentEls.get(segmentId);
+    const el = segmentRowEls.get(segmentId) ?? segmentTextEls.get(segmentId);
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   });
 }
 
+onBeforeUnmount(() => {
+  clearPendingSelection();
+});
+
 defineExpose({ scrollToSegment });
 </script>
 
 <template>
-  <main class="flex h-full min-w-0 flex-1 flex-col bg-slate-50/70">
+  <main class="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-slate-50/70">
     <!-- Empty state when no node is selected -->
     <div
       v-if="!node"
@@ -304,22 +361,23 @@ defineExpose({ scrollToSegment });
 
     <template v-else>
       <!-- Node Header Bar -->
-      <div class="border-b border-slate-200 bg-white px-5 py-3">
-        <div class="flex flex-wrap items-start justify-between gap-3">
-          <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-2">
+      <div class="border-b border-slate-200 bg-white px-4 py-3">
+        <div class="flex flex-wrap items-start justify-between gap-2.5">
+          <div class="min-w-[160px] flex-1">
+            <div class="flex flex-wrap items-center gap-1.5">
               <span
                 v-if="node.kind === 'parallel'"
                 class="inline-flex shrink-0 items-center gap-1 rounded-full bg-violet-100 px-2 py-0.5 text-[11px] font-medium text-violet-700 ring-1 ring-violet-200/80"
                 title="同级备选并行子章节"
               >
-                <GitBranch class="h-3 w-3" />
+                <GitBranch class="h-3 w-3 shrink-0" />
                 并行子章节
               </span>
-              <h1 class="truncate text-base font-semibold text-slate-900">{{ node.title }}</h1>
+              <h1 class="min-w-0 truncate text-base font-semibold text-slate-900">{{ node.title }}</h1>
               <span
                 v-if="node.conditionNote"
-                class="shrink-0 rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-medium text-indigo-700 ring-1 ring-indigo-200/70"
+                class="max-w-full truncate rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-medium text-indigo-700 ring-1 ring-indigo-200/70"
+                :title="node.conditionNote"
               >
                 {{ node.conditionNote }}
               </span>
@@ -348,30 +406,30 @@ defineExpose({ scrollToSegment });
             </div>
           </div>
 
-          <div class="flex shrink-0 items-center gap-2">
+          <div class="flex max-w-full flex-wrap items-center gap-2">
             <button
               type="button"
-              class="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-blue-700 disabled:opacity-50"
+              class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-blue-700 disabled:opacity-50"
               :disabled="loading"
               @click="emit('capture-clipboard')"
             >
-              <ClipboardPaste class="h-3.5 w-3.5" />
+              <ClipboardPaste class="h-3.5 w-3.5 shrink-0" />
               {{ fragment ? '重新从 WPS 剪贴板覆盖入库' : '从 WPS 剪贴板粘贴入库' }}
             </button>
             <button
               v-if="fragment"
               type="button"
-              class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50"
+              class="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50"
               title="直接复制未替换的原始 RTF 母体"
               @click="emit('copy-raw')"
             >
-              <Copy class="h-3.5 w-3.5" />
+              <Copy class="h-3.5 w-3.5 shrink-0" />
               复制原稿
             </button>
             <button
               v-if="fragment"
               type="button"
-              class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-500 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600"
+              class="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-500 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600"
               title="清空此节点的片段"
               @click="emit('delete-fragment')"
             >
@@ -385,23 +443,23 @@ defineExpose({ scrollToSegment });
           v-if="fragment"
           class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5"
         >
-          <div class="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-xs">
+          <div class="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-xs">
             <button
               type="button"
-              class="inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition-colors"
+              class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors"
               :class="activeTab === 'binding' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'"
               @click="activeTab = 'binding'"
             >
-              <FileCode2 class="h-3.5 w-3.5" />
+              <FileCode2 class="h-3.5 w-3.5 shrink-0" />
               标变量视图 (RTF 权威)
             </button>
             <button
               type="button"
-              class="inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition-colors"
+              class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors"
               :class="activeTab === 'html' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'"
               @click="activeTab = 'html'"
             >
-              <Eye class="h-3.5 w-3.5" />
+              <Eye class="h-3.5 w-3.5 shrink-0" />
               图文视觉预览
             </button>
           </div>
@@ -438,14 +496,14 @@ defineExpose({ scrollToSegment });
       <!-- Rebind banner -->
       <div
         v-if="rebindTargetBindingId !== null"
-        class="flex items-center justify-between border-b border-amber-200 bg-amber-50 px-5 py-2 text-xs text-amber-900"
+        class="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900"
       >
-        <span class="font-medium">
+        <span class="min-w-0 flex-1 font-medium">
           正在重新定位失效绑定：请在下方「标变量视图」中用鼠标划选新的目标文字以完成重绑。
         </span>
         <button
           type="button"
-          class="rounded border border-amber-300 bg-white px-2.5 py-0.5 text-amber-800 hover:bg-amber-100"
+          class="shrink-0 whitespace-nowrap rounded border border-amber-300 bg-white px-2.5 py-0.5 text-amber-800 hover:bg-amber-100"
           @click="emit('cancel-rebind')"
         >
           取消重绑
@@ -453,7 +511,7 @@ defineExpose({ scrollToSegment });
       </div>
 
       <!-- Body Content -->
-      <div class="flex-1 overflow-y-auto p-5">
+      <div class="flex-1 overflow-y-auto p-4">
         <!-- Empty Fragment Prompt -->
         <div
           v-if="!fragment"
@@ -480,12 +538,12 @@ defineExpose({ scrollToSegment });
         <!-- Tab 1: Authoritative RTF Binding View -->
         <div v-else-if="activeTab === 'binding'" class="mx-auto max-w-4xl space-y-4">
           <!-- Mode toggle bar -->
-          <div class="flex items-center justify-between rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs">
-            <span class="text-slate-600">
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs">
+            <span class="min-w-[200px] flex-1 text-slate-600">
               <strong class="text-slate-800">操作提示：</strong>
               直接在下方文字中<span class="font-medium text-blue-600">用鼠标划选任意词或数字</span>，即可绑定为变量（组合图标注默认锁定单处精准位置，防误伤正文）。
             </span>
-            <label class="inline-flex shrink-0 cursor-pointer items-center gap-1.5 font-medium text-slate-700">
+            <label class="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap font-medium text-slate-700">
               <input v-model="showRenderedPreview" type="checkbox" class="rounded border-slate-300 text-blue-600" />
               <Sparkles class="h-3.5 w-3.5 text-amber-500" />
               预览替换效果
@@ -503,22 +561,23 @@ defineExpose({ scrollToSegment });
 
           <!-- Grouped Image Callouts Section (ShapeText) -->
           <section v-if="shapeSegments.length > 0" class="rounded-xl border border-indigo-200 bg-white shadow-xs">
-            <div class="flex items-center justify-between border-b border-indigo-100 bg-indigo-50/70 px-4 py-2">
+            <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-indigo-100 bg-indigo-50/70 px-4 py-2">
               <div class="flex items-center gap-2 text-xs font-semibold text-indigo-900">
-                <ImageIcon class="h-4 w-4 text-indigo-600" />
+                <ImageIcon class="h-4 w-4 shrink-0 text-indigo-600" />
                 组合图片 / 图形标注文本框（{{ shapeSegments.length }} 个）
               </div>
               <span class="text-[11px] text-indigo-600">每个标注框独立隔离，默认单处精准替换</span>
             </div>
-            <div class="grid grid-cols-1 gap-2.5 p-3.5 sm:grid-cols-2 lg:grid-cols-3">
+            <div class="grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-2.5 p-3.5">
               <div
                 v-for="seg in shapeSegments"
                 :key="seg.segmentId"
-                :ref="(el) => setSegmentEl(seg.segmentId, el)"
+                :ref="(el) => setSegmentRowEl(seg.segmentId, el)"
                 class="rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 transition-all hover:border-indigo-300"
+                @mousedown="onSegmentMouseDown(seg, $event)"
                 @mouseup="onSegmentMouseUp(seg)"
               >
-                <div class="mb-1 flex items-center justify-between text-[10px] font-medium text-slate-400">
+                <div class="mb-1 flex items-center justify-between text-[10px] font-medium text-slate-400 select-none">
                   <span>{{ seg.label }}</span>
                   <span
                     v-if="showRenderedPreview && (previewMap.get(seg.segmentId)?.changedCount ?? 0) > 0"
@@ -535,29 +594,25 @@ defineExpose({ scrollToSegment });
                 </div>
                 <div
                   v-else
+                  :ref="(el) => setSegmentTextEl(seg.segmentId, el)"
                   class="whitespace-pre-wrap break-words font-mono text-sm text-slate-900 cursor-text"
-                >
-                  <template v-for="(run, rIdx) in buildRuns(seg)" :key="rIdx">
-                    <mark
-                      v-if="run.highlight"
-                      class="rounded px-0.5 cursor-pointer transition-all"
-                      :class="
-                        run.highlight.bindingId === activeBindingId
-                          ? 'bg-amber-300 text-slate-950 ring-2 ring-amber-500 font-semibold'
-                          : 'bg-indigo-100 text-indigo-900 ring-1 ring-indigo-300'
-                      "
-                      @click.stop="emit('select-binding', run.highlight.bindingId)"
-                    >{{ run.text }}</mark>
-                    <span v-else>{{ run.text }}</span>
-                  </template>
-                </div>
+                ><template v-for="(run, rIdx) in buildRuns(seg)" :key="rIdx"><mark
+                  v-if="run.highlight"
+                  class="rounded px-0.5 cursor-pointer transition-all"
+                  :class="
+                    run.highlight.bindingId === activeBindingId
+                      ? 'bg-amber-300 text-slate-950 ring-2 ring-amber-500 font-semibold'
+                      : 'bg-indigo-100 text-indigo-900 ring-1 ring-indigo-300'
+                  "
+                  @click.stop="emit('select-binding', run.highlight.bindingId)"
+                >{{ run.text }}</mark><span v-else>{{ run.text }}</span></template></div>
               </div>
             </div>
           </section>
 
           <!-- Body & Table Segments Section -->
           <section class="rounded-xl border border-slate-200 bg-white shadow-xs">
-            <div class="flex items-center justify-between border-b border-slate-100 bg-slate-50/80 px-4 py-2">
+            <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-slate-100 bg-slate-50/80 px-4 py-2">
               <span class="text-xs font-semibold text-slate-700">
                 正文与表格段落（{{ bodySegments.length }} 段）
               </span>
@@ -570,12 +625,13 @@ defineExpose({ scrollToSegment });
               <div
                 v-for="seg in bodySegments"
                 :key="seg.segmentId"
-                :ref="(el) => setSegmentEl(seg.segmentId, el)"
+                :ref="(el) => setSegmentRowEl(seg.segmentId, el)"
                 class="flex items-start gap-3 px-4 py-2.5 transition-colors hover:bg-slate-50/70"
+                @mousedown="onSegmentMouseDown(seg, $event)"
                 @mouseup="onSegmentMouseUp(seg)"
               >
                 <span
-                  class="mt-0.5 w-20 shrink-0 rounded px-1.5 py-0.5 text-center text-[10px] font-medium"
+                  class="mt-0.5 min-w-[5.25rem] shrink-0 whitespace-nowrap select-none rounded px-1.5 py-0.5 text-center text-[10px] font-medium"
                   :class="
                     seg.kind === 'table_cell'
                       ? 'bg-teal-50 text-teal-700 ring-1 ring-teal-200/60'
@@ -594,22 +650,18 @@ defineExpose({ scrollToSegment });
                 </div>
                 <div
                   v-else
+                  :ref="(el) => setSegmentTextEl(seg.segmentId, el)"
                   class="min-w-0 flex-1 whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-800 cursor-text"
-                >
-                  <template v-for="(run, rIdx) in buildRuns(seg)" :key="rIdx">
-                    <mark
-                      v-if="run.highlight"
-                      class="rounded px-0.5 cursor-pointer transition-all"
-                      :class="
-                        run.highlight.bindingId === activeBindingId
-                          ? 'bg-amber-300 text-slate-950 ring-2 ring-amber-500 font-semibold'
-                          : 'bg-blue-100 text-blue-900 ring-1 ring-blue-300'
-                      "
-                      @click.stop="emit('select-binding', run.highlight.bindingId)"
-                    >{{ run.text }}</mark>
-                    <span v-else>{{ run.text }}</span>
-                  </template>
-                </div>
+                ><template v-for="(run, rIdx) in buildRuns(seg)" :key="rIdx"><mark
+                  v-if="run.highlight"
+                  class="rounded px-0.5 cursor-pointer transition-all"
+                  :class="
+                    run.highlight.bindingId === activeBindingId
+                      ? 'bg-amber-300 text-slate-950 ring-2 ring-amber-500 font-semibold'
+                      : 'bg-blue-100 text-blue-900 ring-1 ring-blue-300'
+                  "
+                  @click.stop="emit('select-binding', run.highlight.bindingId)"
+                >{{ run.text }}</mark><span v-else>{{ run.text }}</span></template></div>
               </div>
             </div>
           </section>

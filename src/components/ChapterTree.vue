@@ -793,30 +793,30 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
 </script>
 
 <template>
-  <aside class="flex h-full w-76 shrink-0 flex-col border-r border-slate-200 bg-white">
+  <aside class="flex h-full min-w-0 shrink-0 flex-col bg-white">
     <!-- Top Controls -->
     <div class="border-b border-slate-200 p-3 space-y-2.5">
-      <div class="flex items-center justify-between">
-        <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-500">
+      <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+        <h2 class="min-w-0 truncate text-xs font-semibold uppercase tracking-wider text-slate-500">
           章节模板目录 ({{ nodes.length }})
         </h2>
-        <div class="flex items-center gap-1">
+        <div class="flex shrink-0 items-center gap-1">
           <button
             type="button"
-            class="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition-colors"
+            class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-xs font-medium transition-colors"
             :class="selectMode ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-slate-100'"
             title="批量勾选章节加入按序复制队列"
             @click="selectMode = !selectMode; if (!selectMode) checkedIds.clear()"
           >
-            <ListChecks class="h-3.5 w-3.5" />
+            <ListChecks class="h-3.5 w-3.5 shrink-0" />
             多选
           </button>
           <button
             type="button"
-            class="inline-flex items-center gap-1 rounded bg-blue-600 px-2 py-1 text-xs font-medium text-white hover:bg-blue-700"
+            class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-blue-600 px-2 py-1 text-xs font-medium text-white hover:bg-blue-700"
             @click="openCreateModal(null)"
           >
-            <FolderPlus class="h-3.5 w-3.5" />
+            <FolderPlus class="h-3.5 w-3.5 shrink-0" />
             新建章
           </button>
         </div>
@@ -882,30 +882,30 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
         v-if="allTagStats.length > 0"
         class="border-t border-slate-100 pt-2 space-y-1.5"
       >
-        <div class="flex items-center justify-between text-[11px]">
-          <span class="inline-flex items-center gap-1 font-medium text-slate-500">
-            <Tag class="h-3 w-3 text-slate-400" />
-            按标签筛选
-            <span v-if="selectedTags.size > 0" class="text-blue-600">
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <span class="inline-flex min-w-0 items-center gap-1 font-medium text-slate-500">
+            <Tag class="h-3 w-3 shrink-0 text-slate-400" />
+            <span class="truncate">按标签筛选</span>
+            <span v-if="selectedTags.size > 0" class="shrink-0 text-blue-600">
               (已选 {{ selectedTags.size }})
             </span>
           </span>
-          <div class="flex items-center gap-2">
+          <div class="flex shrink-0 items-center gap-2">
             <button
               v-if="selectedTags.size > 0"
               type="button"
-              class="text-[11px] font-medium text-blue-600 hover:text-blue-800"
+              class="whitespace-nowrap text-[11px] font-medium text-blue-600 hover:text-blue-800"
               @click="clearTagFilter"
             >
               清除
             </button>
             <button
               type="button"
-              class="inline-flex items-center gap-0.5 text-[11px] text-slate-400 hover:text-slate-700"
+              class="inline-flex items-center gap-0.5 whitespace-nowrap text-[11px] text-slate-400 hover:text-slate-700"
               title="重命名或删除自定义标签"
               @click="openTagManager"
             >
-              <SlidersHorizontal class="h-3 w-3" />
+              <SlidersHorizontal class="h-3 w-3 shrink-0" />
               管理
             </button>
           </div>
@@ -930,12 +930,12 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
     <!-- Multi-select action bar -->
     <div
       v-if="selectMode"
-      class="flex items-center justify-between border-b border-blue-100 bg-blue-50/70 px-3 py-2 text-xs text-blue-900"
+      class="flex flex-wrap items-center justify-between gap-2 border-b border-blue-100 bg-blue-50/70 px-3 py-2 text-xs text-blue-900"
     >
-      <span>已勾选 {{ checkedIds.size }} 个片段</span>
+      <span class="whitespace-nowrap">已勾选 {{ checkedIds.size }} 个片段</span>
       <button
         type="button"
-        class="rounded bg-blue-600 px-2.5 py-1 font-medium text-white hover:bg-blue-700 disabled:opacity-40"
+        class="shrink-0 whitespace-nowrap rounded bg-blue-600 px-2.5 py-1 font-medium text-white hover:bg-blue-700 disabled:opacity-40"
         :disabled="checkedIds.size === 0"
         @click="enqueueSelected"
       >
@@ -944,7 +944,7 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
     </div>
 
     <!-- Tree List -->
-    <div ref="treeScrollRef" class="flex-1 overflow-y-auto p-2 space-y-0.5" @scroll="closeAddMenu">
+    <div ref="treeScrollRef" class="flex-1 overflow-x-hidden overflow-y-auto p-2 space-y-0.5" @scroll="closeAddMenu">
       <div
         v-if="visibleTree.length === 0"
         class="flex flex-col items-center justify-center py-14 text-center text-xs text-slate-400"

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
   Archive,
   BookOpen,
@@ -132,6 +132,224 @@ function notify(text: string, kind: 'success' | 'error' | 'info' = 'info') {
 
 const workspaceRef = ref<InstanceType<typeof FragmentWorkspace> | null>(null);
 const treeRef = ref<InstanceType<typeof ChapterTree> | null>(null);
+const workstationRef = ref<HTMLElement | null>(null);
+
+// ==================== Resizable 3-Column Layout ====================
+const LAYOUT_STORAGE_KEY = 't-manual:layout-widths:v1';
+const DEFAULT_LEFT_WIDTH = 304;
+const DEFAULT_RIGHT_WIDTH = 344;
+const MIN_LEFT_WIDTH = 220;
+const MAX_LEFT_WIDTH = 560;
+const MIN_RIGHT_WIDTH = 250;
+const MAX_RIGHT_WIDTH = 560;
+const MIN_CENTER_WIDTH = 340;
+const SPLITTER_TOTAL_PX = 12; // Two 6px splitters
+
+function clamp(val: number, min: number, max: number): number {
+  return Math.min(Math.max(val, min), max);
+}
+
+function loadSavedLayoutWidths(): { left: number; right: number } {
+  try {
+    const raw = window.localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (!raw) return { left: DEFAULT_LEFT_WIDTH, right: DEFAULT_RIGHT_WIDTH };
+    const parsed = JSON.parse(raw) as { left?: unknown; right?: unknown };
+    const left =
+      typeof parsed.left === 'number' && Number.isFinite(parsed.left)
+        ? clamp(Math.round(parsed.left), MIN_LEFT_WIDTH, MAX_LEFT_WIDTH)
+        : DEFAULT_LEFT_WIDTH;
+    const right =
+      typeof parsed.right === 'number' && Number.isFinite(parsed.right)
+        ? clamp(Math.round(parsed.right), MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH)
+        : DEFAULT_RIGHT_WIDTH;
+    return { left, right };
+  } catch {
+    return { left: DEFAULT_LEFT_WIDTH, right: DEFAULT_RIGHT_WIDTH };
+  }
+}
+
+function saveLayoutWidths(left: number, right: number) {
+  try {
+    window.localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify({ left, right }));
+  } catch {
+    // Ignore storage quota or restricted context errors
+  }
+}
+
+const initialWidths = loadSavedLayoutWidths();
+const preferredLeftWidth = ref(initialWidths.left);
+const preferredRightWidth = ref(initialWidths.right);
+const workstationWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1360);
+const resizingSide = ref<'left' | 'right' | null>(null);
+
+const panelWidths = computed(() => {
+  const total = workstationWidth.value;
+  let left = clamp(preferredLeftWidth.value, MIN_LEFT_WIDTH, MAX_LEFT_WIDTH);
+  let right = clamp(preferredRightWidth.value, MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH);
+
+  if (total <= 0) {
+    return { left, right };
+  }
+
+  const maxCombinedSide = Math.max(0, total - MIN_CENTER_WIDTH - SPLITTER_TOTAL_PX);
+  if (left + right > maxCombinedSide) {
+    const minCombined = MIN_LEFT_WIDTH + MIN_RIGHT_WIDTH;
+    if (maxCombinedSide >= minCombined) {
+      const excess = left + right - maxCombinedSide;
+      const leftSlack = Math.max(0, left - MIN_LEFT_WIDTH);
+      const rightSlack = Math.max(0, right - MIN_RIGHT_WIDTH);
+      const totalSlack = leftSlack + rightSlack;
+      if (totalSlack > 0) {
+        left = Math.round(left - (excess * leftSlack) / totalSlack);
+        right = Math.round(right - (excess * rightSlack) / totalSlack);
+      }
+      left = clamp(left, MIN_LEFT_WIDTH, MAX_LEFT_WIDTH);
+      right = clamp(right, MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH);
+      const remainder = left + right - maxCombinedSide;
+      if (remainder > 0) {
+        const trimRight = Math.min(remainder, right - MIN_RIGHT_WIDTH);
+        right -= trimRight;
+        const trimLeft = Math.min(remainder - trimRight, left - MIN_LEFT_WIDTH);
+        left -= trimLeft;
+      }
+    } else {
+      // Extreme narrow viewport fallback: keep both sides proportional and visible
+      const ratio = left / Math.max(1, left + right);
+      left = Math.max(180, Math.floor(maxCombinedSide * ratio));
+      right = Math.max(200, maxCombinedSide - left);
+    }
+  }
+
+  return { left, right };
+});
+
+let resizeStartX = 0;
+let resizeStartWidth = 0;
+let resizeOtherWidth = 0;
+let resizeInitialPreferredLeft = DEFAULT_LEFT_WIDTH;
+let resizeInitialPreferredRight = DEFAULT_RIGHT_WIDTH;
+let workstationResizeObserver: ResizeObserver | null = null;
+
+function stopResize(persist: boolean) {
+  if (resizingSide.value === null) return;
+  resizingSide.value = null;
+  document.body.classList.remove('select-none', 'cursor-col-resize');
+  window.removeEventListener('pointermove', onResizePointerMove);
+  window.removeEventListener('pointerup', onResizePointerUp);
+  window.removeEventListener('pointercancel', onResizePointerCancel);
+  window.removeEventListener('keydown', onResizeKeyDown);
+  if (persist) {
+    saveLayoutWidths(preferredLeftWidth.value, preferredRightWidth.value);
+  }
+}
+
+function onResizePointerMove(e: PointerEvent) {
+  const side = resizingSide.value;
+  if (!side) return;
+  e.preventDefault();
+  const total = workstationRef.value?.clientWidth || workstationWidth.value;
+  const deltaX = e.clientX - resizeStartX;
+
+  if (side === 'left') {
+    const maxLeft = Math.max(
+      MIN_LEFT_WIDTH,
+      Math.min(MAX_LEFT_WIDTH, total - resizeOtherWidth - MIN_CENTER_WIDTH - SPLITTER_TOTAL_PX)
+    );
+    preferredLeftWidth.value = Math.round(clamp(resizeStartWidth + deltaX, MIN_LEFT_WIDTH, maxLeft));
+  } else {
+    const maxRight = Math.max(
+      MIN_RIGHT_WIDTH,
+      Math.min(MAX_RIGHT_WIDTH, total - resizeOtherWidth - MIN_CENTER_WIDTH - SPLITTER_TOTAL_PX)
+    );
+    preferredRightWidth.value = Math.round(clamp(resizeStartWidth - deltaX, MIN_RIGHT_WIDTH, maxRight));
+  }
+}
+
+function onResizePointerUp() {
+  stopResize(true);
+}
+
+function onResizePointerCancel() {
+  stopResize(true);
+}
+
+function onResizeKeyDown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && resizingSide.value !== null) {
+    e.preventDefault();
+    preferredLeftWidth.value = resizeInitialPreferredLeft;
+    preferredRightWidth.value = resizeInitialPreferredRight;
+    stopResize(false);
+  }
+}
+
+function startResize(side: 'left' | 'right', e: PointerEvent) {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  stopResize(false);
+
+  const current = panelWidths.value;
+  resizeInitialPreferredLeft = preferredLeftWidth.value;
+  resizeInitialPreferredRight = preferredRightWidth.value;
+  preferredLeftWidth.value = current.left;
+  preferredRightWidth.value = current.right;
+
+  resizingSide.value = side;
+  resizeStartX = e.clientX;
+  resizeStartWidth = side === 'left' ? current.left : current.right;
+  resizeOtherWidth = side === 'left' ? current.right : current.left;
+
+  document.body.classList.add('select-none', 'cursor-col-resize');
+  window.addEventListener('pointermove', onResizePointerMove, { passive: false });
+  window.addEventListener('pointerup', onResizePointerUp);
+  window.addEventListener('pointercancel', onResizePointerCancel);
+  window.addEventListener('keydown', onResizeKeyDown);
+}
+
+function resetPanelWidth(side: 'left' | 'right') {
+  if (side === 'left') {
+    preferredLeftWidth.value = DEFAULT_LEFT_WIDTH;
+  } else {
+    preferredRightWidth.value = DEFAULT_RIGHT_WIDTH;
+  }
+  saveLayoutWidths(preferredLeftWidth.value, preferredRightWidth.value);
+}
+
+function onSplitterKeyDown(side: 'left' | 'right', e: KeyboardEvent) {
+  if (e.key === 'Home') {
+    e.preventDefault();
+    resetPanelWidth(side);
+    return;
+  }
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  e.preventDefault();
+  const step = e.shiftKey ? 40 : 16;
+  const dir = e.key === 'ArrowRight' ? 1 : -1;
+  const total = workstationRef.value?.clientWidth || workstationWidth.value;
+  const current = panelWidths.value;
+
+  if (side === 'left') {
+    const maxLeft = Math.max(
+      MIN_LEFT_WIDTH,
+      Math.min(MAX_LEFT_WIDTH, total - current.right - MIN_CENTER_WIDTH - SPLITTER_TOTAL_PX)
+    );
+    preferredLeftWidth.value = Math.round(clamp(current.left + dir * step, MIN_LEFT_WIDTH, maxLeft));
+  } else {
+    const maxRight = Math.max(
+      MIN_RIGHT_WIDTH,
+      Math.min(MAX_RIGHT_WIDTH, total - current.left - MIN_CENTER_WIDTH - SPLITTER_TOTAL_PX)
+    );
+    preferredRightWidth.value = Math.round(clamp(current.right - dir * step, MIN_RIGHT_WIDTH, maxRight));
+  }
+  saveLayoutWidths(preferredLeftWidth.value, preferredRightWidth.value);
+}
+
+function syncWorkstationWidth() {
+  if (workstationRef.value) {
+    workstationWidth.value = workstationRef.value.clientWidth;
+  } else {
+    workstationWidth.value = window.innerWidth;
+  }
+}
 
 const selectedNode = computed(
   () => nodes.value.find((n) => n.id === selectedNodeId.value) ?? null
@@ -800,6 +1018,15 @@ async function handleImportZip() {
 }
 
 onMounted(async () => {
+  syncWorkstationWidth();
+  if (typeof ResizeObserver !== 'undefined' && workstationRef.value) {
+    workstationResizeObserver = new ResizeObserver(() => {
+      syncWorkstationWidth();
+    });
+    workstationResizeObserver.observe(workstationRef.value);
+  }
+  window.addEventListener('resize', syncWorkstationWidth);
+
   try {
     await refreshGlobalState();
     treeRef.value?.expandAll();
@@ -810,35 +1037,43 @@ onMounted(async () => {
     notify(`初始化失败：${formatError(err)}`, 'error');
   }
 });
+
+onBeforeUnmount(() => {
+  stopResize(false);
+  workstationResizeObserver?.disconnect();
+  workstationResizeObserver = null;
+  window.removeEventListener('resize', syncWorkstationWidth);
+});
 </script>
 
 <template>
   <div class="flex h-screen w-screen flex-col overflow-hidden bg-slate-50">
     <!-- Top Header Bar -->
-    <header class="flex h-12 shrink-0 items-center justify-between border-b border-slate-200 bg-white px-4 shadow-2xs">
-      <div class="flex items-center gap-2.5">
-        <div class="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-600 text-xs font-bold text-white shadow-xs">
+    <header class="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 shadow-2xs">
+      <div class="flex min-w-0 items-center gap-2.5">
+        <div class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-xs font-bold text-white shadow-xs">
           TM
         </div>
-        <div class="flex items-baseline gap-2">
-          <span class="text-sm font-bold tracking-tight text-slate-900">T-Manual</span>
-          <span class="text-xs text-slate-400">说明书离线模板库</span>
+        <div class="flex min-w-0 items-baseline gap-2">
+          <span class="shrink-0 text-sm font-bold tracking-tight text-slate-900">T-Manual</span>
+          <span class="truncate text-xs text-slate-400">说明书离线模板库</span>
         </div>
       </div>
 
-      <div class="flex items-center gap-2">
+      <div class="flex shrink-0 items-center gap-2">
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+          :title="`机型方案：${activePresetName}`"
           @click="presetModalOpen = true"
         >
-          <SlidersHorizontal class="h-3.5 w-3.5 text-blue-600" />
-          机型方案：{{ activePresetName }}
+          <SlidersHorizontal class="h-3.5 w-3.5 shrink-0 text-blue-600" />
+          <span class="max-w-[180px] truncate">机型方案：{{ activePresetName }}</span>
         </button>
 
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors"
+          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-3 py-1.5 text-xs font-medium transition-colors"
           :class="
             copyQueue.length > 0
               ? 'border-blue-300 bg-blue-50 text-blue-700 hover:bg-blue-100'
@@ -846,7 +1081,7 @@ onMounted(async () => {
           "
           @click="queueOpen = !queueOpen"
         >
-          <ListOrdered class="h-3.5 w-3.5" />
+          <ListOrdered class="h-3.5 w-3.5 shrink-0" />
           按序复制队列
           <span
             v-if="copyQueue.length > 0"
@@ -858,19 +1093,20 @@ onMounted(async () => {
 
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
           @click="openBackupModal"
         >
-          <Archive class="h-3.5 w-3.5 text-slate-500" />
+          <Archive class="h-3.5 w-3.5 shrink-0 text-slate-500" />
           备份 / 恢复
         </button>
       </div>
     </header>
 
     <!-- Main 3-Column Workstation -->
-    <div class="flex min-h-0 flex-1 overflow-hidden">
+    <div ref="workstationRef" class="flex min-h-0 flex-1 overflow-hidden">
       <ChapterTree
         ref="treeRef"
+        :style="{ width: `${panelWidths.left}px` }"
         :nodes="nodes"
         :selected-node-id="selectedNodeId"
         @select="selectedNodeId = $event"
@@ -883,6 +1119,33 @@ onMounted(async () => {
         @rename-tag="handleRenameTag"
         @delete-tag="handleDeleteTag"
       />
+
+      <!-- Left / Center Resizable Splitter -->
+      <div
+        role="separator"
+        tabindex="0"
+        aria-orientation="vertical"
+        aria-label="调整左侧章节目录宽度"
+        title="左右拖拽调整宽度，双击恢复默认"
+        class="group relative z-20 flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-slate-100/70 transition-colors hover:bg-blue-50 focus:outline-none focus-visible:bg-blue-100"
+        :class="resizingSide === 'left' ? 'bg-blue-100/90' : ''"
+        @pointerdown="startResize('left', $event)"
+        @dblclick="resetPanelWidth('left')"
+        @keydown="onSplitterKeyDown('left', $event)"
+      >
+        <span
+          class="pointer-events-none h-full w-px transition-colors"
+          :class="resizingSide === 'left' ? 'w-[2px] bg-blue-500' : 'bg-slate-200 group-hover:w-[2px] group-hover:bg-blue-400'"
+        />
+        <span
+          class="pointer-events-none absolute top-1/2 h-9 w-1 -translate-y-1/2 rounded-full transition-all"
+          :class="
+            resizingSide === 'left'
+              ? 'scale-y-110 bg-blue-600 opacity-100'
+              : 'bg-slate-400/75 opacity-45 group-hover:bg-blue-500 group-hover:opacity-100'
+          "
+        />
+      </div>
 
       <FragmentWorkspace
         ref="workspaceRef"
@@ -905,7 +1168,35 @@ onMounted(async () => {
         @toggle-tag-filter="treeRef?.toggleTagFilter($event)"
       />
 
+      <!-- Center / Right Resizable Splitter -->
+      <div
+        role="separator"
+        tabindex="0"
+        aria-orientation="vertical"
+        aria-label="调整右侧变量替换面板宽度"
+        title="左右拖拽调整宽度，双击恢复默认"
+        class="group relative z-20 flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-slate-100/70 transition-colors hover:bg-blue-50 focus:outline-none focus-visible:bg-blue-100"
+        :class="resizingSide === 'right' ? 'bg-blue-100/90' : ''"
+        @pointerdown="startResize('right', $event)"
+        @dblclick="resetPanelWidth('right')"
+        @keydown="onSplitterKeyDown('right', $event)"
+      >
+        <span
+          class="pointer-events-none h-full w-px transition-colors"
+          :class="resizingSide === 'right' ? 'w-[2px] bg-blue-500' : 'bg-slate-200 group-hover:w-[2px] group-hover:bg-blue-400'"
+        />
+        <span
+          class="pointer-events-none absolute top-1/2 h-9 w-1 -translate-y-1/2 rounded-full transition-all"
+          :class="
+            resizingSide === 'right'
+              ? 'scale-y-110 bg-blue-600 opacity-100'
+              : 'bg-slate-400/75 opacity-45 group-hover:bg-blue-500 group-hover:opacity-100'
+          "
+        />
+      </div>
+
       <VariablePanel
+        :style="{ width: `${panelWidths.right}px` }"
         :fragment="currentFragment"
         :variables="variables"
         :presets="presets"
@@ -927,6 +1218,12 @@ onMounted(async () => {
         @enqueue-current="handleEnqueueCurrent"
       />
     </div>
+
+    <!-- Full-screen resize guard overlay (prevents sandboxed iframe from swallowing pointer events) -->
+    <div
+      v-if="resizingSide !== null"
+      class="fixed inset-0 z-50 cursor-col-resize select-none"
+    />
 
     <!-- Ordered Copy Queue Drawer -->
     <CopyQueueDrawer

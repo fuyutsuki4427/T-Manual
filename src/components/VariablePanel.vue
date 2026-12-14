@@ -81,26 +81,26 @@ function modeLabel(b: VariableBindingDto): string {
 </script>
 
 <template>
-  <aside class="flex h-full w-86 shrink-0 flex-col border-l border-slate-200 bg-white">
+  <aside class="flex h-full min-w-0 shrink-0 flex-col bg-white">
     <!-- Active Preset Selector -->
     <div class="border-b border-slate-200 p-3.5 space-y-2">
-      <div class="flex items-center justify-between">
-        <span class="text-xs font-semibold uppercase tracking-wider text-slate-500">
+      <div class="flex items-center justify-between gap-2">
+        <span class="min-w-0 truncate text-xs font-semibold uppercase tracking-wider text-slate-500">
           机型方案与变量替换
         </span>
         <button
           type="button"
-          class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium text-blue-600 hover:bg-blue-50"
+          class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 py-0.5 text-xs font-medium text-blue-600 hover:bg-blue-50"
           @click="emit('open-preset-manager')"
         >
-          <SlidersHorizontal class="h-3.5 w-3.5" />
+          <SlidersHorizontal class="h-3.5 w-3.5 shrink-0" />
           管理机型
         </button>
       </div>
 
       <select
         :value="activePresetId ?? ''"
-        class="w-full rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-800 focus:border-blue-500 focus:bg-white focus:outline-none"
+        class="w-full min-w-0 truncate rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-800 focus:border-blue-500 focus:bg-white focus:outline-none"
         @change="
           emit(
             'change-preset',
@@ -118,7 +118,7 @@ function modeLabel(b: VariableBindingDto): string {
     </div>
 
     <!-- Main Variable Bindings List -->
-    <div class="flex-1 overflow-y-auto p-3.5 space-y-3">
+    <div class="flex-1 overflow-x-hidden overflow-y-auto p-3.5 space-y-3">
       <div
         v-if="!fragment"
         class="py-16 text-center text-xs text-slate-400"
@@ -197,13 +197,13 @@ function modeLabel(b: VariableBindingDto): string {
           "
         >
           <div class="flex items-start justify-between gap-2">
-            <div class="min-w-0">
-              <div class="flex items-center gap-1.5">
-                <span class="truncate text-xs font-semibold text-slate-900">
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="min-w-0 truncate text-xs font-semibold text-slate-900">
                   {{ b.variableLabel }}
                 </span>
                 <span
-                  class="shrink-0 rounded px-1.5 py-0.2 text-[10px] font-medium"
+                  class="shrink-0 whitespace-nowrap rounded px-1.5 py-0.2 text-[10px] font-medium"
                   :class="
                     b.mode === 'exact_occurrence'
                       ? 'bg-indigo-100 text-indigo-700'
@@ -231,11 +231,11 @@ function modeLabel(b: VariableBindingDto): string {
               <button
                 v-else
                 type="button"
-                class="inline-flex items-center gap-0.5 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 hover:bg-amber-200"
+                class="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 hover:bg-amber-200"
                 title="重新划选位置修复失效锚点"
                 @click="emit('rebind-stale', b.id)"
               >
-                <RefreshCw class="h-3 w-3" />
+                <RefreshCw class="h-3 w-3 shrink-0" />
                 重绑
               </button>
               <button
@@ -278,43 +278,43 @@ function modeLabel(b: VariableBindingDto): string {
 
     <!-- Sticky Footer CTA -->
     <div v-if="fragment" class="border-t border-slate-200 bg-slate-50 p-3.5 space-y-2">
-      <div class="flex items-center justify-between text-[11px] text-slate-500">
-        <span>
+      <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] text-slate-500">
+        <span class="min-w-0">
           预计替换
           <strong class="text-slate-800">{{ renderPreview?.replacedCount ?? 0 }}</strong> 处
           <template v-if="(renderPreview?.shapeReplacedCount ?? 0) > 0">
             （含 <strong class="text-indigo-700">{{ renderPreview!.shapeReplacedCount }}</strong> 处组合图标注）
           </template>
         </span>
-        <span class="font-mono text-emerald-700">纯 RTF 保真</span>
+        <span class="shrink-0 whitespace-nowrap font-mono text-emerald-700">纯 RTF 保真</span>
       </div>
 
       <button
         type="button"
-        class="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:bg-emerald-700 disabled:opacity-40"
+        class="inline-flex w-full items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-emerald-600 px-3 py-2.5 text-[13px] font-medium text-white shadow-sm hover:bg-emerald-700 disabled:opacity-40"
         :disabled="exporting || copying || hasConflicts"
         @click="emit('export-word')"
       >
-        <Loader2 v-if="exporting" class="h-4 w-4 animate-spin" />
-        <FileDown v-else class="h-4 w-4" />
-        {{ exporting ? '正在导出到 Word...' : '一键导出到 Word' }}
+        <Loader2 v-if="exporting" class="h-4 w-4 shrink-0 animate-spin" />
+        <FileDown v-else class="h-4 w-4 shrink-0" />
+        <span class="truncate">{{ exporting ? '正在导出到 Word...' : '一键导出到 Word' }}</span>
       </button>
 
       <button
         type="button"
-        class="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:bg-blue-700 disabled:opacity-40"
+        class="inline-flex w-full items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-blue-600 px-3 py-2.5 text-[13px] font-medium text-white shadow-sm hover:bg-blue-700 disabled:opacity-40"
         :disabled="copying || exporting || hasConflicts"
         @click="emit('copy-rendered', false)"
       >
-        <ClipboardCopy class="h-4 w-4" />
-        一键复制成品到剪贴板
+        <ClipboardCopy class="h-4 w-4 shrink-0" />
+        <span class="truncate">一键复制成品到剪贴板</span>
       </button>
 
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
         <button
           v-if="hasUnresolved && !hasConflicts"
           type="button"
-          class="flex-1 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100"
+          class="min-w-[136px] flex-1 whitespace-nowrap rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100"
           :disabled="copying || exporting"
           @click="emit('copy-rendered', true)"
         >
@@ -322,10 +322,10 @@ function modeLabel(b: VariableBindingDto): string {
         </button>
         <button
           type="button"
-          class="flex-1 inline-flex items-center justify-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+          class="inline-flex min-w-[136px] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
           @click="emit('enqueue-current')"
         >
-          <ListPlus class="h-3.5 w-3.5" />
+          <ListPlus class="h-3.5 w-3.5 shrink-0" />
           加入按序复制队列
         </button>
       </div>
