@@ -1,6 +1,49 @@
+mod clipboard;
+mod commands;
+mod db;
+mod error;
+mod html_preview;
+mod models;
+mod rtf;
+
+use tauri::Manager;
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            app.manage(commands::AppState::open()?);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_app_info,
+            commands::list_nodes,
+            commands::create_node,
+            commands::update_node,
+            commands::move_node,
+            commands::duplicate_node,
+            commands::delete_node,
+            commands::get_fragment,
+            commands::capture_fragment_from_clipboard,
+            commands::delete_fragment,
+            commands::preview_rendered_fragment,
+            commands::copy_rendered_fragment_to_clipboard,
+            commands::copy_raw_fragment_to_clipboard,
+            commands::list_variables,
+            commands::upsert_variable,
+            commands::delete_variable,
+            commands::create_binding,
+            commands::delete_binding,
+            commands::rebind_stale_binding,
+            commands::locate_variable_matches,
+            commands::list_presets,
+            commands::create_preset,
+            commands::update_preset,
+            commands::set_preset_values,
+            commands::delete_preset,
+            commands::export_backup_zip,
+            commands::import_backup_zip,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

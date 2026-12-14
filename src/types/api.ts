@@ -1,0 +1,232 @@
+export interface AppError {
+  code: string;
+  message: string;
+}
+
+export interface AppInfo {
+  version: string;
+  dataDir: string;
+  dbPath: string;
+  totalNodes: number;
+  totalFragments: number;
+  totalVariables: number;
+  totalPresets: number;
+}
+
+export interface NodeSummary {
+  id: number;
+  parentId: number | null;
+  sortOrder: number;
+  title: string;
+  conditionNote: string;
+  tags: string[];
+  hasFragment: boolean;
+  bindingCount: number;
+  staleBindingCount: number;
+  plainPreview: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TreeNode extends NodeSummary {
+  children: TreeNode[];
+}
+
+export interface CreateNodeInput {
+  parentId?: number | null;
+  title: string;
+  conditionNote?: string;
+  tags?: string[];
+}
+
+export interface UpdateNodeInput {
+  id: number;
+  title?: string;
+  conditionNote?: string;
+  tags?: string[];
+}
+
+export interface MoveNodeInput {
+  id: number;
+  newParentId: number | null;
+  newSortOrder: number;
+}
+
+export type SegmentKind = 'body' | 'table_cell' | 'shape_text';
+export type BindingMode = 'global_text' | 'exact_occurrence';
+export type BindingScope = 'all' | 'body_only' | 'shape_only';
+
+export interface RtfMeta {
+  ansiCodePage: number;
+  hasTables: boolean;
+  hasFloatingTables: boolean;
+  hasGroupShapes: boolean;
+  hasShapeText: boolean;
+  hasPictures: boolean;
+  parseWarnings: string[];
+  editable: boolean;
+}
+
+export interface RtfSegmentDto {
+  segmentId: number;
+  kind: SegmentKind;
+  label: string;
+  text: string;
+  byteStart: number;
+  byteEnd: number;
+}
+
+export interface ExactLocatorDto {
+  fragmentContentHash: string;
+  parserVersion: number;
+  segmentId: number;
+  sourceByteStart: number;
+  sourceByteEnd: number;
+  expectedText: string;
+  prefixContext: string;
+  suffixContext: string;
+}
+
+export interface VariableBindingDto {
+  id: number;
+  fragmentId: number;
+  variableId: number;
+  variableKey: string;
+  variableLabel: string;
+  mode: BindingMode;
+  sourceText: string;
+  scope: BindingScope;
+  locator: ExactLocatorDto | null;
+  stale: boolean;
+  staleReason: string | null;
+}
+
+export interface FragmentDetail {
+  id: number;
+  nodeId: number;
+  contentHash: string;
+  parserVersion: number;
+  rtfBytesLen: number;
+  plainText: string;
+  previewHtml: string | null;
+  rtfMeta: RtfMeta;
+  segments: RtfSegmentDto[];
+  bindings: VariableBindingDto[];
+  updatedAt: string;
+}
+
+export interface CaptureResult {
+  fragment: FragmentDetail;
+  capturedFormats: string[];
+  staleBindingsCount: number;
+  warnings: string[];
+}
+
+export interface BindingIssue {
+  bindingId: number;
+  variableId: number;
+  variableLabel: string;
+  reason: string;
+}
+
+export interface ConflictIssue {
+  bindingIdA: number;
+  bindingIdB: number;
+  segmentId: number;
+  description: string;
+}
+
+export interface SegmentPreviewDto {
+  segmentId: number;
+  kind: SegmentKind;
+  label: string;
+  originalText: string;
+  renderedText: string;
+  changedCount: number;
+}
+
+export interface RenderPreviewResult {
+  ok: boolean;
+  replacedCount: number;
+  shapeReplacedCount: number;
+  unresolvedBindings: BindingIssue[];
+  conflicts: ConflictIssue[];
+  warnings: string[];
+  segmentPreviews: SegmentPreviewDto[];
+}
+
+export interface CopyResult {
+  ok: boolean;
+  rtfBytesLen: number;
+  replacedCount: number;
+  shapeReplacedCount: number;
+  warnings: string[];
+}
+
+export interface VariableDefDto {
+  id: number;
+  key: string;
+  label: string;
+  defaultValue: string;
+  category: string;
+  description: string;
+  bindingCount: number;
+}
+
+export interface UpsertVariableInput {
+  id?: number | null;
+  key: string;
+  label: string;
+  defaultValue: string;
+  category: string;
+  description: string;
+}
+
+export interface CreateBindingInput {
+  fragmentId: number;
+  variableId: number;
+  mode: BindingMode;
+  sourceText: string;
+  scope: BindingScope;
+  segmentId?: number | null;
+  charStart?: number | null;
+  charEnd?: number | null;
+}
+
+export interface CreateBindingResult {
+  binding: VariableBindingDto;
+  matchCount: number;
+  warnings: string[];
+}
+
+export interface MatchHighlightDto {
+  bindingId: number;
+  variableId: number;
+  segmentId: number;
+  charStart: number;
+  charEnd: number;
+  matchedText: string;
+  stale: boolean;
+}
+
+export interface PresetDto {
+  id: number;
+  name: string;
+  description: string;
+  values: Record<string, string>;
+  updatedAt: string;
+}
+
+export interface BackupResult {
+  path: string;
+  bytesLen: number;
+  dbBytesLen: number;
+}
+
+export interface CopyQueueItem {
+  nodeId: number;
+  title: string;
+  conditionNote: string;
+  copied: boolean;
+  lastCopiedAt: string | null;
+}

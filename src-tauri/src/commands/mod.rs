@@ -1,0 +1,207 @@
+use crate::clipboard::{self, HTML_FORMAT, RTF_FORMAT};
+use crate::db::Database;
+use crate::error::{AppError, Result};
+use crate::html_preview;
+use crate::models::*;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use tauri::{AppHandle, State, WebviewWindow};
+
+pub struct AppState {
+    db: Mutex<Database>,
+    data_dir: PathBuf,
+    db_path: PathBuf,
+}
+
+impl AppState {
+    pub fn open() -> Result<Self> {
+        let db = Database::portable()?;
+        let db_path = db.path.clone();
+        let data_dir = db_path.parent().expect("portable database directory").to_owned();
+        Ok(Self { db: Mutex::new(db), data_dir, db_path })
+    }
+
+    fn database(&self) -> Result<MutexGuard<'_, Database>> {
+        self.db.lock().map_err(|_| AppError::new("DATABASE_ERROR", "Database lock was poisoned"))
+    }
+}
+
+#[tauri::command]
+pub fn get_app_info(app: AppHandle, state: State<'_, AppState>) -> Result<AppInfo> {
+    state.database()?.app_info(&app.package_info().version.to_string(), &state.data_dir, &state.db_path)
+}
+
+#[tauri::command]
+pub fn list_nodes(state: State<'_, AppState>) -> Result<Vec<NodeSummary>> {
+    state.database()?.list_nodes()
+}
+
+#[tauri::command]
+pub fn create_node(state: State<'_, AppState>, input: CreateNodeInput) -> Result<NodeSummary> {
+    state.database()?.create_node(input)
+}
+
+#[tauri::command]
+pub fn update_node(state: State<'_, AppState>, input: UpdateNodeInput) -> Result<NodeSummary> {
+    state.database()?.update_node(input)
+}
+
+#[tauri::command]
+pub fn move_node(state: State<'_, AppState>, input: MoveNodeInput) -> Result<Vec<NodeSummary>> {
+    state.database()?.move_node(input)
+}
+
+#[tauri::command]
+pub fn duplicate_node(state: State<'_, AppState>, id: i64, include_children: bool) -> Result<Vec<NodeSummary>> {
+    state.database()?.duplicate_node(id, include_children)
+}
+
+#[tauri::command]
+pub fn delete_node(state: State<'_, AppState>, id: i64) -> Result<()> {
+    state.database()?.delete_node(id)
+}
+
+#[tauri::command]
+pub fn get_fragment(state: State<'_, AppState>, node_id: i64) -> Result<Option<FragmentDetail>> {
+    state.database()?.get_fragment(node_id)
+}
+
+#[tauri::command]
+pub fn capture_fragment_from_clipboard(state: State<'_, AppState>, node_id: i64) -> Result<CaptureResult> {
+    let capture = clipboard::capture()?;
+    let mut formats = vec![RTF_FORMAT.into()];
+    let mut warnings = capture.warnings;
+    let preview = capture.html.as_deref().and_then(|html| {
+        formats.push(HTML_FORMAT.into());
+        let preview = html_preview::capture(html);
+        if preview.is_none() {
+            warnings.push("Clipboard HTML has invalid CF_HTML offsets or text".into());
+        }
+        preview
+    });
+    state.database()?.save_fragment(node_id, &capture.rtf, preview, formats, warnings)
+}
+
+#[tauri::command]
+pub fn delete_fragment(state: State<'_, AppState>, node_id: i64) -> Result<()> {
+    state.database()?.delete_fragment(node_id)
+}
+
+#[tauri::command]
+pub fn preview_rendered_fragment(
+    state: State<'_, AppState>, node_id: i64, preset_id: Option<i64>, overrides: Option<VariableValues>,
+) -> Result<RenderPreviewResult> {
+    Ok(state.database()?.render_fragment(node_id, preset_id, overrides, false)?.preview)
+}
+
+fn publish(window: &WebviewWindow, bytes: &[u8]) -> Result<()> {
+    #[cfg(windows)]
+    let owner = window.hwnd().map_err(|error| AppError::new("CLIPBOARD_ERROR", error.to_string()))?.0;
+    #[cfg(not(windows))]
+    let owner = {
+        let _ = window;
+        std::ptr::null_mut()
+    };
+    clipboard::publish(owner, bytes)
+}
+
+#[tauri::command]
+pub fn copy_rendered_fragment_to_clipboard(
+    state: State<'_, AppState>,
+    window: WebviewWindow,
+    node_id: i64,
+    preset_id: Option<i64>,
+    overrides: Option<VariableValues>,
+    allow_unresolved: Option<bool>,
+) -> Result<CopyResult> {
+    let rendered = state.database()?.render_fragment(node_id, preset_id, overrides, true)?;
+    let (bytes, result) = rendered.into_copy(allow_unresolved.unwrap_or(false))?;
+    publish(&window, &bytes)?;
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn copy_raw_fragment_to_clipboard(state: State<'_, AppState>, window: WebviewWindow, node_id: i64) -> Result<CopyResult> {
+    let raw = state.database()?.raw_fragment(node_id)?;
+    publish(&window, &raw)?;
+    Ok(CopyResult {
+        ok: true, rtf_bytes_len: raw.len(), replaced_count: 0, shape_replaced_count: 0,
+        warnings: Vec::new(),
+    })
+}
+
+#[tauri::command]
+pub fn list_variables(state: State<'_, AppState>) -> Result<Vec<VariableDefDto>> {
+    state.database()?.list_variables()
+}
+
+#[tauri::command]
+pub fn upsert_variable(state: State<'_, AppState>, input: UpsertVariableInput) -> Result<VariableDefDto> {
+    state.database()?.upsert_variable(input)
+}
+
+#[tauri::command]
+pub fn delete_variable(state: State<'_, AppState>, id: i64) -> Result<()> {
+    state.database()?.delete_variable(id)
+}
+
+#[tauri::command]
+pub fn create_binding(state: State<'_, AppState>, input: CreateBindingInput) -> Result<CreateBindingResult> {
+    state.database()?.create_binding(input)
+}
+
+#[tauri::command]
+pub fn delete_binding(state: State<'_, AppState>, binding_id: i64) -> Result<()> {
+    state.database()?.delete_binding(binding_id)
+}
+
+#[tauri::command]
+pub fn rebind_stale_binding(
+    state: State<'_, AppState>, binding_id: i64, segment_id: i64, char_start: usize, char_end: usize,
+) -> Result<VariableBindingDto> {
+    state.database()?.rebind_stale_binding(binding_id, segment_id, char_start, char_end)
+}
+
+#[tauri::command]
+pub fn locate_variable_matches(
+    state: State<'_, AppState>, node_id: i64, variable_id: Option<i64>, binding_id: Option<i64>,
+) -> Result<Vec<MatchHighlightDto>> {
+    state.database()?.locate_variable_matches(node_id, variable_id, binding_id)
+}
+
+#[tauri::command]
+pub fn list_presets(state: State<'_, AppState>) -> Result<Vec<PresetDto>> {
+    state.database()?.list_presets()
+}
+
+#[tauri::command]
+pub fn create_preset(
+    state: State<'_, AppState>, name: String, description: Option<String>, clone_from_preset_id: Option<i64>,
+) -> Result<PresetDto> {
+    state.database()?.create_preset(name, description, clone_from_preset_id)
+}
+
+#[tauri::command]
+pub fn update_preset(state: State<'_, AppState>, id: i64, name: String, description: Option<String>) -> Result<PresetDto> {
+    state.database()?.update_preset(id, name, description)
+}
+
+#[tauri::command]
+pub fn set_preset_values(state: State<'_, AppState>, preset_id: i64, values: VariableValues) -> Result<PresetDto> {
+    state.database()?.set_preset_values(preset_id, values)
+}
+
+#[tauri::command]
+pub fn delete_preset(state: State<'_, AppState>, id: i64) -> Result<()> {
+    state.database()?.delete_preset(id)
+}
+
+#[tauri::command]
+pub fn export_backup_zip(state: State<'_, AppState>, target_path: String) -> Result<BackupResult> {
+    state.database()?.export_backup_zip(Path::new(&target_path))
+}
+
+#[tauri::command]
+pub fn import_backup_zip(state: State<'_, AppState>, zip_path: String) -> Result<BackupResult> {
+    state.database()?.import_backup_zip(Path::new(&zip_path))
+}

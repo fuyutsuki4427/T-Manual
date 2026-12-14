@@ -1,0 +1,99 @@
+<script setup lang="ts">
+import {
+  Archive,
+  Database,
+  Download,
+  ShieldCheck,
+  Upload,
+  X,
+} from 'lucide-vue-next';
+import type { AppInfo } from '../types/api';
+
+defineProps<{
+  open: boolean;
+  appInfo: AppInfo | null;
+  busy: boolean;
+}>();
+
+const emit = defineEmits<{
+  (e: 'close'): void;
+  (e: 'export-zip'): void;
+  (e: 'import-zip'): void;
+}>();
+</script>
+
+<template>
+  <div
+    v-if="open"
+    class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4"
+    @click.self="emit('close')"
+  >
+    <div class="w-full max-w-lg rounded-2xl bg-white p-5 shadow-2xl ring-1 ring-slate-200 space-y-4">
+      <div class="flex items-center justify-between">
+        <div class="flex items-center gap-2">
+          <Archive class="h-5 w-5 text-blue-600" />
+          <h3 class="text-base font-semibold text-slate-900">离线数据包备份与恢复</h3>
+        </div>
+        <button type="button" class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600" @click="emit('close')">
+          <X class="h-4 w-4" />
+        </button>
+      </div>
+
+      <div v-if="appInfo" class="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs space-y-1.5">
+        <div class="flex items-center gap-1.5 font-semibold text-slate-700">
+          <Database class="h-4 w-4 text-slate-500" />
+          当前本地数据库状态
+        </div>
+        <div class="text-slate-600 break-all">
+          数据目录：<span class="font-mono text-slate-800">{{ appInfo.dataDir }}</span>
+        </div>
+        <div class="grid grid-cols-4 gap-2 pt-1.5 text-center">
+          <div class="rounded bg-white p-2 ring-1 ring-slate-200/70">
+            <div class="text-base font-bold text-slate-900">{{ appInfo.totalNodes }}</div>
+            <div class="text-[10px] text-slate-400">章节节点</div>
+          </div>
+          <div class="rounded bg-white p-2 ring-1 ring-slate-200/70">
+            <div class="text-base font-bold text-emerald-700">{{ appInfo.totalFragments }}</div>
+            <div class="text-[10px] text-slate-400">RTF 片段</div>
+          </div>
+          <div class="rounded bg-white p-2 ring-1 ring-slate-200/70">
+            <div class="text-base font-bold text-blue-700">{{ appInfo.totalVariables }}</div>
+            <div class="text-[10px] text-slate-400">变量定义</div>
+          </div>
+          <div class="rounded bg-white p-2 ring-1 ring-slate-200/70">
+            <div class="text-base font-bold text-indigo-700">{{ appInfo.totalPresets }}</div>
+            <div class="text-[10px] text-slate-400">机型方案</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 p-3 text-xs text-emerald-900">
+        <ShieldCheck class="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+        <div class="leading-relaxed">
+          数据库采用 <strong>SQLite DELETE + FULL 同步模式</strong>，导出备份使用官方热备快照 API，导入前自动执行完整性校验并保留原有 <code>.bak</code> 备份，适配企业透明加密环境。
+        </div>
+      </div>
+
+      <div class="grid grid-cols-2 gap-3 pt-1">
+        <button
+          type="button"
+          class="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+          :disabled="busy"
+          @click="emit('export-zip')"
+        >
+          <Download class="h-4 w-4" />
+          导出离线备份包 (.zip)
+        </button>
+        <button
+          type="button"
+          class="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          :disabled="busy"
+          @click="emit('import-zip')"
+        >
+          <Upload class="h-4 w-4" />
+          导入恢复备份包 (.zip)
+        </button>
+      </div>
+    </div>
+  </div>
+</template>

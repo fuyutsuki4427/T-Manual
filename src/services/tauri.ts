@@ -1,0 +1,145 @@
+import { invoke } from '@tauri-apps/api/core';
+import { open, save } from '@tauri-apps/plugin-dialog';
+import type {
+  AppInfo,
+  BackupResult,
+  CaptureResult,
+  CopyResult,
+  CreateBindingInput,
+  CreateBindingResult,
+  CreateNodeInput,
+  FragmentDetail,
+  MatchHighlightDto,
+  MoveNodeInput,
+  NodeSummary,
+  PresetDto,
+  RenderPreviewResult,
+  UpdateNodeInput,
+  UpsertVariableInput,
+  VariableBindingDto,
+  VariableDefDto,
+} from '../types/api';
+
+export function formatError(err: unknown): string {
+  if (typeof err === 'string') return err;
+  if (err && typeof err === 'object') {
+    const e = err as { code?: string; message?: string };
+    if (e.message) return e.code ? `[${e.code}] ${e.message}` : e.message;
+  }
+  return String(err);
+}
+
+export const api = {
+  getAppInfo: () => invoke<AppInfo>('get_app_info'),
+
+  // Nodes
+  listNodes: () => invoke<NodeSummary[]>('list_nodes'),
+  createNode: (input: CreateNodeInput) => invoke<NodeSummary>('create_node', { input }),
+  updateNode: (input: UpdateNodeInput) => invoke<NodeSummary>('update_node', { input }),
+  moveNode: (input: MoveNodeInput) => invoke<NodeSummary[]>('move_node', { input }),
+  duplicateNode: (id: number, includeChildren: boolean) =>
+    invoke<NodeSummary[]>('duplicate_node', { id, includeChildren }),
+  deleteNode: (id: number) => invoke<void>('delete_node', { id }),
+
+  // Fragments & Clipboard
+  getFragment: (nodeId: number) => invoke<FragmentDetail | null>('get_fragment', { nodeId }),
+  captureFragmentFromClipboard: (nodeId: number) =>
+    invoke<CaptureResult>('capture_fragment_from_clipboard', { nodeId }),
+  deleteFragment: (nodeId: number) => invoke<void>('delete_fragment', { nodeId }),
+  previewRenderedFragment: (
+    nodeId: number,
+    presetId: number | null,
+    overrides: Record<string, string> | null
+  ) =>
+    invoke<RenderPreviewResult>('preview_rendered_fragment', {
+      nodeId,
+      presetId,
+      overrides,
+    }),
+  copyRenderedFragmentToClipboard: (
+    nodeId: number,
+    presetId: number | null,
+    overrides: Record<string, string> | null,
+    allowUnresolved = false
+  ) =>
+    invoke<CopyResult>('copy_rendered_fragment_to_clipboard', {
+      nodeId,
+      presetId,
+      overrides,
+      allowUnresolved,
+    }),
+  copyRawFragmentToClipboard: (nodeId: number) =>
+    invoke<CopyResult>('copy_raw_fragment_to_clipboard', { nodeId }),
+
+  // Variables & Bindings
+  listVariables: () => invoke<VariableDefDto[]>('list_variables'),
+  upsertVariable: (input: UpsertVariableInput) =>
+    invoke<VariableDefDto>('upsert_variable', { input }),
+  deleteVariable: (id: number) => invoke<void>('delete_variable', { id }),
+  createBinding: (input: CreateBindingInput) =>
+    invoke<CreateBindingResult>('create_binding', { input }),
+  deleteBinding: (bindingId: number) => invoke<void>('delete_binding', { bindingId }),
+  rebindStaleBinding: (
+    bindingId: number,
+    segmentId: number,
+    charStart: number,
+    charEnd: number
+  ) =>
+    invoke<VariableBindingDto>('rebind_stale_binding', {
+      bindingId,
+      segmentId,
+      charStart,
+      charEnd,
+    }),
+  locateVariableMatches: (
+    nodeId: number,
+    variableId?: number | null,
+    bindingId?: number | null
+  ) =>
+    invoke<MatchHighlightDto[]>('locate_variable_matches', {
+      nodeId,
+      variableId: variableId ?? null,
+      bindingId: bindingId ?? null,
+    }),
+
+  // Presets
+  listPresets: () => invoke<PresetDto[]>('list_presets'),
+  createPreset: (name: string, description?: string, cloneFromPresetId?: number | null) =>
+    invoke<PresetDto>('create_preset', {
+      name,
+      description: description ?? null,
+      cloneFromPresetId: cloneFromPresetId ?? null,
+    }),
+  updatePreset: (id: number, name: string, description?: string) =>
+    invoke<PresetDto>('update_preset', {
+      id,
+      name,
+      description: description ?? null,
+    }),
+  setPresetValues: (presetId: number, values: Record<string, string>) =>
+    invoke<PresetDto>('set_preset_values', { presetId, values }),
+  deletePreset: (id: number) => invoke<void>('delete_preset', { id }),
+
+  // Backup / Restore
+  pickBackupSavePath: async (): Promise<string | null> => {
+    const today = new Date().toISOString().slice(0, 10);
+    const chosen = await save({
+      title: '导出 T-Manual 模板库备份包',
+      defaultPath: `T-Manual-backup-${today}.zip`,
+      filters: [{ name: 'ZIP 备份包', extensions: ['zip'] }],
+    });
+    return typeof chosen === 'string' ? chosen : null;
+  },
+  pickBackupOpenPath: async (): Promise<string | null> => {
+    const chosen = await open({
+      title: '选择要导入的 T-Manual 备份包 (.zip)',
+      multiple: false,
+      filters: [{ name: 'ZIP 备份包', extensions: ['zip'] }],
+    });
+    return typeof chosen === 'string' ? chosen : null;
+  },
+  exportBackupZip: (targetPath: string) =>
+    invoke<BackupResult>('export_backup_zip', { targetPath }),
+  importBackupZip: (zipPath: string) =>
+    invoke<BackupResult>('import_backup_zip', { zipPath }),
+};

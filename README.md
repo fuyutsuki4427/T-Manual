@@ -1,9 +1,26 @@
-# T-Manual
+# T-Manual · 说明书离线模板库 (v0.1.0)
 
-离线说明书辅助工具（面向 WPS 商业版 + 企业加密环境）。
+面向 **Windows 10 21H2 纯内网 + WPS 商业版 + 企业透明加密环境** 的离线说明书复用与变量管理工具。
 
-## 当前阶段：双路线可行性验证 (POC)
+## 技术栈
+- **桌面壳 & 后端**：Tauri 2 (Rust) + Win32 原生剪贴板 API + 字节保真 RTF 解析/替换引擎 + 嵌入式 SQLite (`DELETE` + `FULL` 同步)
+- **前端界面**：Vue 3 + TypeScript + Tailwind CSS v4 + Lucide Icons
 
-- `poc/src/Program.cs`：零依赖 .NET Framework 4.8 验证工具（覆盖方案 A 独立伴侣 WPS COM 自动化 + 方案 B WPS 原生 JSAPI 侧边栏加载项注册与本地免管理员权限静态服务）。
-- `poc/wps-addon/`：WPS 原生 JSAPI 侧边栏加载项最小演示。
-- `poc/build.ps1`：一键编译并打包成免安装绿色压缩包 `poc/TManual-POC-win10.zip`。
+## 核心特性 (v1.0)
+1. **无限层级嵌套章节目录**：统一章节节点（任意章节既可挂子标题，也可直接挂 RTF 片段），支持拖拽排序、条件备注、标签、全文搜索与筛选。
+2. **原生 RTF 格式母体无损存储与替换**：
+   - 全链路 `&[u8]` 字节保真，保留浮动表格、合并单元格、边框字号及组合图片（底图 + 引线 + 可编辑数字标注文本框 `\shptxt`）。
+   - 单次扫描非级联替换 + 冲突检测，杜绝 `A100→A200` / `A200→A300` 级联误伤与跨段落/跨标注框误匹配。
+   - 组合图片数字标注默认采用**单处精准锚点绑定**（基于字节范围与上下文校验），片段重录后自动标记失效并支持一键重绑。
+3. **双视图隔离**：RTF 权威「标变量视图」（正文/表格与组合图标注分区显示、划词即绑、支持替换效果预览）+ 沙箱化离线「图文视觉预览」。
+4. **同平台多机型方案（Presets）**：支持新建、基于已有方案克隆、一键切换机型参数及临时微调保存。
+5. **按序复制队列**：多选章节按树形顺序入队，逐章一键复制回 WPS 粘贴，避免跨 RTF 字体/样式表冲突。
+6. **离线备份与恢复**：同目录 `data/tmanual.db` 便携存储，支持 SQLite 官方热备 API 导出 `.zip` 及带完整性校验与 `.bak` 保护的导入还原。
+
+## 本地开发与构建
+```bash
+pnpm install
+pnpm build
+cargo test --offline --manifest-path src-tauri/Cargo.toml
+cargo build --release --offline --manifest-path src-tauri/Cargo.toml
+```

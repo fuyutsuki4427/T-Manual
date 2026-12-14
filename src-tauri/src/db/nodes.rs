@@ -1,0 +1,208 @@
+use super::*;
+use crate::models::{CreateNodeInput, MoveNodeInput, NodeSummary, UpdateNodeInput};
+use crate::rtf::PARSER_VERSION;
+use rusqlite::params;
+
+const NODE_SELECT: &str = "
+SELECT n.id, n.parent_id, n.sort_order, n.title, n.condition_note, n.tags_json,
+       f.id IS NOT NULL,
+       (SELECT count(*) FROM variable_bindings b WHERE b.fragment_id = f.id),
+       (SELECT count(*) FROM variable_bindings b WHERE b.fragment_id = f.id
+          AND b.mode = 'exact_occurrence'
+          AND CASE WHEN json_valid(b.locator_json) THEN
+              json_extract(b.locator_json, '$.fragmentContentHash') IS NOT f.content_hash OR
+              json_extract(b.locator_json, '$.parserVersion') IS NOT ?1 OR
+              json_extract(f.rtf_meta_json, '$.editable') IS NOT 1
+              ELSE 1 END),
+       substr(coalesce(f.plain_text, ''), 1, 160), n.created_at, n.updated_at
+FROM nodes n LEFT JOIN fragments f ON f.node_id = n.id";
+
+fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeSummary> {
+    Ok(NodeSummary {
+        id: row.get(0)?, parent_id: row.get(1)?, sort_order: row.get(2)?, title: row.get(3)?,
+        condition_note: row.get(4)?, tags: json_column(row, 5)?, has_fragment: row.get(6)?,
+        binding_count: row.get(7)?, stale_binding_count: row.get(8)?, plain_preview: row.get(9)?,
+        created_at: row.get(10)?, updated_at: row.get(11)?,
+    })
+}
+
+fn node(conn: &Connection, id: i64) -> Result<NodeSummary> {
+    require_row(conn.query_row(
+        &format!("{NODE_SELECT} WHERE n.id = ?2"), [PARSER_VERSION, id], node_row,
+    ), "Node", id)
+}
+
+pub(super) fn ensure_node(conn: &Connection, id: i64) -> Result<()> {
+    require_row(conn.query_row("SELECT 1 FROM nodes WHERE id = ?1", [id], |_| Ok(())), "Node", id)
+}
+
+fn siblings(conn: &Connection, parent: Option<i64>) -> rusqlite::Result<Vec<i64>> {
+    collect(conn, "SELECT id FROM nodes WHERE parent_id IS ?1 ORDER BY sort_order, id",
+        [parent], |row| row.get(0))
+}
+
+fn order_siblings(conn: &Connection, siblings: &[i64], timestamp: &str) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(
+        "UPDATE nodes SET sort_order = ?1, updated_at = ?2 WHERE id = ?3 AND sort_order <> ?1",
+    )?;
+    for (index, id) in siblings.iter().enumerate() {
+        stmt.execute(params![index as i64, timestamp, id])?;
+    }
+    Ok(())
+}
+
+fn list_nodes(conn: &Connection) -> Result<Vec<NodeSummary>> {
+    Ok(collect(conn, &format!("{NODE_SELECT} ORDER BY n.parent_id, n.sort_order, n.id"),
+        [PARSER_VERSION], node_row)?)
+}
+
+fn duplicate_one(conn: &Connection, source: i64, parent: Option<i64>, timestamp: &str) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO nodes(parent_id, sort_order, title, condition_note, tags_json, created_at, updated_at)
+            SELECT ?2, sort_order, title, condition_note, tags_json, ?3, ?3 FROM nodes WHERE id = ?1",
+        params![source, parent, timestamp],
+    )?;
+    let id = conn.last_insert_rowid();
+    let fragments = conn.execute(
+        "INSERT INTO fragments(node_id, raw_rtf, content_hash, parser_version, plain_text,
+                               preview_html, rtf_meta_json, created_at, updated_at)
+             SELECT ?2, raw_rtf, content_hash, parser_version, plain_text,
+                    preview_html, rtf_meta_json, ?3, ?3 FROM fragments WHERE node_id = ?1",
+        params![source, id, timestamp],
+    )?;
+    if fragments != 0 {
+        let fragment_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO variable_bindings(fragment_id, variable_id, mode, source_text, scope, locator_json, created_at)
+                SELECT ?2, variable_id, mode, source_text, scope, locator_json, ?3
+                FROM variable_bindings WHERE fragment_id = (SELECT id FROM fragments WHERE node_id = ?1)",
+            params![source, fragment_id, timestamp],
+        )?;
+        conn.execute(
+            "INSERT INTO fragment_assets(fragment_id, asset_hash)
+                SELECT ?2, asset_hash FROM fragment_assets
+                WHERE fragment_id = (SELECT id FROM fragments WHERE node_id = ?1)",
+            params![source, fragment_id],
+        )?;
+    }
+    Ok(id)
+}
+
+impl Database {
+    pub fn list_nodes(&self) -> Result<Vec<NodeSummary>> {
+        list_nodes(self.connection()?)
+    }
+
+    pub fn create_node(&self, input: CreateNodeInput) -> Result<NodeSummary> {
+        ensure_named(&input.title, "Title")?;
+        let tx = self.connection()?.unchecked_transaction()?;
+        if let Some(parent) = input.parent_id {
+            ensure_node(&tx, parent)?;
+        }
+        let timestamp = now();
+        let siblings = siblings(&tx, input.parent_id)?;
+        order_siblings(&tx, &siblings, &timestamp)?;
+        tx.execute(
+            "INSERT INTO nodes(parent_id, sort_order, title, condition_note, tags_json, created_at, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![input.parent_id, siblings.len() as i64, input.title, input.condition_note.unwrap_or_default(),
+                serde_json::to_string(&input.tags.unwrap_or_default())?, timestamp],
+        )?;
+        let summary = node(&tx, tx.last_insert_rowid())?;
+        tx.commit()?;
+        Ok(summary)
+    }
+
+    pub fn update_node(&self, input: UpdateNodeInput) -> Result<NodeSummary> {
+        if let Some(title) = &input.title {
+            ensure_named(title, "Title")?;
+        }
+        let tx = self.connection()?.unchecked_transaction()?;
+        changed(tx.execute(
+            "UPDATE nodes SET title = coalesce(?2, title), condition_note = coalesce(?3, condition_note),
+                    tags_json = coalesce(?4, tags_json), updated_at = ?5 WHERE id = ?1",
+            params![input.id, input.title, input.condition_note,
+                input.tags.map(|tags| serde_json::to_string(&tags)).transpose()?, now()],
+        )?, "Node", input.id)?;
+        let summary = node(&tx, input.id)?;
+        tx.commit()?;
+        Ok(summary)
+    }
+
+    pub fn move_node(&self, input: MoveNodeInput) -> Result<Vec<NodeSummary>> {
+        let index = usize::try_from(input.new_sort_order)
+            .map_err(|_| AppError::invalid("Sort order must be a nonnegative sibling index"))?;
+        let tx = self.connection()?.unchecked_transaction()?;
+        let old_parent = node(&tx, input.id)?.parent_id;
+        if let Some(parent) = input.new_parent_id {
+            ensure_node(&tx, parent)?;
+            let cycle: bool = tx.query_row(
+                "WITH RECURSIVE ancestors(id) AS (
+                     SELECT ?1 UNION SELECT n.parent_id FROM nodes n JOIN ancestors a ON n.id = a.id
+                     WHERE n.parent_id IS NOT NULL
+                 ) SELECT EXISTS(SELECT 1 FROM ancestors WHERE id = ?2)",
+                params![parent, input.id], |row| row.get(0),
+            )?;
+            if cycle {
+                return Err(AppError::new("NODE_CYCLE", "A node cannot be moved into its own subtree"));
+            }
+        }
+        let timestamp = now();
+        let mut destination = siblings(&tx, input.new_parent_id)?;
+        destination.retain(|&id| id != input.id);
+        destination.insert(index.min(destination.len()), input.id);
+        tx.execute("UPDATE nodes SET parent_id = ?2, updated_at = ?3 WHERE id = ?1",
+            params![input.id, input.new_parent_id, timestamp])?;
+        if old_parent != input.new_parent_id {
+            order_siblings(&tx, &siblings(&tx, old_parent)?, &timestamp)?;
+        }
+        order_siblings(&tx, &destination, &timestamp)?;
+        let summaries = list_nodes(&tx)?;
+        tx.commit()?;
+        Ok(summaries)
+    }
+
+    pub fn duplicate_node(&self, id: i64, include_children: bool) -> Result<Vec<NodeSummary>> {
+        let tx = self.connection()?.unchecked_transaction()?;
+        let parent = node(&tx, id)?.parent_id;
+        let mut peers = siblings(&tx, parent)?;
+        let timestamp = now();
+        let clone = duplicate_one(&tx, id, parent, &timestamp)?;
+        let next = peers.iter().position(|&peer| peer == id).expect("source sibling exists") + 1;
+        peers.insert(next, clone);
+        order_siblings(&tx, &peers, &timestamp)?;
+        if include_children {
+            let mut pending = vec![(id, clone)];
+            while let Some((source, parent)) = pending.pop() {
+                for child in siblings(&tx, Some(source))? {
+                    pending.push((child, duplicate_one(&tx, child, Some(parent), &timestamp)?));
+                }
+            }
+        }
+        let summaries = list_nodes(&tx)?;
+        tx.commit()?;
+        Ok(summaries)
+    }
+
+    pub fn delete_node(&self, id: i64) -> Result<()> {
+        let tx = self.connection()?.unchecked_transaction()?;
+        let parent = node(&tx, id)?.parent_id;
+        let descendants = collect(&tx,
+            "WITH RECURSIVE subtree(id, depth) AS (
+                 SELECT ?1, 0 UNION ALL
+                 SELECT n.id, s.depth + 1 FROM nodes n JOIN subtree s ON n.parent_id = s.id
+             ) SELECT id FROM subtree ORDER BY depth DESC",
+            [id], |row| row.get::<_, i64>(0),
+        )?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM nodes WHERE id = ?1")?;
+            for descendant in descendants {
+                stmt.execute([descendant])?;
+            }
+        }
+        order_siblings(&tx, &siblings(&tx, parent)?, &now())?;
+        collect_unused_assets(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+}

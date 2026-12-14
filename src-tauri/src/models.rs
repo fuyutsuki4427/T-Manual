@@ -1,0 +1,312 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+pub type VariableValues = HashMap<String, String>;
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppInfo {
+    pub version: String,
+    pub data_dir: String,
+    pub db_path: String,
+    pub total_nodes: i64,
+    pub total_fragments: i64,
+    pub total_variables: i64,
+    pub total_presets: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeSummary {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub sort_order: i64,
+    pub title: String,
+    pub condition_note: String,
+    pub tags: Vec<String>,
+    pub has_fragment: bool,
+    pub binding_count: i64,
+    pub stale_binding_count: i64,
+    pub plain_preview: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateNodeInput {
+    pub parent_id: Option<i64>,
+    pub title: String,
+    pub condition_note: Option<String>,
+    pub tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateNodeInput {
+    pub id: i64,
+    pub title: Option<String>,
+    pub condition_note: Option<String>,
+    pub tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveNodeInput {
+    pub id: i64,
+    pub new_parent_id: Option<i64>,
+    pub new_sort_order: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FragmentDetail {
+    pub id: i64,
+    pub node_id: i64,
+    pub content_hash: String,
+    pub parser_version: i64,
+    pub rtf_bytes_len: usize,
+    pub plain_text: String,
+    pub preview_html: Option<String>,
+    pub rtf_meta: RtfMeta,
+    pub segments: Vec<RtfSegmentDto>,
+    pub bindings: Vec<VariableBindingDto>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RtfMeta {
+    pub ansi_code_page: u32,
+    pub has_tables: bool,
+    pub has_floating_tables: bool,
+    pub has_group_shapes: bool,
+    pub has_shape_text: bool,
+    pub has_pictures: bool,
+    pub parse_warnings: Vec<String>,
+    pub editable: bool,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SegmentKind {
+    Body,
+    TableCell,
+    ShapeText,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RtfSegmentDto {
+    pub segment_id: i64,
+    pub kind: SegmentKind,
+    pub label: String,
+    pub text: String,
+    pub byte_start: usize,
+    pub byte_end: usize,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingMode {
+    GlobalText,
+    ExactOccurrence,
+}
+
+impl BindingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GlobalText => "global_text",
+            Self::ExactOccurrence => "exact_occurrence",
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingScope {
+    All,
+    BodyOnly,
+    ShapeOnly,
+}
+
+impl BindingScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::BodyOnly => "body_only",
+            Self::ShapeOnly => "shape_only",
+        }
+    }
+
+    pub fn includes(self, kind: SegmentKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::BodyOnly => kind != SegmentKind::ShapeText,
+            Self::ShapeOnly => kind == SegmentKind::ShapeText,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VariableBindingDto {
+    pub id: i64,
+    pub fragment_id: i64,
+    pub variable_id: i64,
+    pub variable_key: String,
+    pub variable_label: String,
+    pub mode: BindingMode,
+    pub source_text: String,
+    pub scope: BindingScope,
+    pub locator: Option<ExactLocatorDto>,
+    pub stale: bool,
+    pub stale_reason: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExactLocatorDto {
+    pub fragment_content_hash: String,
+    pub parser_version: i64,
+    pub segment_id: i64,
+    pub source_byte_start: usize,
+    pub source_byte_end: usize,
+    pub expected_text: String,
+    pub prefix_context: String,
+    pub suffix_context: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureResult {
+    pub fragment: FragmentDetail,
+    pub captured_formats: Vec<String>,
+    pub stale_bindings_count: usize,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderPreviewResult {
+    pub ok: bool,
+    pub replaced_count: usize,
+    pub shape_replaced_count: usize,
+    pub unresolved_bindings: Vec<BindingIssue>,
+    pub conflicts: Vec<ConflictIssue>,
+    pub warnings: Vec<String>,
+    pub segment_previews: Vec<SegmentPreviewDto>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentPreviewDto {
+    pub segment_id: i64,
+    pub kind: SegmentKind,
+    pub label: String,
+    pub original_text: String,
+    pub rendered_text: String,
+    pub changed_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BindingIssue {
+    pub binding_id: i64,
+    pub variable_id: i64,
+    pub variable_label: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictIssue {
+    pub binding_id_a: i64,
+    pub binding_id_b: i64,
+    pub segment_id: i64,
+    pub description: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyResult {
+    pub ok: bool,
+    pub rtf_bytes_len: usize,
+    pub replaced_count: usize,
+    pub shape_replaced_count: usize,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VariableDefDto {
+    pub id: i64,
+    pub key: String,
+    pub label: String,
+    pub default_value: String,
+    pub category: String,
+    pub description: String,
+    pub binding_count: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertVariableInput {
+    pub id: Option<i64>,
+    pub key: String,
+    pub label: String,
+    pub default_value: String,
+    pub category: String,
+    pub description: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateBindingInput {
+    pub fragment_id: i64,
+    pub variable_id: i64,
+    pub mode: BindingMode,
+    pub source_text: String,
+    pub scope: BindingScope,
+    pub segment_id: Option<i64>,
+    pub char_start: Option<usize>,
+    pub char_end: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateBindingResult {
+    pub binding: VariableBindingDto,
+    pub match_count: i32,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchHighlightDto {
+    pub binding_id: i64,
+    pub variable_id: i64,
+    pub segment_id: i64,
+    pub char_start: usize,
+    pub char_end: usize,
+    pub matched_text: String,
+    pub stale: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetDto {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub values: VariableValues,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupResult {
+    pub path: String,
+    pub bytes_len: u64,
+    pub db_bytes_len: u64,
+}

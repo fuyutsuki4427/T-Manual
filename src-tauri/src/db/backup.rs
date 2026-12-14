@@ -1,0 +1,211 @@
+use super::*;
+use crate::models::BackupResult;
+use rusqlite::{backup::Backup, OpenFlags};
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
+
+const DB_ENTRY: &str = "tmanual.db";
+static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+pub(super) struct Scratch(PathBuf);
+
+impl Scratch {
+    pub(super) fn new(parent: &Path) -> io::Result<Self> {
+        loop {
+            let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = parent.join(format!(".tmanual-{}-{id}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    pub(super) fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Ok(entries) = fs::read_dir(&self.0) {
+            for entry in entries.flatten() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+fn snapshot(source: &Connection, target: &Path) -> Result<u64> {
+    let mut destination = open_connection(target)?;
+    {
+        let backup = Backup::new(source, &mut destination)?;
+        backup.run_to_completion(128, Duration::from_millis(5), None)?;
+    }
+    destination.close().map_err(|(_, error)| error)?;
+    let file = OpenOptions::new().write(true).open(target)?;
+    file.sync_all()?;
+    Ok(file.metadata()?.len())
+}
+
+fn invalid_backup(reason: impl Into<String>) -> AppError {
+    AppError::new("INVALID_BACKUP", reason)
+}
+
+fn validate(conn: &Connection) -> Result<()> {
+    let results = collect(conn, "PRAGMA integrity_check", [], |row| row.get::<_, String>(0))?;
+    if results.as_slice() != ["ok"] {
+        return Err(invalid_backup(format!("SQLite integrity check failed: {}", results.join("; "))));
+    }
+    const REQUIRED: [(&str, &str); 8] = [
+        ("nodes", "id,parent_id,sort_order,title,condition_note,tags_json,created_at,updated_at"),
+        ("fragments", "id,node_id,raw_rtf,content_hash,parser_version,plain_text,preview_html,rtf_meta_json,created_at,updated_at"),
+        ("preview_assets", "content_hash,mime_type,data,created_at"),
+        ("fragment_assets", "fragment_id,asset_hash"),
+        ("variable_defs", "id,key,label,default_value,category,description,created_at,updated_at"),
+        ("variable_bindings", "id,fragment_id,variable_id,mode,source_text,scope,locator_json,created_at"),
+        ("presets", "id,name,description,created_at,updated_at"),
+        ("preset_values", "preset_id,variable_id,value"),
+    ];
+    for (table, required_columns) in REQUIRED {
+        let sql: Option<String> = conn.query_row(
+            "SELECT sql FROM sqlite_schema WHERE name = ?1 AND type = 'table'",
+            [table], |row| row.get(0),
+        ).optional()?;
+        let columns = collect(conn, "SELECT name FROM pragma_table_info(?1) ORDER BY cid", [table],
+            |row| row.get::<_, String>(0))?;
+        if !sql.is_some_and(|sql| sql.to_ascii_uppercase().starts_with("CREATE TABLE ")) ||
+            !columns.iter().map(String::as_str).eq(required_columns.split(','))
+        {
+            return Err(invalid_backup(format!("Invalid T-Manual table {table}")));
+        }
+    }
+    let orphan = conn.prepare("PRAGMA foreign_key_check")?.exists([])?;
+    let cycle: bool = conn.query_row(
+        "WITH RECURSIVE tree(id) AS (
+            SELECT id FROM nodes WHERE parent_id IS NULL
+            UNION SELECT n.id FROM nodes n JOIN tree t ON n.parent_id = t.id
+         ) SELECT (SELECT count(*) FROM tree) <> (SELECT count(*) FROM nodes)",
+        [], |row| row.get(0),
+    )?;
+    if orphan || cycle {
+        return Err(invalid_backup("The database contains invalid references or a chapter cycle"));
+    }
+    Ok(())
+}
+
+fn open_existing(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    configure(&conn)?;
+    Ok(conn)
+}
+
+fn zip_database(snapshot_path: &Path, zip_path: &Path) -> Result<u64> {
+    let zip_file = OpenOptions::new().write(true).create_new(true).open(zip_path)?;
+    let mut source = File::open(snapshot_path)?;
+    let mut writer = ZipWriter::new(zip_file);
+    writer.start_file(
+        DB_ENTRY,
+        SimpleFileOptions::default().compression_method(CompressionMethod::Deflated)
+            .large_file(source.metadata()?.len() >= u32::MAX as u64),
+    )?;
+    io::copy(&mut source, &mut writer)?;
+    let file = writer.finish()?;
+    file.sync_all()?;
+    Ok(file.metadata()?.len())
+}
+
+fn unpack_database(zip_path: &Path, target: &Path) -> Result<(u64, u64)> {
+    let file = File::open(zip_path)?;
+    let bytes_len = file.metadata()?.len();
+    let mut archive = ZipArchive::new(file)?;
+    if archive.len() != 1 {
+        return Err(invalid_backup("Expected a single tmanual.db entry"));
+    }
+    let mut entry = archive.by_index(0)?;
+    if entry.name() != DB_ENTRY || !entry.is_file() || entry.is_symlink() {
+        return Err(invalid_backup("The ZIP has no regular tmanual.db entry"));
+    }
+    let mut file = OpenOptions::new().write(true).create_new(true).open(target)?;
+    let written = io::copy(&mut entry, &mut file)?;
+    if written == 0 || written != entry.size() {
+        return Err(invalid_backup("Invalid database entry length"));
+    }
+    file.sync_all()?;
+    Ok((bytes_len, written))
+}
+
+impl Database {
+    pub fn export_backup_zip(&self, target: &Path) -> Result<BackupResult> {
+        let directory = parent_dir(target).canonicalize()?;
+        let filename = target.file_name().ok_or_else(|| AppError::invalid("Backup target must name a ZIP file"))?;
+        let target = directory.join(filename);
+        let db_path = self.path.canonicalize()?;
+        let sidecar = ["-journal", "-wal", "-shm"].iter().any(|suffix| {
+            let mut name = db_path.as_os_str().to_owned();
+            name.push(suffix);
+            Path::new(&name) == target
+        });
+        if db_path == target || target.canonicalize().is_ok_and(|path| path == db_path) || sidecar {
+            return Err(AppError::invalid("A backup ZIP cannot replace the active database or its sidecars"));
+        }
+        let scratch = Scratch::new(&directory)?;
+        let snapshot_path = scratch.file(DB_ENTRY);
+        let db_bytes_len = snapshot(self.connection()?, &snapshot_path)?;
+        let zip_path = scratch.file("backup.zip");
+        let bytes_len = zip_database(&snapshot_path, &zip_path)?;
+        fs::rename(zip_path, &target)?;
+        Ok(BackupResult { path: target.to_string_lossy().into_owned(), bytes_len, db_bytes_len })
+    }
+
+    pub fn import_backup_zip(&mut self, zip_path: &Path) -> Result<BackupResult> {
+        let scratch = Scratch::new(parent_dir(&self.path))?;
+        let incoming = scratch.file(DB_ENTRY);
+        let (bytes_len, db_bytes_len) = unpack_database(zip_path, &incoming)?;
+        {
+            let conn = open_existing(&incoming).map_err(|error| invalid_backup(error.to_string()))?;
+            validate(&conn).map_err(|error| invalid_backup(error.message))?;
+            conn.close().map_err(|(_, error)| error)?;
+        }
+        let previous_snapshot = scratch.file("previous.db");
+        snapshot(self.connection()?, &previous_snapshot)?;
+        let mut backup_path = self.path.as_os_str().to_owned();
+        backup_path.push(".bak");
+        let backup_path = PathBuf::from(backup_path);
+        fs::rename(previous_snapshot, &backup_path)?;
+
+        let current = self.conn.take().expect("snapshot requires an open connection");
+        if let Err((current, error)) = current.close() {
+            self.conn = Some(current);
+            return Err(error.into());
+        }
+        if let Err(error) = fs::rename(&incoming, &self.path) {
+            self.conn = Some(open_existing(&self.path).map_err(|reopen| AppError::new(
+                "DATABASE_ERROR", format!("Restore swap failed: {error}. Reopening the original failed: {reopen}"),
+            ))?);
+            return Err(error.into());
+        }
+        match open_existing(&self.path) {
+            Ok(conn) => self.conn = Some(conn),
+            Err(error) => {
+                let restored = (|| -> Result<Connection> {
+                    let recovery = scratch.file("recovery.db");
+                    fs::copy(&backup_path, &recovery)?;
+                    OpenOptions::new().write(true).open(&recovery)?.sync_all()?;
+                    fs::rename(recovery, &self.path)?;
+                    Ok(open_existing(&self.path)?)
+                })();
+                self.conn = Some(restored.map_err(|recovery| AppError::new(
+                    "DATABASE_ERROR", format!("Could not open restored database: {error}. Recovery failed: {recovery}"),
+                ))?);
+                return Err(AppError::new("DATABASE_ERROR", format!("Could not open restored database: {error}")));
+            }
+        }
+        Ok(BackupResult { path: zip_path.to_string_lossy().into_owned(), bytes_len, db_bytes_len })
+    }
+}

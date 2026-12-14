@@ -3,6 +3,7 @@ poc/dist-rtf/
 poc/*.zip
 poc/poc_data/
 dist/
+release/
 data/
 node_modules/
 src-tauri/target/

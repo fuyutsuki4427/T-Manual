@@ -1,0 +1,214 @@
+mod backup;
+mod fragments;
+mod library;
+mod nodes;
+
+use crate::error::{AppError, Result};
+use crate::models::AppInfo;
+use rusqlite::{Connection, OptionalExtension, Params, Row};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS nodes(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_id INTEGER NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL,
+    condition_note TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fragments(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id INTEGER NOT NULL UNIQUE REFERENCES nodes(id) ON DELETE CASCADE,
+    raw_rtf BLOB NOT NULL,
+    content_hash TEXT NOT NULL,
+    parser_version INTEGER NOT NULL,
+    plain_text TEXT NOT NULL,
+    preview_html TEXT NULL,
+    rtf_meta_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS preview_assets(
+    content_hash TEXT PRIMARY KEY,
+    mime_type TEXT NOT NULL,
+    data BLOB NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fragment_assets(
+    fragment_id INTEGER NOT NULL REFERENCES fragments(id) ON DELETE CASCADE,
+    asset_hash TEXT NOT NULL REFERENCES preview_assets(content_hash),
+    PRIMARY KEY(fragment_id, asset_hash)
+);
+CREATE TABLE IF NOT EXISTS variable_defs(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL,
+    default_value TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT '通用',
+    description TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS variable_bindings(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fragment_id INTEGER NOT NULL REFERENCES fragments(id) ON DELETE CASCADE,
+    variable_id INTEGER NOT NULL REFERENCES variable_defs(id) ON DELETE CASCADE,
+    mode TEXT NOT NULL CHECK(mode IN ('global_text','exact_occurrence')),
+    source_text TEXT NOT NULL,
+    scope TEXT NOT NULL CHECK(scope IN ('all','body_only','shape_only')),
+    locator_json TEXT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS presets(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS preset_values(
+    preset_id INTEGER NOT NULL REFERENCES presets(id) ON DELETE CASCADE,
+    variable_id INTEGER NOT NULL REFERENCES variable_defs(id) ON DELETE CASCADE,
+    value TEXT NOT NULL,
+    PRIMARY KEY(preset_id, variable_id)
+);
+"#;
+
+pub struct Database {
+    conn: Option<Connection>,
+    pub path: PathBuf,
+}
+
+impl Database {
+    pub fn portable() -> Result<Self> {
+        let exe = std::env::current_exe()?;
+        let directory = exe.parent().ok_or_else(|| AppError::new("DATABASE_ERROR", "Executable directory is unavailable"))?;
+        let portable = Self::open(&directory.join("data").join("tmanual.db"));
+        match portable {
+            Ok(db) => Ok(db),
+            Err(error) if matches!(error.code.as_str(), "IO_ERROR" | "DATABASE_NOT_WRITABLE") => {
+                let Some(local) = std::env::var_os("LOCALAPPDATA") else { return Err(error) };
+                Self::open(&PathBuf::from(local).join("T-Manual").join("data").join("tmanual.db"))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        let parent = parent_dir(path);
+        fs::create_dir_all(parent)?;
+        // An existing writable main file still needs a writable directory for the rollback journal.
+        let probe = backup::Scratch::new(parent)?;
+        drop(probe);
+        let conn = open_connection(path).map_err(|error| {
+            match error.sqlite_error_code() {
+                Some(rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen) =>
+                    AppError::new("DATABASE_NOT_WRITABLE", error.to_string()),
+                _ => error.into(),
+            }
+        })?;
+        conn.execute_batch(SCHEMA).map_err(|error| {
+            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly) {
+                AppError::new("DATABASE_NOT_WRITABLE", error.to_string())
+            } else {
+                error.into()
+            }
+        })?;
+        Ok(Self { conn: Some(conn), path: path.to_owned() })
+    }
+
+    fn connection(&self) -> Result<&Connection> {
+        self.conn.as_ref().ok_or_else(|| AppError::new("DATABASE_ERROR", "The database connection is unavailable"))
+    }
+
+    pub fn app_info(&self, version: &str, data_dir: &Path, db_path: &Path) -> Result<AppInfo> {
+        Ok(self.connection()?.query_row(
+            "SELECT (SELECT count(*) FROM nodes), (SELECT count(*) FROM fragments),
+                    (SELECT count(*) FROM variable_defs), (SELECT count(*) FROM presets)",
+            [], |row| Ok(AppInfo {
+                version: version.into(), data_dir: data_dir.to_string_lossy().into_owned(),
+                db_path: db_path.to_string_lossy().into_owned(), total_nodes: row.get(0)?,
+                total_fragments: row.get(1)?, total_variables: row.get(2)?, total_presets: row.get(3)?,
+            }),
+        )?)
+    }
+}
+
+fn open_connection(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    configure(&conn)?;
+    Ok(conn)
+}
+
+fn configure(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = DELETE;
+         PRAGMA synchronous = FULL;
+         PRAGMA foreign_keys = ON;",
+    )
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn collect<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl Params,
+    map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Vec<T>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params, map)?;
+    rows.collect()
+}
+
+fn require_row<T>(row: rusqlite::Result<T>, entity: &str, id: i64) -> Result<T> {
+    row.optional()?.ok_or_else(|| AppError::missing(entity, id))
+}
+
+fn changed(count: usize, entity: &str, id: i64) -> Result<()> {
+    if count == 0 {
+        Err(AppError::missing(entity, id))
+    } else {
+        Ok(())
+    }
+}
+
+fn ensure_named(value: &str, field: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        Err(AppError::invalid(format!("{field} cannot be blank")))
+    } else {
+        Ok(())
+    }
+}
+
+fn json_column<T: serde::de::DeserializeOwned>(row: &Row<'_>, column: usize) -> rusqlite::Result<T> {
+    let value: String = row.get(column)?;
+    serde_json::from_str(&value).map_err(|error| rusqlite::Error::FromSqlConversionFailure(
+        column, rusqlite::types::Type::Text, Box::new(error),
+    ))
+}
+
+fn collect_unused_assets(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM preview_assets WHERE NOT EXISTS
+            (SELECT 1 FROM fragment_assets WHERE asset_hash = preview_assets.content_hash)",
+        [],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+pub use tests::TestDir;

@@ -1,0 +1,248 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue';
+import {
+  AlertTriangle,
+  CheckSquare,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  FileText,
+  Folder,
+  FolderOpen,
+  Pencil,
+  Plus,
+  Square,
+  Trash2,
+} from 'lucide-vue-next';
+import type { TreeNode } from '../types/api';
+
+const props = defineProps<{
+  node: TreeNode;
+  depth: number;
+  selectedNodeId: number | null;
+  expandedIds: Set<number>;
+  selectMode: boolean;
+  checkedIds: Set<number>;
+  draggedNodeId: number | null;
+}>();
+
+const emit = defineEmits<{
+  (e: 'select', id: number): void;
+  (e: 'toggle-expand', id: number): void;
+  (e: 'toggle-check', id: number): void;
+  (e: 'add-child', parentId: number): void;
+  (e: 'edit-node', node: TreeNode): void;
+  (e: 'duplicate-node', node: TreeNode): void;
+  (e: 'delete-node', node: TreeNode): void;
+  (e: 'drag-start', id: number): void;
+  (e: 'drop-node', payload: { sourceId: number; targetNode: TreeNode; position: 'before' | 'inside' | 'after' }): void;
+}>();
+
+const dropPosition = ref<'before' | 'inside' | 'after' | null>(null);
+
+const isExpanded = computed(() => props.expandedIds.has(props.node.id));
+const isSelected = computed(() => props.selectedNodeId === props.node.id);
+const isChecked = computed(() => props.checkedIds.has(props.node.id));
+const hasChildren = computed(() => props.node.children.length > 0);
+
+function onDragStart(e: DragEvent) {
+  e.stopPropagation();
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', String(props.node.id));
+  }
+  emit('drag-start', props.node.id);
+}
+
+function onDragOver(e: DragEvent) {
+  if (props.draggedNodeId === null || props.draggedNodeId === props.node.id) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  const y = e.clientY - rect.top;
+  if (y < rect.height * 0.28) {
+    dropPosition.value = 'before';
+  } else if (y > rect.height * 0.72) {
+    dropPosition.value = 'after';
+  } else {
+    dropPosition.value = 'inside';
+  }
+}
+
+function onDragLeave() {
+  dropPosition.value = null;
+}
+
+function onDrop(e: DragEvent) {
+  e.preventDefault();
+  e.stopPropagation();
+  const pos = dropPosition.value ?? 'inside';
+  dropPosition.value = null;
+  if (props.draggedNodeId !== null && props.draggedNodeId !== props.node.id) {
+    emit('drop-node', {
+      sourceId: props.draggedNodeId,
+      targetNode: props.node,
+      position: pos,
+    });
+  }
+}
+</script>
+
+<template>
+  <div>
+    <div
+      class="group relative flex items-center gap-1.5 rounded-md px-2 py-1.5 text-sm transition-colors cursor-pointer select-none"
+      :class="[
+        isSelected
+          ? 'bg-blue-50 text-blue-900 font-medium ring-1 ring-blue-200'
+          : 'text-slate-700 hover:bg-slate-100',
+        dropPosition === 'inside' ? 'ring-2 ring-blue-500 bg-blue-50/70' : '',
+      ]"
+      :style="{ paddingLeft: `${depth * 16 + 8}px` }"
+      draggable="true"
+      @click="emit('select', node.id)"
+      @dragstart="onDragStart"
+      @dragover="onDragOver"
+      @dragleave="onDragLeave"
+      @drop="onDrop"
+    >
+      <!-- Drop indicator lines -->
+      <div
+        v-if="dropPosition === 'before'"
+        class="pointer-events-none absolute left-2 right-2 top-0 h-0.5 bg-blue-600 rounded"
+      />
+      <div
+        v-if="dropPosition === 'after'"
+        class="pointer-events-none absolute left-2 right-2 bottom-0 h-0.5 bg-blue-600 rounded"
+      />
+
+      <!-- Expand / Collapse -->
+      <button
+        type="button"
+        class="flex h-4 w-4 shrink-0 items-center justify-center rounded hover:bg-slate-200/80 text-slate-400"
+        :class="{ 'invisible': !hasChildren }"
+        @click.stop="emit('toggle-expand', node.id)"
+      >
+        <ChevronDown v-if="isExpanded" class="h-3.5 w-3.5" />
+        <ChevronRight v-else class="h-3.5 w-3.5" />
+      </button>
+
+      <!-- Multi-select checkbox (for Copy Queue) -->
+      <button
+        v-if="selectMode"
+        type="button"
+        class="shrink-0 text-slate-500 hover:text-blue-600 disabled:opacity-30"
+        :disabled="!node.hasFragment"
+        :title="node.hasFragment ? '勾选加入按序复制队列' : '该节点暂无片段'"
+        @click.stop="emit('toggle-check', node.id)"
+      >
+        <CheckSquare v-if="isChecked" class="h-4 w-4 text-blue-600" />
+        <Square v-else class="h-4 w-4" />
+      </button>
+
+      <!-- Icon -->
+      <span class="shrink-0">
+        <FileText
+          v-if="node.hasFragment"
+          class="h-4 w-4"
+          :class="isSelected ? 'text-blue-600' : 'text-emerald-600'"
+        />
+        <FolderOpen
+          v-else-if="hasChildren && isExpanded"
+          class="h-4 w-4 text-slate-400"
+        />
+        <Folder v-else class="h-4 w-4 text-slate-400" />
+      </span>
+
+      <!-- Title & Meta -->
+      <div class="min-w-0 flex-1">
+        <div class="flex items-center gap-1.5">
+          <span class="truncate">{{ node.title }}</span>
+          <span
+            v-if="node.staleBindingCount > 0"
+            class="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-100 px-1 py-0.2 text-[10px] font-medium text-amber-800"
+            :title="`${node.staleBindingCount} 个变量绑定已失效，需重新确认`"
+          >
+            <AlertTriangle class="h-2.5 w-2.5" />
+            {{ node.staleBindingCount }}
+          </span>
+          <span
+            v-else-if="node.bindingCount > 0"
+            class="shrink-0 rounded bg-blue-100/80 px-1.5 py-0.2 text-[10px] font-medium text-blue-700"
+          >
+            {{ node.bindingCount }}变
+          </span>
+        </div>
+        <div
+          v-if="node.conditionNote"
+          class="truncate text-[11px] font-normal text-slate-400"
+        >
+          {{ node.conditionNote }}
+        </div>
+      </div>
+
+      <!-- Hover actions -->
+      <div
+        class="hidden shrink-0 items-center gap-0.5 rounded bg-white/90 px-1 py-0.5 shadow-sm ring-1 ring-slate-200/80 group-hover:flex"
+        @click.stop
+      >
+        <button
+          type="button"
+          class="rounded p-1 text-slate-500 hover:bg-blue-50 hover:text-blue-600"
+          title="新建子章节"
+          @click="emit('add-child', node.id)"
+        >
+          <Plus class="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          class="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+          title="编辑标题与条件备注"
+          @click="emit('edit-node', node)"
+        >
+          <Pencil class="h-3 w-3" />
+        </button>
+        <button
+          type="button"
+          class="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+          title="复制此节点"
+          @click="emit('duplicate-node', node)"
+        >
+          <Copy class="h-3 w-3" />
+        </button>
+        <button
+          type="button"
+          class="rounded p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-600"
+          title="删除节点"
+          @click="emit('delete-node', node)"
+        >
+          <Trash2 class="h-3 w-3" />
+        </button>
+      </div>
+    </div>
+
+    <!-- Recursive Children -->
+    <div v-if="hasChildren && isExpanded">
+      <TreeNodeItem
+        v-for="child in node.children"
+        :key="child.id"
+        :node="child"
+        :depth="depth + 1"
+        :selected-node-id="selectedNodeId"
+        :expanded-ids="expandedIds"
+        :select-mode="selectMode"
+        :checked-ids="checkedIds"
+        :dragged-node-id="draggedNodeId"
+        @select="emit('select', $event)"
+        @toggle-expand="emit('toggle-expand', $event)"
+        @toggle-check="emit('toggle-check', $event)"
+        @add-child="emit('add-child', $event)"
+        @edit-node="emit('edit-node', $event)"
+        @duplicate-node="emit('duplicate-node', $event)"
+        @delete-node="emit('delete-node', $event)"
+        @drag-start="emit('drag-start', $event)"
+        @drop-node="emit('drop-node', $event)"
+      />
+    </div>
+  </div>
+</template>
