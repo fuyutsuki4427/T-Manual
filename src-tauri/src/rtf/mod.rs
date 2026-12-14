@@ -1,4 +1,6 @@
 mod parser;
+mod wps;
+pub use wps::prepare_clipboard;
 pub mod replacer;
 
 pub use parser::{parse, ParsedRtf, Segment};

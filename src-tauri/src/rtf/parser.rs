@@ -106,7 +106,7 @@ impl Group<'_> {
     }
 }
 
-enum Token<'a> {
+pub(super) enum Token<'a> {
     Open,
     Close,
     Word(&'a [u8], Option<i64>, bool),
@@ -116,7 +116,7 @@ enum Token<'a> {
     Ignored,
 }
 
-fn token(bytes: &[u8], start: usize) -> Result<(Token<'_>, usize), &'static str> {
+pub(super) fn token(bytes: &[u8], start: usize) -> Result<(Token<'_>, usize), &'static str> {
     let next = start + 1;
     let symbol = match bytes[start] {
         b'{' => return Ok((Token::Open, next)),

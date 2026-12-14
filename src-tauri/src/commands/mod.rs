@@ -99,7 +99,8 @@ pub fn preview_rendered_fragment(
     Ok(state.database()?.render_fragment(node_id, preset_id, overrides, false)?.preview)
 }
 
-fn publish(window: &WebviewWindow, bytes: &[u8]) -> Result<()> {
+fn publish(window: &WebviewWindow, bytes: &mut [u8]) -> Result<()> {
+    crate::rtf::prepare_clipboard(bytes);
     #[cfg(windows)]
     let owner = window.hwnd().map_err(|error| AppError::new("CLIPBOARD_ERROR", error.to_string()))?.0;
     #[cfg(not(windows))]
@@ -120,15 +121,15 @@ pub fn copy_rendered_fragment_to_clipboard(
     allow_unresolved: Option<bool>,
 ) -> Result<CopyResult> {
     let rendered = state.database()?.render_fragment(node_id, preset_id, overrides, true)?;
-    let (bytes, result) = rendered.into_copy(allow_unresolved.unwrap_or(false))?;
-    publish(&window, &bytes)?;
+    let (mut bytes, result) = rendered.into_copy(allow_unresolved.unwrap_or(false))?;
+    publish(&window, &mut bytes)?;
     Ok(result)
 }
 
 #[tauri::command]
 pub fn copy_raw_fragment_to_clipboard(state: State<'_, AppState>, window: WebviewWindow, node_id: i64) -> Result<CopyResult> {
-    let raw = state.database()?.raw_fragment(node_id)?;
-    publish(&window, &raw)?;
+    let mut raw = state.database()?.raw_fragment(node_id)?;
+    publish(&window, &mut raw)?;
     Ok(CopyResult {
         ok: true, rtf_bytes_len: raw.len(), replaced_count: 0, shape_replaced_count: 0,
         warnings: Vec::new(),

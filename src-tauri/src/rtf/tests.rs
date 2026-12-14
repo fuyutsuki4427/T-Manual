@@ -195,3 +195,45 @@ fn malformed_rtf_cannot_be_rendered_and_unresolved_copy_requires_override() {
     assert_eq!(copied, raw);
     assert_eq!(result.warnings.len(), 1);
 }
+
+const ROTATED_LABEL: &str = concat!(
+    r"{\shp {\*\shpinst \shplid1050 ",
+    r"{\sp {\sn shapeType}{\sv 202}}{\sp {\sn Rotation}{\sv -5898240}}",
+    r"{\sp {\sn txflTextFlow}{\sv 0}}{\sp {\sn fFilled}{\sv 0}}{\sp {\sn fLine}{\sv 0}}",
+    r"{\shptxt \pard \plain \ql {\fs28 F}{\par }}}{\shprslt {\pict }}}",
+);
+
+#[test]
+fn wps_rotated_label_survives_clipboard_preparation() {
+    let sibling = ROTATED_LABEL.replace("-5898240", "0").replace("28 F", "28 B");
+    let raw = format!(r"{{\rtf1{{\shpgrp {{\*\shpinst {ROTATED_LABEL}{sibling}}}}}}}");
+    let expected = raw.replace("-5898240", "00000000")
+        .replacen(r"txflTextFlow}{\sv 0", r"txflTextFlow}{\sv 2", 1)
+        .replacen(r"\ql ", r"\qc ", 1);
+    let mut copy = raw.into_bytes();
+    let original = parse(&copy).plain_text();
+    assert!(original.contains('F'));
+    super::prepare_clipboard(&mut copy);
+    assert_eq!(copy, expected.as_bytes());
+    assert_eq!(parse(&copy).plain_text(), original);
+    super::prepare_clipboard(&mut copy);
+    assert_eq!(copy, expected.as_bytes());
+}
+
+#[test]
+fn wps_leaves_other_shapes_and_binary_data_intact() {
+    let grouped = format!(r"{{\shpgrp {ROTATED_LABEL}}}");
+    for part in [
+        ROTATED_LABEL.to_owned(),
+        grouped.replace("202", "75"),
+        grouped.replace("-5898240", "5898240"),
+        grouped.replace(r"txflTextFlow}{\sv 0", r"txflTextFlow}{\sv 2"),
+        grouped.replace(r"fLine}{\sv 0", r"fLine}{\sv 1"),
+        format!(r"\bin{} {grouped}", grouped.len()),
+    ] {
+        let raw = format!(r"{{\rtf1 {part}}}");
+        let mut copy = raw.as_bytes().to_vec();
+        super::prepare_clipboard(&mut copy);
+        assert_eq!(copy, raw.as_bytes());
+    }
+}
