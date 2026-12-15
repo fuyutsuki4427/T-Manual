@@ -40,6 +40,17 @@ pub struct WordExportOutcome {
     pub engine: Option<&'static str>,
 }
 
+#[derive(Debug, Clone)]
+pub struct QuickOpenOutcome {
+    pub path: String,
+    pub format: &'static str,
+    pub bytes_len: u64,
+    pub engine: Option<&'static str>,
+    pub cleaned_temp_count: usize,
+    pub kept_open_temp_count: usize,
+    pub extra_warnings: Vec<String>,
+}
+
 fn normalize_target_path(target_path: &Path) -> Result<PathBuf> {
     if target_path.as_os_str().is_empty() {
         return Err(AppError::invalid("导出路径不能为空"));
@@ -106,6 +117,264 @@ pub fn export_merged_rtfs(rtfs: &[Vec<u8>], target_path: &Path) -> Result<WordEx
     }
     let normalized = normalize_target_path(target_path)?;
     export_via_office_com(rtfs.iter().map(Vec::as_slice), &normalized, format)
+}
+
+static QUICK_OPEN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static QUICK_OPEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const QUICK_OPEN_LAUNCH_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn quick_open_temp_dir() -> PathBuf {
+    std::env::temp_dir().join("t-manual-quick-open")
+}
+
+fn sanitize_quick_open_title(title: &str) -> String {
+    let mut out = String::new();
+    for ch in title.trim().chars() {
+        if matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control() {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+        if out.chars().count() >= 40 {
+            break;
+        }
+    }
+    let cleaned = out
+        .trim()
+        .trim_start_matches(['~', '$', '.'])
+        .trim_end_matches(['.', ' '])
+        .to_string();
+    if cleaned.is_empty() {
+        "章节预览".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Strictly matches only app-generated preview stems ending with `[tm<pid>-<seq>-<hex8>]`,
+/// so user-saved copies like `章节A [tm100-1-a1b2c3d4] - 副本.docx` are never deleted.
+fn extract_quick_open_token_from_stem(stem: &str) -> Option<&str> {
+    if !stem.ends_with(']') {
+        return None;
+    }
+    let start = stem.rfind("[tm")?;
+    let token = &stem[start..];
+    let inner = &token[3..token.len() - 1];
+    let mut parts = inner.split('-');
+    let pid = parts.next()?;
+    let seq = parts.next()?;
+    let nonce = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if !pid.is_empty()
+        && !seq.is_empty()
+        && nonce.len() == 8
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && seq.bytes().all(|b| b.is_ascii_digit())
+        && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        Some(token)
+    } else {
+        None
+    }
+}
+
+fn is_office_lock_file_name(name: &str) -> bool {
+    name.starts_with("~$") || name.starts_with(".~")
+}
+
+fn is_within_launch_grace(path: &Path, grace: std::time::Duration) -> bool {
+    if grace.is_zero() {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    match std::time::SystemTime::now().duration_since(modified) {
+        Ok(elapsed) => elapsed < grace,
+        Err(_) => true,
+    }
+}
+
+#[cfg(windows)]
+fn is_file_handle_locked(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(path)
+    {
+        Ok(_file) => false,
+        Err(err) => {
+            matches!(err.kind(), std::io::ErrorKind::PermissionDenied)
+                || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn is_file_handle_locked(_path: &Path) -> bool {
+    false
+}
+
+pub(crate) fn cleanup_closed_quick_open_files_with_grace(
+    dir: &Path,
+    exclude_path: Option<&Path>,
+    grace: std::time::Duration,
+) -> (usize, usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut lock_names = Vec::new();
+    let mut candidates: Vec<(PathBuf, String)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        if is_office_lock_file_name(&name) {
+            lock_names.push(name);
+            continue;
+        }
+        if exclude_path.is_some_and(|ex| ex == path) {
+            continue;
+        }
+        let ext_ok = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| matches!(s.to_ascii_lowercase().as_str(), "docx" | "doc" | "rtf"))
+            .unwrap_or(false);
+        if !ext_ok {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some(token) = extract_quick_open_token_from_stem(stem).map(str::to_owned) {
+            candidates.push((path, token));
+        }
+    }
+
+    let mut cleaned = 0usize;
+    let mut kept_open = 0usize;
+
+    for (path, token) in candidates {
+        let has_lock_sidecar = lock_names.iter().any(|lock| lock.contains(&token));
+        if has_lock_sidecar || is_within_launch_grace(&path, grace) || is_file_handle_locked(&path) {
+            kept_open += 1;
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => cleaned += 1,
+            Err(err)
+                if matches!(err.kind(), std::io::ErrorKind::PermissionDenied)
+                    || matches!(err.raw_os_error(), Some(5 | 32 | 33)) =>
+            {
+                kept_open += 1;
+            }
+            Err(_) => {
+                // Leave untouched on unexpected I/O error without misreporting as open in Word.
+            }
+        }
+    }
+
+    (cleaned, kept_open)
+}
+
+#[cfg(windows)]
+fn open_file_in_shell(path: &Path) -> Result<()> {
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let wide = HSTRING::from(path.as_os_str());
+    let ret = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (ret.0 as isize) <= 32 {
+        return Err(AppError::new(
+            "WORD_OPEN_ERROR",
+            format!("无法调用系统关联程序打开 Word 临时文件（ShellExecute 错误码 {}）", ret.0 as isize),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_file_in_shell(_path: &Path) -> Result<()> {
+    Err(AppError::new(
+        "WORD_OPEN_UNAVAILABLE",
+        "快速以 Word 打开仅支持 Windows 环境",
+    ))
+}
+
+fn quick_open_nonce() -> u32 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    ((nanos ^ (nanos >> 32)) as u32) ^ (std::process::id().wrapping_mul(0x9e37_79b9))
+}
+
+pub fn quick_open_rtf(rtf: &[u8], title_hint: &str) -> Result<QuickOpenOutcome> {
+    let _guard = QUICK_OPEN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = quick_open_temp_dir();
+    fs::create_dir_all(&dir)?;
+
+    let (cleaned_temp_count, kept_open_temp_count) =
+        cleanup_closed_quick_open_files_with_grace(&dir, None, QUICK_OPEN_LAUNCH_GRACE);
+
+    let safe_title = sanitize_quick_open_title(title_hint);
+    let pid = std::process::id();
+    let seq = QUICK_OPEN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let nonce = quick_open_nonce();
+    let base_name = format!("{safe_title} [tm{pid}-{seq}-{nonce:08x}]");
+    let docx_path = dir.join(format!("{base_name}.docx"));
+
+    let mut extra_warnings = Vec::new();
+    let outcome = match export_rtf(rtf, &docx_path) {
+        Ok(outcome) => outcome,
+        Err(err) if err.code == "WORD_EXPORT_UNAVAILABLE" => {
+            let rtf_path = dir.join(format!("{base_name}.rtf"));
+            extra_warnings.push("未检测到本机 WPS/Word COM 服务，已改用临时 RTF 文件调用默认程序打开".into());
+            export_rtf(rtf, &rtf_path)?
+        }
+        Err(err) => return Err(err),
+    };
+
+    let open_path = PathBuf::from(&outcome.path);
+    if let Err(err) = open_file_in_shell(&open_path) {
+        let _ = fs::remove_file(&open_path);
+        return Err(err);
+    }
+
+    Ok(QuickOpenOutcome {
+        path: outcome.path,
+        format: outcome.format,
+        bytes_len: outcome.bytes_len,
+        engine: outcome.engine,
+        cleaned_temp_count,
+        kept_open_temp_count,
+        extra_warnings,
+    })
 }
 
 #[cfg(windows)]
@@ -684,5 +953,92 @@ mod tests {
             }
             Err(err) => panic!("Unexpected Word export error: {err}"),
         }
+    }
+
+    #[test]
+    fn quick_open_cleanup_deletes_closed_files_and_keeps_locked_open_or_user_copies() {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("tmanual-qo-cleanup-test-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let closed_file = dir.join("章节A [tm100-1-a1b2c3d4].docx");
+        let sidecar_locked = dir.join("章节B [tm100-2-deadbeef].docx");
+        let sidecar_lock = dir.join("~$节B [tm100-2-deadbeef].docx");
+        let active_excluded = dir.join("章节C [tm100-3-12345678].docx");
+        let user_saved_copy = dir.join("章节A [tm100-1-a1b2c3d4] - 副本.docx");
+        let unrelated = dir.join("user-note.docx");
+
+        fs::write(&closed_file, b"closed").unwrap();
+        fs::write(&sidecar_locked, b"open-via-sidecar").unwrap();
+        fs::write(&sidecar_lock, b"lock").unwrap();
+        fs::write(&active_excluded, b"active").unwrap();
+        fs::write(&user_saved_copy, b"user-copy").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+
+        // Within launch grace window, freshly written files are protected from premature deletion.
+        let (grace_cleaned, grace_kept) = cleanup_closed_quick_open_files_with_grace(
+            &dir,
+            Some(&active_excluded),
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(grace_cleaned, 0);
+        assert_eq!(grace_kept, 2);
+        assert!(closed_file.exists());
+        assert!(user_saved_copy.exists());
+
+        #[cfg(windows)]
+        let handle_locked = dir.join("章节D [tm100-4-cafebabe].docx");
+        #[cfg(windows)]
+        fs::write(&handle_locked, b"open-via-handle").unwrap();
+        #[cfg(windows)]
+        let open_handle = fs::File::open(&handle_locked).unwrap();
+
+        let (cleaned, kept_open) = cleanup_closed_quick_open_files_with_grace(
+            &dir,
+            Some(&active_excluded),
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(cleaned, 1);
+        #[cfg(windows)]
+        assert_eq!(kept_open, 2);
+        #[cfg(not(windows))]
+        assert_eq!(kept_open, 1);
+
+        assert!(!closed_file.exists());
+        assert!(sidecar_locked.exists());
+        assert!(active_excluded.exists());
+        assert!(user_saved_copy.exists());
+        assert!(unrelated.exists());
+        #[cfg(windows)]
+        assert!(handle_locked.exists());
+
+        // Once the Word/WPS lock disappears and handle closes, the next click deletes them.
+        fs::remove_file(&sidecar_lock).unwrap();
+        #[cfg(windows)]
+        drop(open_handle);
+
+        let (cleaned2, kept_open2) = cleanup_closed_quick_open_files_with_grace(
+            &dir,
+            Some(&active_excluded),
+            std::time::Duration::ZERO,
+        );
+        #[cfg(windows)]
+        assert_eq!(cleaned2, 2);
+        #[cfg(not(windows))]
+        assert_eq!(cleaned2, 1);
+        assert_eq!(kept_open2, 0);
+        assert!(!sidecar_locked.exists());
+        #[cfg(windows)]
+        assert!(!handle_locked.exists());
+        assert!(active_excluded.exists());
+        assert!(user_saved_copy.exists());
+        assert!(unrelated.exists());
+
+        // Sanitized titles must strip leading ~$ / .~ so they never masquerade as Office lock files.
+        assert_eq!(sanitize_quick_open_title("~$安全操作"), "安全操作");
+        assert_eq!(sanitize_quick_open_title(".~规格表"), "规格表");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

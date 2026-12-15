@@ -22,6 +22,7 @@ import {
   Search,
   SlidersHorizontal,
   Sparkles,
+  StickyNote,
   Tag,
   Trash2,
   X,
@@ -65,6 +66,11 @@ const emit = defineEmits<{
   (e: 'open-preset-manager'): void;
   (e: 'update-override', variableId: number, value: string): void;
   (e: 'save-override-to-preset', variableId: number, value: string): void;
+  (e: 'update-variable-description', payload: {
+    variableId: number;
+    description: string;
+    done?: (ok: boolean) => void;
+  }): void;
   (e: 'send-to-queue', nodeIds: number[]): void;
   (e: 'jump-to-editor', nodeId: number): void;
   (e: 'notify', payload: { text: string; kind: 'success' | 'error' | 'info' }): void;
@@ -964,6 +970,61 @@ const highlightedNodeIdSet = computed<Set<number> | null>(() => {
   const found = assemblyPreview.value.variables.find((v) => v.variableId === highlightedVarId.value);
   return found ? new Set(found.nodeIds) : null;
 });
+
+const varDescById = computed(() => {
+  const map = new Map<number, string>();
+  for (const v of props.variables) map.set(v.id, v.description);
+  return map;
+});
+
+const noteDrafts = reactive<Record<number, string>>({});
+const dirtyNoteVarIds = reactive(new Set<number>());
+const inFlightNoteVarIds = reactive(new Set<number>());
+
+watch(
+  [() => props.variables, () => assemblyPreview.value?.variables],
+  () => {
+    const items = assemblyPreview.value?.variables ?? [];
+    for (const item of items) {
+      if (!dirtyNoteVarIds.has(item.variableId) && !inFlightNoteVarIds.has(item.variableId)) {
+        noteDrafts[item.variableId] = varDescById.value.get(item.variableId) ?? item.description ?? '';
+      }
+    }
+  },
+  { immediate: true }
+);
+
+function onAssemblyVarNoteInput(variableId: number) {
+  dirtyNoteVarIds.add(variableId);
+}
+
+function resetAssemblyVarNote(v: AssemblyVariableUsageDto) {
+  dirtyNoteVarIds.delete(v.variableId);
+  noteDrafts[v.variableId] = varDescById.value.get(v.variableId) ?? v.description ?? '';
+}
+
+function commitAssemblyVarNote(v: AssemblyVariableUsageDto) {
+  const next = (noteDrafts[v.variableId] ?? '').trim();
+  const prev = (varDescById.value.get(v.variableId) ?? v.description ?? '').trim();
+  if (next === prev && !inFlightNoteVarIds.has(v.variableId)) {
+    dirtyNoteVarIds.delete(v.variableId);
+    noteDrafts[v.variableId] = prev;
+    return;
+  }
+  const variableId = v.variableId;
+  inFlightNoteVarIds.add(variableId);
+  emit('update-variable-description', {
+    variableId,
+    description: next,
+    done: (ok) => {
+      inFlightNoteVarIds.delete(variableId);
+      if (ok && (noteDrafts[variableId] ?? '').trim() === next) {
+        dirtyNoteVarIds.delete(variableId);
+        noteDrafts[variableId] = next;
+      }
+    },
+  });
+}
 
 function getEffectiveValue(v: AssemblyVariableUsageDto): string {
   const key = String(v.variableId);
@@ -2037,6 +2098,20 @@ onBeforeUnmount(() => {
                   >
                     {{ v.chapterCount }}章 · {{ v.occurrenceCount }}处
                   </button>
+                </div>
+
+                <div class="mt-1.5 flex items-center gap-1.5 rounded-md border border-slate-200/90 bg-slate-50/70 px-2 py-1 focus-within:border-blue-400 focus-within:bg-white">
+                  <StickyNote class="h-3 w-3 shrink-0 text-slate-400" />
+                  <input
+                    v-model="noteDrafts[v.variableId]"
+                    type="text"
+                    placeholder="添加变量备注说明..."
+                    class="min-w-0 flex-1 bg-transparent text-[11px] text-slate-700 placeholder-slate-400 focus:outline-none"
+                    @input="onAssemblyVarNoteInput(v.variableId)"
+                    @blur="commitAssemblyVarNote(v)"
+                    @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+                    @keydown.esc.prevent="resetAssemblyVarNote(v); ($event.target as HTMLInputElement).blur()"
+                  />
                 </div>
 
                 <div class="mt-2 flex items-center gap-1.5">

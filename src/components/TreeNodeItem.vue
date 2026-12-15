@@ -27,6 +27,7 @@ const props = defineProps<{
   selectMode: boolean;
   checkedIds: Set<number>;
   activeTags: Set<string>;
+  showNodeTags: boolean;
   pressingNodeId: number | null;
   draggedNodeId: number | null;
   dropTargetNodeId: number | null;
@@ -39,7 +40,6 @@ const emit = defineEmits<{
   (e: 'toggle-check', id: number): void;
   (e: 'open-add-menu', payload: { node: TreeNode; anchorRect: DOMRect }): void;
   (e: 'manage-tags', node: TreeNode): void;
-  (e: 'toggle-tag-filter', tag: string): void;
   (e: 'edit-node', node: TreeNode): void;
   (e: 'duplicate-node', node: TreeNode): void;
   (e: 'delete-node', node: TreeNode): void;
@@ -60,6 +60,15 @@ const isPressing = computed(
 const isDragged = computed(() => props.draggedNodeId === props.node.id);
 const activeDropPos = computed(() =>
   props.dropTargetNodeId === props.node.id ? props.dropTargetPosition : null
+);
+const primaryTag = computed(() => {
+  if (props.node.tags.length === 0) return null;
+  const matched = props.node.tags.find((t) => props.activeTags.has(t));
+  return matched ?? props.node.tags[0];
+});
+const extraTagCount = computed(() => Math.max(0, props.node.tags.length - 1));
+const allTagsTooltip = computed(() =>
+  props.node.tags.length > 0 ? `标签：${props.node.tags.join('、')}` : ''
 );
 
 function onRowPointerDown(e: PointerEvent) {
@@ -83,7 +92,7 @@ function onOpenAddMenu(e: MouseEvent) {
   <div>
     <div
       :data-tree-row-id="node.id"
-      class="group relative flex items-center gap-1.5 rounded-md px-2 py-1.5 text-sm transition-colors select-none"
+      class="group relative flex items-center gap-1.5 rounded-md px-2 py-1 text-[13px] transition-colors select-none"
       :class="[
         draggedNodeId !== null ? 'cursor-grabbing' : 'cursor-pointer',
         isDragged
@@ -171,7 +180,7 @@ function onOpenAddMenu(e: MouseEvent) {
 
       <!-- Title & Meta -->
       <div class="min-w-0 flex-1">
-        <div class="flex items-center gap-1.5">
+        <div class="flex items-center gap-1">
           <span
             v-if="isParallel"
             class="shrink-0 rounded bg-violet-100 px-1 py-0.2 text-[10px] font-semibold text-violet-700 ring-1 ring-violet-200/80"
@@ -179,10 +188,28 @@ function onOpenAddMenu(e: MouseEvent) {
           >
             并行
           </span>
-          <span class="truncate">{{ node.title }}</span>
+          <span class="min-w-0 flex-1 truncate" :title="node.title">{{ node.title }}</span>
+          <span
+            v-if="showNodeTags && primaryTag"
+            class="inline-flex shrink-0 items-center gap-0.5"
+            :title="allTagsTooltip"
+          >
+            <span
+              class="inline-flex max-w-[54px] items-center rounded-sm px-1 py-0 text-[10px] leading-4 font-medium ring-1"
+              :class="tagBadgeStyle(primaryTag, activeTags.has(primaryTag))"
+            >
+              <span class="truncate">{{ primaryTag }}</span>
+            </span>
+            <span
+              v-if="extraTagCount > 0"
+              class="rounded-sm bg-slate-100 px-1 py-0 text-[9px] leading-4 font-medium text-slate-500 ring-1 ring-slate-200/80"
+            >
+              +{{ extraTagCount }}
+            </span>
+          </span>
           <span
             v-if="parallelChildCount > 0"
-            class="shrink-0 rounded bg-violet-50 px-1.5 py-0.2 text-[10px] font-medium text-violet-700 ring-1 ring-violet-200/70"
+            class="shrink-0 rounded bg-violet-50 px-1 py-0.2 text-[10px] font-medium text-violet-700 ring-1 ring-violet-200/70"
             :title="`包含 ${parallelChildCount} 个并行备选子章节`"
           >
             {{ parallelChildCount }}并行
@@ -197,32 +224,17 @@ function onOpenAddMenu(e: MouseEvent) {
           </span>
           <span
             v-else-if="node.bindingCount > 0"
-            class="shrink-0 rounded bg-blue-100/80 px-1.5 py-0.2 text-[10px] font-medium text-blue-700"
+            class="shrink-0 rounded bg-blue-100/80 px-1 py-0.2 text-[10px] font-medium text-blue-700"
           >
             {{ node.bindingCount }}变
           </span>
         </div>
         <div
           v-if="node.conditionNote"
-          class="truncate text-[11px] font-normal text-slate-400"
+          class="truncate text-[10px] leading-tight font-normal text-slate-400"
+          :title="node.conditionNote"
         >
           {{ node.conditionNote }}
-        </div>
-        <div
-          v-if="node.tags.length > 0"
-          class="mt-1 flex flex-wrap items-center gap-1"
-        >
-          <button
-            v-for="tag in node.tags"
-            :key="tag"
-            type="button"
-            class="inline-flex max-w-[118px] items-center rounded px-1.5 py-0.2 text-[10px] font-medium ring-1 transition-colors"
-            :class="tagBadgeStyle(tag, activeTags.has(tag))"
-            :title="activeTags.has(tag) ? `点击取消按「${tag}」筛选` : `点击按标签「${tag}」筛选`"
-            @click.stop="emit('toggle-tag-filter', tag)"
-          >
-            <span class="truncate">{{ tag }}</span>
-          </button>
         </div>
       </div>
 
@@ -287,6 +299,7 @@ function onOpenAddMenu(e: MouseEvent) {
         :select-mode="selectMode"
         :checked-ids="checkedIds"
         :active-tags="activeTags"
+        :show-node-tags="showNodeTags"
         :pressing-node-id="pressingNodeId"
         :dragged-node-id="draggedNodeId"
         :drop-target-node-id="dropTargetNodeId"
@@ -296,7 +309,6 @@ function onOpenAddMenu(e: MouseEvent) {
         @toggle-check="emit('toggle-check', $event)"
         @open-add-menu="emit('open-add-menu', $event)"
         @manage-tags="emit('manage-tags', $event)"
-        @toggle-tag-filter="emit('toggle-tag-filter', $event)"
         @edit-node="emit('edit-node', $event)"
         @duplicate-node="emit('duplicate-node', $event)"
         @delete-node="emit('delete-node', $event)"

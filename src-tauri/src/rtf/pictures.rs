@@ -148,7 +148,7 @@ fn goal_pixels(goal: Option<i64>, scale: Option<i64>) -> Option<u32> {
     u32::try_from(pixels).ok().filter(|&value| value > 0)
 }
 
-fn png_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn png_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     if data.get(12..16)? != b"IHDR" {
         return None;
     }
@@ -157,7 +157,7 @@ fn png_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     (width > 0 && height > 0).then_some((width, height))
 }
 
-fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     let mut remaining = data.get(2..)?;
     while remaining.first() == Some(&0xff) {
         let (&marker, tail) = remaining.iter().position(|&b| b != 0xff)
@@ -242,6 +242,59 @@ pub fn to_dto(pictures: &[ExtractedPicture]) -> Vec<FragmentImageDto> {
         bytes_len: p.data.len(),
         data_url: format!("data:{};base64,{}", p.mime, STANDARD.encode(&p.data)),
     }).collect()
+}
+
+#[cfg(windows)]
+pub(crate) fn rasterize_emf_bytes(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    emf::rasterize(data, None)
+}
+
+pub(crate) fn encode_bgra_png(width: u32, height: u32, bgra: &[u8], preserve_alpha: bool) -> Option<Vec<u8>> {
+    use flate2::{write::ZlibEncoder, Compression, Crc};
+    use std::io::Write;
+
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if width == 0 || height == 0 || bgra.len() < expected {
+        return None;
+    }
+    let has_alpha = preserve_alpha && bgra[..expected].chunks_exact(4).any(|p| p[3] != 255);
+    let bpp = if has_alpha { 4 } else { 3 };
+    let mut zip = ZlibEncoder::new(Vec::new(), Compression::default());
+    let mut scanline = Vec::with_capacity(1 + width as usize * bpp);
+    for row in bgra[..expected].chunks_exact(width as usize * 4) {
+        scanline.clear();
+        scanline.push(0);
+        if has_alpha {
+            for pixel in row.chunks_exact(4) {
+                scanline.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+            }
+        } else {
+            for pixel in row.chunks_exact(4) {
+                scanline.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+            }
+        }
+        zip.write_all(&scanline).ok()?;
+    }
+    let compressed = zip.finish().ok()?;
+    let mut png = PNG_SIGNATURE.to_vec();
+    let mut header = [0; 13];
+    header[..4].copy_from_slice(&width.to_be_bytes());
+    header[4..8].copy_from_slice(&height.to_be_bytes());
+    header[8] = 8;
+    header[9] = if has_alpha { 6 } else { 2 };
+    let write_chunk = |png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = png.len();
+        png.extend_from_slice(kind);
+        png.extend_from_slice(data);
+        let mut crc = Crc::new();
+        crc.update(&png[start..]);
+        png.extend_from_slice(&crc.sum().to_be_bytes());
+    };
+    write_chunk(&mut png, b"IHDR", &header);
+    write_chunk(&mut png, b"IDAT", &compressed);
+    write_chunk(&mut png, b"IEND", &[]);
+    Some(png)
 }
 
 #[cfg(windows)]

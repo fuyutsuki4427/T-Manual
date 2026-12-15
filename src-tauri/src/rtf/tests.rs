@@ -4,7 +4,8 @@ use crate::models::*;
 fn global(id: i64, source: &str) -> VariableBindingDto {
     VariableBindingDto {
         id, fragment_id: 1, variable_id: id, variable_key: id.to_string(),
-        variable_label: format!("Variable {id}"), mode: BindingMode::GlobalText,
+        variable_label: format!("Variable {id}"), variable_description: String::new(),
+        mode: BindingMode::GlobalText,
         source_text: source.into(), scope: BindingScope::All, locator: None,
         stale: false, stale_reason: None,
     }

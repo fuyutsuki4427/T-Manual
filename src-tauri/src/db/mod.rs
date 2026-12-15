@@ -2,6 +2,7 @@ mod backup;
 mod fragments;
 mod library;
 mod nodes;
+pub(crate) mod parallel_images;
 mod storage;
 
 use crate::error::{AppError, Result};
@@ -78,7 +79,7 @@ CREATE TABLE IF NOT EXISTS preset_values(
     value TEXT NOT NULL,
     PRIMARY KEY(preset_id, variable_id)
 );
-"#, storage::RTF_BLOBS_SCHEMA];
+"#, storage::RTF_BLOBS_SCHEMA, parallel_images::PARALLEL_IMAGES_SCHEMA];
 
 pub struct Database {
     conn: Option<Connection>,
@@ -124,6 +125,7 @@ impl Database {
             }
         })?;
         nodes::migrate_nodes(&conn)?;
+        parallel_images::migrate_parallel_images(&conn)?;
         storage::migrate_storage(&conn)?;
         fragments::refresh_non_editable_metadata(&conn)?;
         Ok(Self { conn: Some(conn), path: path.to_owned() })

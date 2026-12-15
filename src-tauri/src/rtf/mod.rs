@@ -1,5 +1,5 @@
 mod parser;
-mod pictures;
+pub(crate) mod pictures;
 mod wps;
 pub use wps::prepare_clipboard;
 pub mod replacer;

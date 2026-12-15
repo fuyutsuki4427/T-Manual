@@ -53,12 +53,14 @@ const overrides = reactive<Record<string, string>>({});
 const loading = ref(false);
 const copying = ref(false);
 const exporting = ref(false);
+const quickOpening = ref(false);
 
 // Modals & Drawers
 const activeView = ref<'editor' | 'assembly'>('editor');
 const presetModalOpen = ref(false);
 const backupModalOpen = ref(false);
 const queueOpen = ref(false);
+const treeModalOpen = ref(false);
 const copyQueue = ref<CopyQueueItem[]>([]);
 const queueIndex = ref(0);
 
@@ -393,57 +395,85 @@ async function refreshGlobalState() {
   }
 }
 
+let fragmentLoadSeq = 0;
+
 async function loadSelectedFragment() {
+  const seq = ++fragmentLoadSeq;
+  const targetNodeId = selectedNodeId.value;
   activeBindingId.value = null;
   rebindTargetBindingId.value = null;
-  if (selectedNodeId.value === null) {
+  // Clear previous node's fragment immediately when switching nodes so tabs never mismatch nodeId/contentHash
+  if (currentFragment.value && currentFragment.value.nodeId !== targetNodeId) {
     currentFragment.value = null;
     highlights.value = [];
     renderPreview.value = null;
+  }
+  if (targetNodeId === null) {
+    currentFragment.value = null;
+    highlights.value = [];
+    renderPreview.value = null;
+    loading.value = false;
     return;
   }
   loading.value = true;
   try {
-    const frag = await api.getFragment(selectedNodeId.value);
+    const frag = await api.getFragment(targetNodeId);
+    if (seq !== fragmentLoadSeq) return;
     currentFragment.value = frag;
     if (frag) {
-      await Promise.all([refreshHighlights(), refreshRenderPreview()]);
+      await Promise.all([refreshHighlights(seq), refreshRenderPreview(seq)]);
     } else {
       highlights.value = [];
       renderPreview.value = null;
     }
   } catch (err) {
-    notify(`加载片段失败：${formatError(err)}`, 'error');
+    if (seq === fragmentLoadSeq) {
+      notify(`加载片段失败：${formatError(err)}`, 'error');
+    }
   } finally {
-    loading.value = false;
+    if (seq === fragmentLoadSeq) {
+      loading.value = false;
+    }
   }
 }
 
-async function refreshHighlights() {
-  if (selectedNodeId.value === null || !currentFragment.value) {
+async function refreshHighlights(expectedSeq?: number) {
+  const targetSeq = expectedSeq ?? fragmentLoadSeq;
+  const targetNodeId = selectedNodeId.value;
+  if (targetNodeId === null || !currentFragment.value || currentFragment.value.nodeId !== targetNodeId) {
     highlights.value = [];
     return;
   }
   try {
-    highlights.value = await api.locateVariableMatches(selectedNodeId.value, null, null);
+    const list = await api.locateVariableMatches(targetNodeId, null, null);
+    if (targetSeq !== fragmentLoadSeq || selectedNodeId.value !== targetNodeId) return;
+    highlights.value = list;
   } catch {
-    highlights.value = [];
+    if (targetSeq === fragmentLoadSeq && selectedNodeId.value === targetNodeId) {
+      highlights.value = [];
+    }
   }
 }
 
-async function refreshRenderPreview() {
-  if (selectedNodeId.value === null || !currentFragment.value) {
+async function refreshRenderPreview(expectedSeq?: number) {
+  const targetSeq = expectedSeq ?? fragmentLoadSeq;
+  const targetNodeId = selectedNodeId.value;
+  if (targetNodeId === null || !currentFragment.value || currentFragment.value.nodeId !== targetNodeId) {
     renderPreview.value = null;
     return;
   }
   try {
-    renderPreview.value = await api.previewRenderedFragment(
-      selectedNodeId.value,
+    const result = await api.previewRenderedFragment(
+      targetNodeId,
       activePresetId.value,
       getOverridesPayload()
     );
+    if (targetSeq !== fragmentLoadSeq || selectedNodeId.value !== targetNodeId) return;
+    renderPreview.value = result;
   } catch (err) {
-    notify(`计算预览失败：${formatError(err)}`, 'error');
+    if (targetSeq === fragmentLoadSeq && selectedNodeId.value === targetNodeId) {
+      notify(`计算预览失败：${formatError(err)}`, 'error');
+    }
   }
 }
 
@@ -550,12 +580,16 @@ async function handleDeleteTag(tag: string) {
 
 async function handleCaptureClipboard() {
   if (selectedNodeId.value === null) return;
+  const targetNodeId = selectedNodeId.value;
+  const seq = ++fragmentLoadSeq;
   loading.value = true;
   try {
-    const res = await api.captureFragmentFromClipboard(selectedNodeId.value);
-    currentFragment.value = res.fragment;
+    const res = await api.captureFragmentFromClipboard(targetNodeId);
     await refreshGlobalState();
-    await Promise.all([refreshHighlights(), refreshRenderPreview()]);
+    if (seq === fragmentLoadSeq && selectedNodeId.value === targetNodeId) {
+      currentFragment.value = res.fragment;
+      await Promise.all([refreshHighlights(seq), refreshRenderPreview(seq)]);
+    }
     if (res.staleBindingsCount > 0) {
       notify(
         `已入库（RTF ${(res.fragment.rtfBytesLen / 1024).toFixed(1)} KB），有 ${res.staleBindingsCount} 个原有锚点需重新确认`,
@@ -570,7 +604,9 @@ async function handleCaptureClipboard() {
   } catch (err) {
     notify(`从剪贴板入库失败：${formatError(err)}`, 'error');
   } finally {
-    loading.value = false;
+    if (seq === fragmentLoadSeq) {
+      loading.value = false;
+    }
   }
 }
 
@@ -616,6 +652,7 @@ async function handleCreateBinding(payload: {
   newVarLabel: string;
   newVarDefault: string;
   newVarCategory: string;
+  newVarDescription: string;
   mode: BindingMode;
   sourceText: string;
   scope: BindingScope;
@@ -632,7 +669,7 @@ async function handleCreateBinding(payload: {
         label: payload.newVarLabel,
         defaultValue: payload.newVarDefault,
         category: payload.newVarCategory,
-        description: '',
+        description: payload.newVarDescription,
       });
       varId = created.id;
     }
@@ -728,6 +765,37 @@ async function handleSaveOverrideToPreset(variableId: number, value: string) {
   }
 }
 
+async function handleUpdateVariableDescription(payload: {
+  variableId: number;
+  description: string;
+  done?: (ok: boolean) => void;
+}) {
+  try {
+    const updated = await api.updateVariableDescription(payload.variableId, payload.description);
+    variables.value = variables.value.map((v) => (v.id === updated.id ? updated : v));
+    if (currentFragment.value) {
+      currentFragment.value = {
+        ...currentFragment.value,
+        bindings: currentFragment.value.bindings.map((b) =>
+          b.variableId === updated.id
+            ? { ...b, variableDescription: updated.description }
+            : b
+        ),
+      };
+    }
+    payload.done?.(true);
+  } catch (err) {
+    payload.done?.(false);
+    notify(`保存变量备注失败：${formatError(err)}`, 'error');
+  }
+}
+
+function handleParallelImagesChanged(payload: { nodeId: number; count: number }) {
+  nodes.value = nodes.value.map((n) =>
+    n.id === payload.nodeId ? { ...n, parallelImageCount: payload.count } : n
+  );
+}
+
 async function handleCopyRendered(allowUnresolved: boolean) {
   if (selectedNodeId.value === null) return;
   copying.value = true;
@@ -797,6 +865,56 @@ async function handleExportWord() {
     notify(`导出 Word 失败：${formatError(err)}`, 'error');
   } finally {
     exporting.value = false;
+  }
+}
+
+async function handleQuickOpenWord() {
+  if (selectedNodeId.value === null || !currentFragment.value) return;
+  if ((renderPreview.value?.conflicts.length ?? 0) > 0) {
+    notify('当前片段存在变量区域重叠冲突，请先处理冲突后再打开', 'error');
+    return;
+  }
+
+  let allowUnresolved = false;
+  const unresolvedCount = renderPreview.value?.unresolvedBindings.length ?? 0;
+  if (unresolvedCount > 0) {
+    const confirmed = await askConfirm({
+      title: '存在未匹配或失效的变量绑定',
+      message: `当前片段有 ${unresolvedCount} 个绑定未匹配或已失效，是否忽略失效项并快速在 Word 中打开预览？`,
+      confirmText: '忽略并快速打开',
+      danger: false,
+    });
+    if (!confirmed) return;
+    allowUnresolved = true;
+  }
+
+  const targetNodeId = selectedNodeId.value;
+  const nodeTitle = selectedNode.value?.title?.trim() || '当前章节';
+  try {
+    quickOpening.value = true;
+    const res = await api.quickOpenFragmentInWord(
+      targetNodeId,
+      activePresetId.value,
+      getOverridesPayload(),
+      allowUnresolved
+    );
+    const cleanupNotes: string[] = [];
+    if (res.cleanedTempCount > 0) {
+      cleanupNotes.push(`已清理 ${res.cleanedTempCount} 个已关闭临时文件`);
+    }
+    if (res.keptOpenTempCount > 0) {
+      cleanupNotes.push(`${res.keptOpenTempCount} 个旧临时文件仍在打开或刚启动，暂保留`);
+    }
+    if (res.warnings.length > 0) {
+      cleanupNotes.push(res.warnings[0]);
+    }
+    const formatLabel = res.format === 'rtf' ? 'RTF 临时文件' : 'Word';
+    const suffix = cleanupNotes.length > 0 ? `（${cleanupNotes.join('；')}）` : '';
+    notify(`已用 ${formatLabel} 快速打开「${nodeTitle}」${suffix}`, 'success');
+  } catch (err) {
+    notify(`快速打开 Word 失败：${formatError(err)}`, 'error');
+  } finally {
+    quickOpening.value = false;
   }
 }
 
@@ -1042,6 +1160,7 @@ async function handleImportZip() {
     selectedNodeId.value = null;
     await refreshGlobalState();
     treeRef.value?.expandAll();
+    workspaceRef.value?.clearImageCaches();
     backupModalOpen.value = false;
     notify('备份已成功导入并校验通过！', 'success');
   } catch (err) {
@@ -1167,6 +1286,7 @@ onBeforeUnmount(() => {
         @enqueue-nodes="handleEnqueueNodes"
         @rename-tag="handleRenameTag"
         @delete-tag="handleDeleteTag"
+        @modal-open-change="treeModalOpen = $event"
       />
 
       <!-- Left / Center Resizable Splitter -->
@@ -1206,6 +1326,7 @@ onBeforeUnmount(() => {
         :render-preview="renderPreview"
         :rebind-target-binding-id="rebindTargetBindingId"
         :loading="loading"
+        :editor-active="activeView === 'editor' && !presetModalOpen && !backupModalOpen && !confirmState.open && !queueOpen && !treeModalOpen"
         @capture-clipboard="handleCaptureClipboard"
         @copy-raw="handleCopyRaw"
         @delete-fragment="handleDeleteFragment"
@@ -1214,7 +1335,8 @@ onBeforeUnmount(() => {
         @cancel-rebind="rebindTargetBindingId = null"
         @select-binding="activeBindingId = $event"
         @manage-tags="treeRef?.openTagEditor($event)"
-        @toggle-tag-filter="treeRef?.toggleTagFilter($event)"
+        @parallel-images-changed="handleParallelImagesChanged"
+        @notify="notify($event.text, $event.kind)"
       />
 
       <!-- Center / Right Resizable Splitter -->
@@ -1255,15 +1377,18 @@ onBeforeUnmount(() => {
         :render-preview="renderPreview"
         :copying="copying"
         :exporting="exporting"
+        :quick-opening="quickOpening"
         @change-preset="activePresetId = $event"
         @open-preset-manager="presetModalOpen = true"
         @update-override="handleUpdateOverride"
         @save-override-to-preset="handleSaveOverrideToPreset"
+        @update-variable-description="handleUpdateVariableDescription"
         @locate-binding="handleLocateBinding"
         @rebind-stale="rebindTargetBindingId = $event"
         @delete-binding="handleDeleteBinding"
         @copy-rendered="handleCopyRendered"
         @export-word="handleExportWord"
+        @quick-open-word="handleQuickOpenWord"
         @enqueue-current="handleEnqueueCurrent"
       />
     </div>
@@ -1280,6 +1405,7 @@ onBeforeUnmount(() => {
       @open-preset-manager="presetModalOpen = true"
       @update-override="handleUpdateOverride"
       @save-override-to-preset="handleSaveOverrideToPreset"
+      @update-variable-description="handleUpdateVariableDescription"
       @send-to-queue="handleReplaceCopyQueueFromAssembly"
       @jump-to-editor="handleJumpToEditor"
       @notify="notify($event.text, $event.kind)"

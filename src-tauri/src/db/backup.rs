@@ -119,6 +119,40 @@ fn validate(conn: &Connection) -> Result<()> {
     if conn.prepare(missing_blob_sql)?.exists([])? {
         return Err(invalid_backup("A fragment has no stored RTF bytes"));
     }
+    let has_parallel_images = conn
+        .prepare("SELECT 1 FROM sqlite_schema WHERE name = 'node_parallel_images' AND type = 'table'")?
+        .exists([])?;
+    if has_parallel_images {
+        validate_table(
+            conn,
+            "node_parallel_images",
+            "id,node_id,content_hash,mime_type,width,height,bytes_len,data,note,sort_order,created_at,updated_at",
+        )?;
+        let max_bytes = parallel_images::PARALLEL_IMAGE_LIMIT as i64;
+        let max_blob = max_bytes + storage::ASSET_DEFLATE_MAGIC.len() as i64;
+        if conn.prepare(
+            "SELECT 1 FROM node_parallel_images
+             WHERE typeof(bytes_len) <> 'integer' OR bytes_len <= 0 OR bytes_len > ?1
+                OR typeof(data) <> 'blob' OR length(data) <= 0 OR length(data) > ?2
+                OR mime_type NOT IN ('image/png', 'image/jpeg', 'image/webp', 'image/gif')",
+        )?.exists(rusqlite::params![max_bytes, max_blob])? {
+            return Err(invalid_backup("Invalid stored parallel image metadata or size"));
+        }
+        let mut stmt = conn.prepare("SELECT bytes_len, data FROM node_parallel_images")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let declared_len: i64 = row.get(0)?;
+            let blob: Vec<u8> = row.get(1)?;
+            let decoded = storage::decode_asset_with_limit(
+                blob,
+                parallel_images::PARALLEL_IMAGE_LIMIT as u64,
+            )
+            .map_err(|e| invalid_backup(format!("Corrupted parallel image data: {}", e.message)))?;
+            if decoded.len() as i64 != declared_len {
+                return Err(invalid_backup("Parallel image length does not match stored content"));
+            }
+        }
+    }
     let orphan = conn.prepare("PRAGMA foreign_key_check")?.exists([])?;
     let cycle: bool = conn.query_row(
         "WITH RECURSIVE tree(id) AS (
@@ -227,6 +261,7 @@ impl Database {
         let restored = (|| -> Result<Connection> {
             let conn = open_existing(&self.path)?;
             nodes::migrate_nodes(&conn)?;
+            parallel_images::migrate_parallel_images(&conn)?;
             storage::migrate_storage(&conn)?;
             fragments::refresh_non_editable_metadata(&conn)?;
             Ok(conn)

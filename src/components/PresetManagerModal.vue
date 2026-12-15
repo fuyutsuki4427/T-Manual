@@ -46,6 +46,15 @@ const varForm = reactive({
 });
 
 watch(
+  () => props.open,
+  (isOpen) => {
+    if (!isOpen) {
+      resetVarForm();
+    }
+  }
+);
+
+watch(
   () => [props.open, props.presets, props.activePresetId],
   () => {
     if (!props.open) return;
@@ -265,6 +274,7 @@ function submitVar() {
                     <td class="py-2 pr-3 text-slate-400">{{ v.category }}</td>
                     <td class="py-2 pr-3">
                       <div class="font-medium text-slate-800">{{ v.label }}</div>
+                      <div v-if="v.description" class="text-[11px] text-slate-500">{{ v.description }}</div>
                       <div class="font-mono text-[10px] text-slate-400">{{ v.key }}</div>
                     </td>
                     <td class="py-2 pr-3 font-mono text-slate-500">{{ v.defaultValue }}</td>
@@ -327,6 +337,15 @@ function submitVar() {
               class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5"
             />
           </div>
+          <div class="col-span-10">
+            <label class="mb-1 block text-[11px] text-slate-600">备注说明（可选）</label>
+            <input
+              v-model="varForm.description"
+              type="text"
+              placeholder="如：动力输出轴最大功率 kW(HP)、参数用途或标注位置说明"
+              class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5"
+            />
+          </div>
           <div class="col-span-2 flex items-end gap-1">
             <button
               type="submit"
@@ -360,7 +379,10 @@ function submitVar() {
             <tbody class="divide-y divide-slate-100">
               <tr v-for="v in variables" :key="v.id" class="hover:bg-slate-50/70">
                 <td class="px-3 py-2 text-slate-500">{{ v.category }}</td>
-                <td class="px-3 py-2 font-medium text-slate-800">{{ v.label }}</td>
+                <td class="px-3 py-2">
+                  <div class="font-medium text-slate-800">{{ v.label }}</div>
+                  <div v-if="v.description" class="text-[11px] text-slate-500">{{ v.description }}</div>
+                </td>
                 <td class="px-3 py-2 font-mono text-slate-500">{{ v.key }}</td>
                 <td class="px-3 py-2 font-mono text-slate-700">{{ v.defaultValue }}</td>
                 <td class="px-3 py-2 text-slate-500">{{ v.bindingCount }}</td>

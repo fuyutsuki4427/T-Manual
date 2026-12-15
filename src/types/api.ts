@@ -26,6 +26,7 @@ export interface NodeSummary {
   conditionNote: string;
   tags: string[];
   hasFragment: boolean;
+  parallelImageCount: number;
   bindingCount: number;
   staleBindingCount: number;
   plainPreview: string;
@@ -100,6 +101,7 @@ export interface VariableBindingDto {
   variableId: number;
   variableKey: string;
   variableLabel: string;
+  variableDescription: string;
   mode: BindingMode;
   sourceText: string;
   scope: BindingScope;
@@ -182,6 +184,20 @@ export interface WordExportResult {
   warnings: string[];
 }
 
+export interface QuickOpenWordResult {
+  ok: boolean;
+  path: string;
+  format: 'docx' | 'doc' | 'rtf' | string;
+  bytesLen: number;
+  rtfBytesLen: number;
+  replacedCount: number;
+  shapeReplacedCount: number;
+  engine: string | null;
+  warnings: string[];
+  cleanedTempCount: number;
+  keptOpenTempCount: number;
+}
+
 export interface VariableDefDto {
   id: number;
   key: string;
@@ -262,6 +278,7 @@ export interface AssemblyVariableUsageDto {
   key: string;
   label: string;
   category: string;
+  description: string;
   defaultValue: string;
   effectiveValue: string;
   chapterCount: number;
@@ -319,4 +336,19 @@ export interface FragmentImageDto {
   height: number | null;
   bytesLen: number;
   dataUrl: string;
+}
+
+export interface ParallelImageDto {
+  id: number;
+  nodeId: number;
+  hash: string;
+  mime: string;
+  width: number | null;
+  height: number | null;
+  bytesLen: number;
+  note: string;
+  sortOrder: number;
+  dataUrl: string;
+  createdAt: string;
+  updatedAt: string;
 }

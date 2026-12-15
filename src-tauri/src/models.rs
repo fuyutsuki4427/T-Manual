@@ -54,6 +54,7 @@ pub struct NodeSummary {
     pub condition_note: String,
     pub tags: Vec<String>,
     pub has_fragment: bool,
+    pub parallel_image_count: i64,
     pub binding_count: i64,
     pub stale_binding_count: i64,
     pub plain_preview: String,
@@ -117,6 +118,23 @@ pub struct FragmentImageDto {
     pub height: Option<u32>,
     pub bytes_len: usize,
     pub data_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParallelImageDto {
+    pub id: i64,
+    pub node_id: i64,
+    pub hash: String,
+    pub mime: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub bytes_len: usize,
+    pub note: String,
+    pub sort_order: i64,
+    pub data_url: String,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +219,7 @@ pub struct VariableBindingDto {
     pub variable_id: i64,
     pub variable_key: String,
     pub variable_label: String,
+    pub variable_description: String,
     pub mode: BindingMode,
     pub source_text: String,
     pub scope: BindingScope,
@@ -298,11 +317,28 @@ pub struct WordExportResult {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct QuickOpenWordResult {
+    pub ok: bool,
+    pub path: String,
+    pub format: String,
+    pub bytes_len: u64,
+    pub rtf_bytes_len: usize,
+    pub replaced_count: usize,
+    pub shape_replaced_count: usize,
+    pub engine: Option<String>,
+    pub warnings: Vec<String>,
+    pub cleaned_temp_count: usize,
+    pub kept_open_temp_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AssemblyVariableUsageDto {
     pub variable_id: i64,
     pub key: String,
     pub label: String,
     pub category: String,
+    pub description: String,
     pub default_value: String,
     pub effective_value: String,
     pub chapter_count: usize,

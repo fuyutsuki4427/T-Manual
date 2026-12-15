@@ -9,6 +9,7 @@ import {
   FileCode2,
   GitBranch,
   Image as ImageIcon,
+  Images,
   Layers,
   Plus,
   Sparkles,
@@ -20,6 +21,7 @@ import {
 import { api, formatError } from '../services/tauri';
 import { tagBadgeStyle } from '../utils/tags';
 import FragmentImageGallery from './FragmentImageGallery.vue';
+import ParallelImageGallery from './ParallelImageGallery.vue';
 import type {
   BindingMode,
   BindingScope,
@@ -27,6 +29,7 @@ import type {
   FragmentImageDto,
   MatchHighlightDto,
   NodeSummary,
+  ParallelImageDto,
   RenderPreviewResult,
   RtfSegmentDto,
   VariableDefDto,
@@ -41,6 +44,7 @@ const props = defineProps<{
   renderPreview: RenderPreviewResult | null;
   rebindTargetBindingId: number | null;
   loading: boolean;
+  editorActive: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -53,6 +57,7 @@ const emit = defineEmits<{
     newVarLabel: string;
     newVarDefault: string;
     newVarCategory: string;
+    newVarDescription: string;
     mode: BindingMode;
     sourceText: string;
     scope: BindingScope;
@@ -69,20 +74,83 @@ const emit = defineEmits<{
   (e: 'cancel-rebind'): void;
   (e: 'select-binding', bindingId: number): void;
   (e: 'manage-tags', nodeId: number): void;
-  (e: 'toggle-tag-filter', tag: string): void;
+  (e: 'parallel-images-changed', payload: { nodeId: number; count: number }): void;
+  (e: 'notify', payload: { text: string; kind: 'success' | 'error' | 'info' }): void;
 }>();
 
-const activeTab = ref<'binding' | 'html' | 'images'>('binding');
+type WorkspaceTab = 'binding' | 'html' | 'images' | 'parallel_images';
+const ACTIVE_TAB_STORAGE_KEY = 't-manual:workspace-active-tab:v1';
+
+function loadSavedTab(): WorkspaceTab {
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_TAB_STORAGE_KEY);
+    if (raw === 'binding' || raw === 'html' || raw === 'images' || raw === 'parallel_images') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return 'binding';
+}
+
+const activeTab = ref<WorkspaceTab>(loadSavedTab());
+watch(activeTab, (tab) => {
+  try {
+    window.localStorage.setItem(ACTIVE_TAB_STORAGE_KEY, tab);
+  } catch {
+    // Ignore storage quota errors
+  }
+});
 const showRenderedPreview = ref(false);
 const segmentRowEls = new Map<number, HTMLElement>();
 const segmentTextEls = new Map<number, HTMLElement>();
 let pendingSelectionSeg: RtfSegmentDto | null = null;
 
-// Chapter images cache keyed by fragment contentHash (on-demand extraction)
+// Bounded LRU caches (max 8 chapters each) to prevent unbounded memory growth
+const IMAGE_CACHE_MAX = 8;
 const chapterImageCache = reactive<Record<string, FragmentImageDto[]>>({});
+const chapterImageCacheOrder: string[] = [];
 const loadingChapterImages = ref(false);
 const chapterImagesError = ref<string | null>(null);
 let imageLoadSeq = 0;
+
+// Chapter parallel reserve images cache keyed by nodeId
+const parallelImageCache = reactive<Record<number, ParallelImageDto[]>>({});
+const parallelImageCacheOrder: number[] = [];
+const loadingParallelImages = ref(false);
+const parallelImagesError = ref<string | null>(null);
+let parallelImageLoadSeq = 0;
+const parallelNoteSaveSeq = new Map<number, number>();
+
+function setBoundedChapterImageCache(hash: string, imgs: FragmentImageDto[]) {
+  chapterImageCache[hash] = imgs;
+  const idx = chapterImageCacheOrder.indexOf(hash);
+  if (idx !== -1) chapterImageCacheOrder.splice(idx, 1);
+  chapterImageCacheOrder.push(hash);
+  while (chapterImageCacheOrder.length > IMAGE_CACHE_MAX) {
+    const evictIdx = chapterImageCacheOrder.findIndex(
+      (key) => key !== props.fragment?.contentHash && key !== hash
+    );
+    if (evictIdx === -1) break;
+    const [oldest] = chapterImageCacheOrder.splice(evictIdx, 1);
+    delete chapterImageCache[oldest];
+  }
+}
+
+function setBoundedParallelImageCache(nodeId: number, imgs: ParallelImageDto[]) {
+  parallelImageCache[nodeId] = imgs;
+  const idx = parallelImageCacheOrder.indexOf(nodeId);
+  if (idx !== -1) parallelImageCacheOrder.splice(idx, 1);
+  parallelImageCacheOrder.push(nodeId);
+  while (parallelImageCacheOrder.length > IMAGE_CACHE_MAX) {
+    const evictIdx = parallelImageCacheOrder.findIndex(
+      (id) => id !== props.node?.id && id !== nodeId
+    );
+    if (evictIdx === -1) break;
+    const [oldest] = parallelImageCacheOrder.splice(evictIdx, 1);
+    delete parallelImageCache[oldest];
+  }
+}
 
 const currentChapterImages = computed<FragmentImageDto[]>(() => {
   const hash = props.fragment?.contentHash;
@@ -95,21 +163,40 @@ const hasLoadedCurrentImages = computed(() => {
   return Boolean(hash && hash in chapterImageCache);
 });
 
+const currentParallelImages = computed<ParallelImageDto[]>(() => {
+  const nodeId = props.node?.id;
+  if (nodeId === undefined) return [];
+  return parallelImageCache[nodeId] ?? [];
+});
+
+const parallelImageBadgeCount = computed(() => {
+  const nodeId = props.node?.id;
+  if (nodeId === undefined) return 0;
+  if (nodeId in parallelImageCache) return parallelImageCache[nodeId].length;
+  return props.node?.parallelImageCount ?? 0;
+});
+
 async function ensureChapterImagesLoaded() {
   const nodeId = props.node?.id;
   const frag = props.fragment;
-  if (nodeId === undefined || !frag) return;
-  if (frag.contentHash in chapterImageCache) {
+  const seq = ++imageLoadSeq;
+  if (nodeId === undefined || !frag || frag.nodeId !== nodeId) {
+    loadingChapterImages.value = false;
     chapterImagesError.value = null;
     return;
   }
-  const seq = ++imageLoadSeq;
+  const contentHash = frag.contentHash;
+  if (contentHash in chapterImageCache) {
+    loadingChapterImages.value = false;
+    chapterImagesError.value = null;
+    return;
+  }
   loadingChapterImages.value = true;
   chapterImagesError.value = null;
   try {
     const imgs = await api.listFragmentImages(nodeId);
     if (seq !== imageLoadSeq) return;
-    chapterImageCache[frag.contentHash] = imgs;
+    setBoundedChapterImageCache(contentHash, imgs);
   } catch (err) {
     if (seq === imageLoadSeq) {
       chapterImagesError.value = formatError(err);
@@ -121,11 +208,125 @@ async function ensureChapterImagesLoaded() {
   }
 }
 
-watch([activeTab, () => props.fragment?.contentHash], ([tab]) => {
-  if (tab === 'images') {
-    void ensureChapterImagesLoaded();
+async function ensureParallelImagesLoaded(force = false, explicitNodeId?: number) {
+  const nodeId = explicitNodeId ?? props.node?.id;
+  const seq = ++parallelImageLoadSeq;
+  if (nodeId === undefined) {
+    loadingParallelImages.value = false;
+    parallelImagesError.value = null;
+    return;
   }
-});
+  if (!force && nodeId in parallelImageCache) {
+    loadingParallelImages.value = false;
+    parallelImagesError.value = null;
+    return;
+  }
+  loadingParallelImages.value = true;
+  parallelImagesError.value = null;
+  try {
+    const imgs = await api.listParallelImages(nodeId);
+    if (seq !== parallelImageLoadSeq) return;
+    setBoundedParallelImageCache(nodeId, imgs);
+    emit('parallel-images-changed', { nodeId, count: imgs.length });
+  } catch (err) {
+    if (seq === parallelImageLoadSeq) {
+      parallelImagesError.value = formatError(err);
+    }
+  } finally {
+    if (seq === parallelImageLoadSeq) {
+      loadingParallelImages.value = false;
+    }
+  }
+}
+
+function handleParallelImagesAdded(payload: { nodeId: number; images: ParallelImageDto[] }) {
+  const { nodeId, images } = payload;
+  if (nodeId in parallelImageCache) {
+    const existing = parallelImageCache[nodeId];
+    const existingIds = new Set(existing.map((i) => i.id));
+    const merged = [...existing, ...images.filter((i) => !existingIds.has(i.id))];
+    setBoundedParallelImageCache(nodeId, merged);
+    emit('parallel-images-changed', { nodeId, count: merged.length });
+  } else {
+    void ensureParallelImagesLoaded(true, nodeId);
+  }
+}
+
+function handleParallelImageDeleted(payload: { nodeId: number; imageId: number }) {
+  const { nodeId, imageId } = payload;
+  if (nodeId in parallelImageCache) {
+    const next = parallelImageCache[nodeId].filter((item) => item.id !== imageId);
+    setBoundedParallelImageCache(nodeId, next);
+    emit('parallel-images-changed', { nodeId, count: next.length });
+  } else {
+    void ensureParallelImagesLoaded(true, nodeId);
+  }
+}
+
+async function handleSaveParallelImageNote(payload: {
+  nodeId: number;
+  imageId: number;
+  note: string;
+  done: (ok: boolean) => void;
+}) {
+  const { nodeId, imageId, note, done } = payload;
+  const seq = (parallelNoteSaveSeq.get(imageId) ?? 0) + 1;
+  parallelNoteSaveSeq.set(imageId, seq);
+  try {
+    const updated = await api.updateParallelImageNote(imageId, note, nodeId);
+    if (parallelNoteSaveSeq.get(imageId) !== seq) {
+      return;
+    }
+    if (nodeId in parallelImageCache) {
+      setBoundedParallelImageCache(
+        nodeId,
+        parallelImageCache[nodeId].map((item) => (item.id === updated.id ? updated : item))
+      );
+    }
+    done(true);
+  } catch (err) {
+    if (parallelNoteSaveSeq.get(imageId) === seq) {
+      done(false);
+      emit('notify', {
+        text: `保存图片备注失败：${formatError(err)}`,
+        kind: 'error',
+      });
+    }
+  }
+}
+
+function clearImageCaches() {
+  for (const key of Object.keys(chapterImageCache)) delete chapterImageCache[key];
+  chapterImageCacheOrder.length = 0;
+  for (const key of Object.keys(parallelImageCache)) delete parallelImageCache[Number(key)];
+  parallelImageCacheOrder.length = 0;
+  if (activeTab.value === 'images') {
+    void ensureChapterImagesLoaded();
+  } else if (activeTab.value === 'parallel_images') {
+    void ensureParallelImagesLoaded(true);
+  }
+}
+
+watch(
+  [activeTab, () => props.fragment?.contentHash, () => props.node?.id],
+  ([tab]) => {
+    if (tab === 'images') {
+      void ensureChapterImagesLoaded();
+    } else if (tab === 'parallel_images') {
+      void ensureParallelImagesLoaded();
+    }
+  },
+  { immediate: true }
+);
+
+watch(
+  () => props.rebindTargetBindingId,
+  (target) => {
+    if (target !== null) {
+      activeTab.value = 'binding';
+    }
+  }
+);
 
 // Selection popover state
 const bindModalOpen = ref(false);
@@ -145,6 +346,7 @@ const bindForm = reactive({
   newLabel: '',
   newDefault: '',
   newCategory: '通用',
+  newDescription: '',
   mode: 'global_text' as BindingMode,
   scope: 'all' as BindingScope,
 });
@@ -153,7 +355,6 @@ watch(
   () => props.node?.id,
   () => {
     clearPendingSelection();
-    activeTab.value = 'binding';
     showRenderedPreview.value = false;
     bindModalOpen.value = false;
   }
@@ -342,6 +543,14 @@ function processSegmentSelection(seg: RtfSegmentDto) {
   bindForm.mode = seg.kind === 'shape_text' || isNumericOrShort ? 'exact_occurrence' : 'global_text';
   bindForm.scope = seg.kind === 'shape_text' ? 'shape_only' : 'all';
 
+  // Always initialize fresh new-variable defaults so cancelled drafts never leak into the next bind
+  const baseKey = seg.kind === 'shape_text' ? `callout_${selectedText.trim()}` : `var_${Date.now().toString().slice(-4)}`;
+  bindForm.newKey = baseKey.replace(/[^a-zA-Z0-9_\u4e00-\u9fa5-]/g, '_');
+  bindForm.newLabel = seg.kind === 'shape_text' ? `标注 ${selectedText.trim()}` : selectedText.trim().slice(0, 16);
+  bindForm.newDefault = selectedText;
+  bindForm.newCategory = seg.kind === 'shape_text' ? '图片标注' : '机型参数';
+  bindForm.newDescription = '';
+
   // Auto-match existing variable if same defaultValue or label
   const matchedVar = props.variables.find(
     (v) => v.defaultValue === selectedText || v.label === selectedText
@@ -352,11 +561,6 @@ function processSegmentSelection(seg: RtfSegmentDto) {
   } else {
     bindForm.createNew = true;
     bindForm.existingVariableId = props.variables[0]?.id ?? null;
-    const baseKey = seg.kind === 'shape_text' ? `callout_${selectedText.trim()}` : `var_${Date.now().toString().slice(-4)}`;
-    bindForm.newKey = baseKey.replace(/[^a-zA-Z0-9_\u4e00-\u9fa5-]/g, '_');
-    bindForm.newLabel = seg.kind === 'shape_text' ? `标注 ${selectedText.trim()}` : selectedText.trim().slice(0, 16);
-    bindForm.newDefault = selectedText;
-    bindForm.newCategory = seg.kind === 'shape_text' ? '图片标注' : '机型参数';
   }
 
   bindModalOpen.value = true;
@@ -372,6 +576,7 @@ function submitBind() {
     newVarLabel: bindForm.newLabel.trim(),
     newVarDefault: bindForm.newDefault,
     newVarCategory: bindForm.newCategory.trim() || '通用',
+    newVarDescription: bindForm.newDescription.trim(),
     mode: bindForm.mode,
     sourceText: selInfo.sourceText,
     scope: bindForm.scope,
@@ -396,7 +601,7 @@ onBeforeUnmount(() => {
   clearPendingSelection();
 });
 
-defineExpose({ scrollToSegment });
+defineExpose({ scrollToSegment, clearImageCaches });
 </script>
 
 <template>
@@ -435,18 +640,15 @@ defineExpose({ scrollToSegment });
               </span>
             </div>
             <div class="mt-1.5 flex flex-wrap items-center gap-1.5">
-              <button
+              <span
                 v-for="tag in node.tags"
                 :key="tag"
-                type="button"
-                class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium ring-1 transition-colors"
+                class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium ring-1"
                 :class="tagBadgeStyle(tag, false)"
-                :title="`点击在左侧按标签「${tag}」筛选`"
-                @click="emit('toggle-tag-filter', tag)"
               >
                 <Tag class="h-2.5 w-2.5 opacity-75" />
                 {{ tag }}
-              </button>
+              </span>
               <button
                 type="button"
                 class="inline-flex items-center gap-0.5 rounded border border-dashed border-slate-300 bg-white px-1.5 py-0.5 text-[11px] text-slate-500 hover:border-blue-400 hover:bg-blue-50 hover:text-blue-600"
@@ -492,7 +694,6 @@ defineExpose({ scrollToSegment });
 
         <!-- RTF Meta & View Tabs -->
         <div
-          v-if="fragment"
           class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5"
         >
           <div class="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-xs">
@@ -523,7 +724,7 @@ defineExpose({ scrollToSegment });
               <ImageIcon class="h-3.5 w-3.5 shrink-0" />
               本章图片
               <span
-                v-if="hasLoadedCurrentImages"
+                v-if="fragment && hasLoadedCurrentImages"
                 class="rounded-full px-1.5 py-0.1 text-[10px] font-semibold"
                 :class="
                   activeTab === 'images'
@@ -534,14 +735,34 @@ defineExpose({ scrollToSegment });
                 {{ currentChapterImages.length }}
               </span>
               <span
-                v-else-if="fragment.rtfMeta.hasPictures"
+                v-else-if="fragment?.rtfMeta.hasPictures"
                 class="h-1.5 w-1.5 rounded-full bg-blue-500"
                 title="该章节包含内嵌图片"
               />
             </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors"
+              :class="activeTab === 'parallel_images' ? 'bg-white text-violet-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'"
+              @click="activeTab = 'parallel_images'"
+            >
+              <Images class="h-3.5 w-3.5 shrink-0" />
+              本章并行图片
+              <span
+                v-if="parallelImageBadgeCount > 0"
+                class="rounded-full px-1.5 py-0.1 text-[10px] font-semibold"
+                :class="
+                  activeTab === 'parallel_images'
+                    ? 'bg-violet-100 text-violet-700'
+                    : 'bg-slate-200/90 text-slate-600'
+                "
+              >
+                {{ parallelImageBadgeCount }}
+              </span>
+            </button>
           </div>
 
-          <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+          <div v-if="fragment" class="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
             <span class="rounded bg-slate-100 px-2 py-0.5 font-mono">
               RTF {{ (fragment.rtfBytesLen / 1024).toFixed(1) }} KB
             </span>
@@ -589,9 +810,27 @@ defineExpose({ scrollToSegment });
 
       <!-- Body Content -->
       <div class="flex-1 overflow-y-auto p-4">
+        <!-- Tab 4: Chapter Parallel Reserve Images (available even before RTF capture) -->
+        <div v-if="activeTab === 'parallel_images'" class="mx-auto max-w-5xl">
+          <ParallelImageGallery
+            :key="node.id"
+            :node-id="node.id"
+            :chapter-title="node.title"
+            :images="currentParallelImages"
+            :loading="loadingParallelImages"
+            :active="editorActive && activeTab === 'parallel_images' && !bindModalOpen"
+            :error="parallelImagesError"
+            @images-added="handleParallelImagesAdded"
+            @image-deleted="handleParallelImageDeleted"
+            @save-note="handleSaveParallelImageNote"
+            @reload-requested="ensureParallelImagesLoaded(true, $event)"
+            @notify="emit('notify', $event)"
+          />
+        </div>
+
         <!-- Empty Fragment Prompt -->
         <div
-          v-if="!fragment"
+          v-else-if="!fragment"
           class="mx-auto mt-10 max-w-lg rounded-2xl border-2 border-dashed border-slate-300 bg-white p-10 text-center"
         >
           <ClipboardPaste class="mx-auto mb-3 h-10 w-10 text-blue-500" />
@@ -906,6 +1145,15 @@ defineExpose({ scrollToSegment });
                   v-model="bindForm.newCategory"
                   type="text"
                   placeholder="机型参数 / 图片标注"
+                  class="w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+              <div class="col-span-2">
+                <label class="mb-1 block text-[11px] text-slate-600">备注说明（可选）</label>
+                <input
+                  v-model="bindForm.newDescription"
+                  type="text"
+                  placeholder="如：动力输出轴最大功率 kW(HP)、或标注位置说明"
                   class="w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
                 />
               </div>

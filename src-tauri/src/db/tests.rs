@@ -883,3 +883,206 @@ fn backup_preserves_parallel_chapters_and_rejects_invalid_kinds() {
         assert_eq!(chapter_by_id(&db.list_nodes().unwrap(), parallel.id).kind, NodeKind::Parallel);
     }
 }
+
+#[test]
+fn parallel_images_crud_duplicate_cascade_and_export_isolation() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let chapter = create(&db, None, "3.1 规格表");
+    let other_chapter = create(&db, None, "3.2 其他章节");
+    let raw_rtf = br"{\rtf1\ansi\pard Original TE654N spec\par}";
+    db.save_fragment(chapter.id, raw_rtf, None, vec!["Rich Text Format".into()], vec![]).unwrap();
+    let baseline_assembled = db.render_manual_assembly(&[chapter.id], None, None, false).unwrap();
+
+    let png = STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jq2kAAAAASUVORK5CYII=")
+        .unwrap();
+    let added = db
+        .add_parallel_image(chapter.id, "image/png", Some(1), Some(1), png.clone(), "出口版底图备用")
+        .unwrap();
+    assert_eq!(added.node_id, chapter.id);
+    assert_eq!(added.note, "出口版底图备用");
+    assert_eq!(added.width, Some(1));
+    assert_eq!(added.height, Some(1));
+    assert!(added.data_url.starts_with("data:image/png;base64,"));
+
+    let nodes = db.list_nodes().unwrap();
+    assert_eq!(chapter_by_id(&nodes, chapter.id).parallel_image_count, 1);
+
+    // Cross-chapter node ownership guard blocks mismatched node_id updates/deletes.
+    assert!(db.update_parallel_image_note(added.id, "越权修改", Some(other_chapter.id)).is_err());
+    assert!(db.delete_parallel_image(added.id, Some(other_chapter.id)).is_err());
+
+    let updated = db
+        .update_parallel_image_note(added.id, "更新后的技术储备备注", Some(chapter.id))
+        .unwrap();
+    assert_eq!(updated.note, "更新后的技术储备备注");
+    let (raw_mime, raw_bytes) = db.get_parallel_image_raw(added.id).unwrap();
+    assert_eq!(raw_mime, "image/png");
+    assert_eq!(raw_bytes, png);
+
+    // Chapter render and manual assembly must remain byte-for-byte identical after adding parallel images.
+    let rendered = db.render_fragment(chapter.id, None, None, true).unwrap();
+    let (rendered_bytes, _) = rendered.into_copy(false).unwrap();
+    assert_eq!(rendered_bytes, raw_rtf);
+    let assembled = db.render_manual_assembly(&[chapter.id], None, None, false).unwrap();
+    assert_eq!(assembled.chapter_count, 1);
+    assert_eq!(assembled.rtf_chapters, baseline_assembled.rtf_chapters);
+
+    // Deleting fragment keeps chapter's parallel reserve images intact.
+    db.delete_fragment(chapter.id).unwrap();
+    assert_eq!(db.list_parallel_images(chapter.id).unwrap().len(), 1);
+
+    // Duplicating chapter clones parallel images and their notes.
+    let all_after_dup = db.duplicate_node(chapter.id, false).unwrap();
+    let clone = all_after_dup
+        .iter()
+        .find(|n| n.id != chapter.id && n.id != other_chapter.id)
+        .unwrap();
+    assert_eq!(clone.parallel_image_count, 1);
+    let clone_imgs = db.list_parallel_images(clone.id).unwrap();
+    assert_eq!(clone_imgs.len(), 1);
+    assert_eq!(clone_imgs[0].note, "更新后的技术储备备注");
+
+    // Deleting a single parallel image works, and deleting node cascades cleanly.
+    db.delete_parallel_image(added.id, Some(chapter.id)).unwrap();
+    assert!(db.list_parallel_images(chapter.id).unwrap().is_empty());
+    db.delete_node(clone.id).unwrap();
+    let remaining: i64 = db
+        .connection()
+        .unwrap()
+        .query_row("SELECT count(*) FROM node_parallel_images", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+#[test]
+fn legacy_database_and_backup_without_parallel_images_remain_compatible() {
+    let dir = TestDir::new();
+    let legacy_path = dir.path().join("legacy.db");
+    {
+        let conn = open_connection(&legacy_path).unwrap();
+        // Legacy schema without node_parallel_images table
+        conn.execute_batch(SCHEMA[0]).unwrap();
+        conn.execute_batch(storage::RTF_BLOBS_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO nodes(title, created_at, updated_at, kind) VALUES ('旧版章节', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'normal')",
+            [],
+        ).unwrap();
+    }
+
+    // 1. Opening a legacy database directly upgrades cleanly and preserves data.
+    let mut db = Database::open(&legacy_path).unwrap();
+    let nodes = db.list_nodes().unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].title, "旧版章节");
+    assert_eq!(nodes[0].parallel_image_count, 0);
+
+    // 2. Importing a legacy backup ZIP (without node_parallel_images) succeeds and creates the table.
+    let legacy_backup_db = dir.path().join("legacy-backup.db");
+    {
+        let conn = open_connection(&legacy_backup_db).unwrap();
+        conn.execute_batch(SCHEMA[0]).unwrap();
+        conn.execute_batch(storage::RTF_BLOBS_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO nodes(title, created_at, updated_at, kind) VALUES ('备份旧章节', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'normal')",
+            [],
+        ).unwrap();
+    }
+    let legacy_zip = dir.path().join("legacy.zip");
+    zip_fixture(&legacy_backup_db, &legacy_zip);
+    db.import_backup_zip(&legacy_zip).unwrap();
+    let restored_nodes = db.list_nodes().unwrap();
+    assert_eq!(restored_nodes.len(), 1);
+    assert_eq!(restored_nodes[0].title, "备份旧章节");
+
+    // Adding a parallel image after importing a legacy backup works and round-trips through backup.
+    let png = STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jq2kAAAAASUVORK5CYII=")
+        .unwrap();
+    let img = db
+        .add_parallel_image(restored_nodes[0].id, "image/png", Some(1), Some(1), png, "新版本备用图")
+        .unwrap();
+    let v2_zip = dir.path().join("v2.zip");
+    db.export_backup_zip(&v2_zip).unwrap();
+    db.delete_parallel_image(img.id, Some(restored_nodes[0].id)).unwrap();
+    assert!(db.list_parallel_images(restored_nodes[0].id).unwrap().is_empty());
+
+    db.import_backup_zip(&v2_zip).unwrap();
+    let roundtrip = db.list_parallel_images(restored_nodes[0].id).unwrap();
+    assert_eq!(roundtrip.len(), 1);
+    assert_eq!(roundtrip[0].note, "新版本备用图");
+
+    // Oversized uncompressed asset must be rejected by decode_asset_with_limit and backup validation.
+    assert!(storage::decode_asset_with_limit(vec![1u8; 32], 16).is_err());
+    let bad_img_db = dir.path().join("bad-img.db");
+    {
+        let conn = open_connection(&bad_img_db).unwrap();
+        conn.execute_batch(&SCHEMA.concat()).unwrap();
+        conn.execute(
+            "INSERT INTO nodes(id, title, created_at, updated_at, kind) VALUES (1, 'N', 't', 't', 'normal')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO node_parallel_images(node_id, content_hash, mime_type, bytes_len, data, note, sort_order, created_at, updated_at)
+             VALUES (1, 'h', 'image/png', 999999999, x'01', '', 0, 't', 't')",
+            [],
+        ).unwrap();
+    }
+    let bad_img_zip = dir.path().join("bad-img.zip");
+    zip_fixture(&bad_img_db, &bad_img_zip);
+    assert_eq!(db.import_backup_zip(&bad_img_zip).unwrap_err().code, "INVALID_BACKUP");
+}
+
+#[test]
+fn update_variable_description_surfaces_in_bindings_and_assembly() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let node = create(&db, None, "3.1 规格表");
+    let frag = db
+        .save_fragment(
+            node.id,
+            br"{\rtf1\ansi\pard Model TE654N power 43.35\par}",
+            None,
+            vec!["Rich Text Format".into()],
+            vec![],
+        )
+        .unwrap()
+        .fragment;
+    let var = db
+        .upsert_variable(UpsertVariableInput {
+            id: None,
+            key: "pto_power".into(),
+            label: "43.35".into(),
+            default_value: "43.35".into(),
+            category: "机型参数".into(),
+            description: String::new(),
+        })
+        .unwrap();
+    db.create_binding(CreateBindingInput {
+        fragment_id: frag.id,
+        variable_id: var.id,
+        mode: BindingMode::GlobalText,
+        source_text: "43.35".into(),
+        scope: BindingScope::All,
+        segment_id: None,
+        char_start: None,
+        char_end: None,
+    })
+    .unwrap();
+
+    let updated = db
+        .update_variable_description(var.id, "  动力输出轴最大功率 (kW)  ".into())
+        .unwrap();
+    assert_eq!(updated.description, "动力输出轴最大功率 (kW)");
+    assert_eq!(updated.key, "pto_power");
+    assert_eq!(updated.label, "43.35");
+
+    let detail = db.get_fragment(node.id).unwrap().unwrap();
+    assert_eq!(detail.bindings.len(), 1);
+    assert_eq!(detail.bindings[0].variable_description, "动力输出轴最大功率 (kW)");
+
+    let assembly = db.preview_manual_assembly(&[node.id], None, None).unwrap();
+    assert_eq!(assembly.variables.len(), 1);
+    assert_eq!(assembly.variables[0].description, "动力输出轴最大功率 (kW)");
+}

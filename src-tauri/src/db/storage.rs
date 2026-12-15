@@ -77,11 +77,23 @@ pub(super) fn encode_asset(raw: Vec<u8>) -> Result<Vec<u8>> {
     }
 }
 
-pub(super) fn decode_asset(data: Vec<u8>) -> Result<Vec<u8>> {
+pub(super) fn decode_asset_with_limit(data: Vec<u8>, max_size: u64) -> Result<Vec<u8>> {
     match data.strip_prefix(ASSET_DEFLATE_MAGIC) {
-        Some(compressed) => inflate(compressed, IMAGE_LIMIT as u64),
-        None => Ok(data),
+        Some(compressed) => inflate(compressed, max_size),
+        None => {
+            if data.len() as u64 > max_size {
+                return Err(AppError::new(
+                    "DATABASE_ERROR",
+                    "Stored asset exceeds maximum allowed size",
+                ));
+            }
+            Ok(data)
+        }
     }
+}
+
+pub(super) fn decode_asset(data: Vec<u8>) -> Result<Vec<u8>> {
+    decode_asset_with_limit(data, IMAGE_LIMIT as u64)
 }
 
 pub(super) fn collect_unused_blobs(conn: &Connection) -> rusqlite::Result<usize> {

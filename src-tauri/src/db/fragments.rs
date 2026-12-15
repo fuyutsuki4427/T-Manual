@@ -83,7 +83,7 @@ fn fragment_by_id(conn: &Connection, id: i64) -> Result<Fragment> {
 }
 
 const BINDING_SELECT: &str = "
-SELECT b.id, b.fragment_id, b.variable_id, v.key, v.label, b.mode, b.source_text, b.scope, b.locator_json
+SELECT b.id, b.fragment_id, b.variable_id, v.key, v.label, b.mode, b.source_text, b.scope, b.locator_json, v.description
 FROM variable_bindings b JOIN variable_defs v ON v.id = b.variable_id";
 
 fn binding_row(row: &Row<'_>) -> rusqlite::Result<VariableBindingDto> {
@@ -107,7 +107,8 @@ fn binding_row(row: &Row<'_>) -> rusqlite::Result<VariableBindingDto> {
         .and_then(|json| serde_json::from_str(&json).ok());
     Ok(VariableBindingDto {
         id: row.get(0)?, fragment_id: row.get(1)?, variable_id: row.get(2)?,
-        variable_key: row.get(3)?, variable_label: row.get(4)?, mode,
+        variable_key: row.get(3)?, variable_label: row.get(4)?,
+        variable_description: row.get(9)?, mode,
         source_text: row.get(6)?, scope, locator, stale: false, stale_reason: None,
     })
 }
@@ -210,10 +211,11 @@ fn assembly_variables(
     overrides: Option<VariableValues>,
 ) -> Result<(VariableValues, Vec<AssemblyVariableUsageDto>)> {
     let variables = collect(conn,
-        "SELECT id, key, label, category, default_value FROM variable_defs ORDER BY category, label, id",
+        "SELECT id, key, label, category, description, default_value FROM variable_defs ORDER BY category, label, id",
         [], |row| Ok(AssemblyVariableUsageDto {
             variable_id: row.get(0)?, key: row.get(1)?, label: row.get(2)?,
-            category: row.get(3)?, default_value: row.get(4)?, effective_value: String::new(),
+            category: row.get(3)?, description: row.get(4)?, default_value: row.get(5)?,
+            effective_value: String::new(),
             chapter_count: 0, occurrence_count: 0, unresolved_count: 0, node_ids: Vec::new(),
         }),
     )?;

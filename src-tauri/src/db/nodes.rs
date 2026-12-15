@@ -38,7 +38,8 @@ SELECT n.id, n.parent_id, n.sort_order, n.title, n.condition_note, n.tags_json,
               json_extract(b.locator_json, '$.parserVersion') IS NOT ?1 OR
               json_extract(f.rtf_meta_json, '$.editable') IS NOT 1
               ELSE 1 END),
-       substr(coalesce(f.plain_text, ''), 1, 160), n.created_at, n.updated_at, n.kind
+       substr(coalesce(f.plain_text, ''), 1, 160), n.created_at, n.updated_at, n.kind,
+       (SELECT count(*) FROM node_parallel_images p WHERE p.node_id = n.id)
 FROM nodes n LEFT JOIN fragments f ON f.node_id = n.id";
 
 fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeSummary> {
@@ -54,6 +55,7 @@ fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeSummary> {
     Ok(NodeSummary {
         id: row.get(0)?, parent_id: row.get(1)?, sort_order: row.get(2)?, title: row.get(3)?,
         condition_note: row.get(4)?, tags: json_column(row, 5)?, has_fragment: row.get(6)?,
+        parallel_image_count: row.get(13)?,
         binding_count: row.get(7)?, stale_binding_count: row.get(8)?, plain_preview: row.get(9)?,
         created_at: row.get(10)?, updated_at: row.get(11)?, kind,
     })
@@ -140,10 +142,26 @@ fn duplicate_one(conn: &Connection, source: i64, parent: Option<i64>, timestamp:
             params![source, fragment_id],
         )?;
     }
+    conn.execute(
+        "INSERT INTO node_parallel_images(
+            node_id, content_hash, mime_type, width, height, bytes_len, data, note, sort_order, created_at, updated_at
+         )
+         SELECT ?2, content_hash, mime_type, width, height, bytes_len, data, note, sort_order, ?3, ?3
+         FROM node_parallel_images WHERE node_id = ?1",
+        params![source, id, timestamp],
+    )?;
     Ok(id)
 }
 
 impl Database {
+    pub fn node_title(&self, id: i64) -> Result<String> {
+        require_row(
+            self.connection()?.query_row("SELECT title FROM nodes WHERE id = ?1", [id], |row| row.get(0)),
+            "Node",
+            id,
+        )
+    }
+
     pub fn list_nodes(&self) -> Result<Vec<NodeSummary>> {
         list_nodes(self.connection()?)
     }

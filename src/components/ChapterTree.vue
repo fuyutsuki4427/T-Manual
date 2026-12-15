@@ -2,7 +2,11 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import {
   Check,
+  ChevronDown,
+  ChevronRight,
   CornerDownRight,
+  Eye,
+  EyeOff,
   FolderPlus,
   GitBranch,
   GripVertical,
@@ -34,11 +38,42 @@ const emit = defineEmits<{
   (e: 'enqueue-nodes', nodeIds: number[]): void;
   (e: 'rename-tag', oldTag: string, newTag: string): void;
   (e: 'delete-tag', tag: string): void;
+  (e: 'modal-open-change', open: boolean): void;
 }>();
 
 const LONG_PRESS_MS = 250;
 const MOVE_CANCEL_PX = 6;
 const AUTO_EXPAND_MS = 550;
+const SIDEBAR_TAG_PREFS_KEY = 't-manual:sidebar-tag-prefs:v1';
+
+function loadTagPrefs(): { filterExpanded: boolean; showNodeTags: boolean } {
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_TAG_PREFS_KEY);
+    if (!raw) return { filterExpanded: false, showNodeTags: true };
+    const parsed = JSON.parse(raw) as { filterExpanded?: unknown; showNodeTags?: unknown };
+    return {
+      filterExpanded: typeof parsed.filterExpanded === 'boolean' ? parsed.filterExpanded : false,
+      showNodeTags: typeof parsed.showNodeTags === 'boolean' ? parsed.showNodeTags : true,
+    };
+  } catch {
+    return { filterExpanded: false, showNodeTags: true };
+  }
+}
+
+const initTagPrefs = loadTagPrefs();
+const tagFilterExpanded = ref(initTagPrefs.filterExpanded);
+const showNodeTags = ref(initTagPrefs.showNodeTags);
+
+watch([tagFilterExpanded, showNodeTags], ([expanded, show]) => {
+  try {
+    window.localStorage.setItem(
+      SIDEBAR_TAG_PREFS_KEY,
+      JSON.stringify({ filterExpanded: expanded, showNodeTags: show })
+    );
+  } catch {
+    // Ignore storage errors
+  }
+});
 
 const searchQuery = ref('');
 const filterMode = ref<'all' | 'with_fragment' | 'parallel' | 'stale'>('all');
@@ -106,6 +141,14 @@ const tagEditorDraft = ref('');
 const tagManagerOpen = ref(false);
 const renamingTag = ref<string | null>(null);
 const renameTagDraft = ref('');
+
+watch(
+  [modalOpen, tagEditorOpen, tagManagerOpen],
+  ([a, b, c]) => {
+    emit('modal-open-change', a || b || c);
+  },
+  { immediate: true }
+);
 
 const nodeById = computed(() => {
   const map = new Map<number, NodeSummary>();
@@ -877,20 +920,31 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
         </button>
       </div>
 
-      <!-- Custom Tag Filter Bar -->
+      <!-- Custom Tag Filter Bar (Pinned Only) -->
       <div
         v-if="allTagStats.length > 0"
         class="border-t border-slate-100 pt-2 space-y-1.5"
       >
-        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-          <span class="inline-flex min-w-0 items-center gap-1 font-medium text-slate-500">
+        <div class="flex items-center justify-between gap-1.5 text-[11px]">
+          <button
+            type="button"
+            class="inline-flex min-w-0 items-center gap-1 rounded px-1 py-0.5 font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900"
+            :title="tagFilterExpanded ? '收起标签筛选面板' : '展开按标签筛选'"
+            @click="tagFilterExpanded = !tagFilterExpanded"
+          >
+            <ChevronDown v-if="tagFilterExpanded" class="h-3 w-3 shrink-0 text-slate-400" />
+            <ChevronRight v-else class="h-3 w-3 shrink-0 text-slate-400" />
             <Tag class="h-3 w-3 shrink-0 text-slate-400" />
-            <span class="truncate">按标签筛选</span>
-            <span v-if="selectedTags.size > 0" class="shrink-0 text-blue-600">
-              (已选 {{ selectedTags.size }})
+            <span class="truncate">标签筛选</span>
+            <span class="shrink-0 text-[10px] font-normal text-slate-400">({{ allTagStats.length }})</span>
+            <span
+              v-if="selectedTags.size > 0"
+              class="shrink-0 rounded-full bg-blue-100 px-1.5 py-0 text-[10px] font-semibold text-blue-700"
+            >
+              已选 {{ selectedTags.size }}
             </span>
-          </span>
-          <div class="flex shrink-0 items-center gap-2">
+          </button>
+          <div class="flex shrink-0 items-center gap-1.5">
             <button
               v-if="selectedTags.size > 0"
               type="button"
@@ -901,7 +955,17 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
             </button>
             <button
               type="button"
-              class="inline-flex items-center gap-0.5 whitespace-nowrap text-[11px] text-slate-400 hover:text-slate-700"
+              class="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] transition-colors"
+              :class="showNodeTags ? 'text-slate-500 hover:bg-slate-100 hover:text-slate-800' : 'bg-slate-100 text-slate-400 hover:text-slate-700'"
+              :title="showNodeTags ? '隐藏目录行内标签（更简洁）' : '在目录行内显示精简标签'"
+              @click="showNodeTags = !showNodeTags"
+            >
+              <Eye v-if="showNodeTags" class="h-3 w-3 shrink-0" />
+              <EyeOff v-else class="h-3 w-3 shrink-0" />
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-0.5 whitespace-nowrap rounded px-1 py-0.5 text-[11px] text-slate-400 hover:bg-slate-100 hover:text-slate-700"
               title="重命名或删除自定义标签"
               @click="openTagManager"
             >
@@ -910,18 +974,42 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
             </button>
           </div>
         </div>
-        <div class="flex max-h-20 flex-wrap gap-1 overflow-y-auto pr-0.5">
+
+        <!-- Compact active tag pills when filter panel is collapsed -->
+        <div
+          v-if="!tagFilterExpanded && selectedTags.size > 0"
+          class="flex flex-wrap items-center gap-1"
+        >
+          <button
+            v-for="tag in Array.from(selectedTags)"
+            :key="tag"
+            type="button"
+            class="inline-flex max-w-full items-center gap-0.5 rounded px-1.5 py-0 text-[10px] leading-4 font-medium ring-1 transition-colors"
+            :class="tagBadgeStyle(tag, true)"
+            :title="`点击取消按「${tag}」筛选`"
+            @click="toggleTagFilter(tag)"
+          >
+            <span class="truncate">{{ tag }}</span>
+            <X class="h-2.5 w-2.5 shrink-0 opacity-85" />
+          </button>
+        </div>
+
+        <!-- Expandable pinned tag filter chips -->
+        <div
+          v-if="tagFilterExpanded"
+          class="flex max-h-20 flex-wrap gap-1 overflow-y-auto rounded-md bg-slate-50/80 p-1.5 ring-1 ring-slate-100"
+        >
           <button
             v-for="item in allTagStats"
             :key="item.name"
             type="button"
-            class="inline-flex max-w-full items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium ring-1 transition-colors"
+            class="inline-flex max-w-full items-center gap-1 rounded px-1.5 py-0.5 text-[10px] leading-tight font-medium ring-1 transition-colors"
             :class="tagBadgeStyle(item.name, selectedTags.has(item.name))"
             :title="selectedTags.has(item.name) ? `取消筛选「${item.name}」` : `筛选带「${item.name}」标签的大章节与子章节`"
             @click="toggleTagFilter(item.name)"
           >
             <span class="truncate">{{ item.name }}</span>
-            <span class="text-[10px] opacity-75">{{ item.count }}</span>
+            <span class="text-[9px] opacity-75">{{ item.count }}</span>
           </button>
         </div>
       </div>
@@ -977,6 +1065,7 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
         :select-mode="selectMode"
         :checked-ids="checkedIds"
         :active-tags="selectedTags"
+        :show-node-tags="showNodeTags"
         :pressing-node-id="pressingNodeId"
         :dragged-node-id="dragState.active ? dragState.sourceId : null"
         :drop-target-node-id="dropTargetNodeId"
@@ -986,7 +1075,6 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
         @toggle-check="toggleCheck"
         @open-add-menu="openAddMenu"
         @manage-tags="openTagEditor"
-        @toggle-tag-filter="toggleTagFilter"
         @edit-node="openEditModal"
         @duplicate-node="handleDuplicate"
         @delete-node="handleDelete"

@@ -1,3 +1,5 @@
+pub mod image;
+
 pub const RTF_FORMAT: &str = "Rich Text Format";
 pub const HTML_FORMAT: &str = "HTML Format";
 

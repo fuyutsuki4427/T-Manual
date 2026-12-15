@@ -110,6 +110,151 @@ pub fn list_fragment_images(state: State<'_, AppState>, node_id: i64) -> Result<
 }
 
 #[tauri::command]
+pub fn list_parallel_images(state: State<'_, AppState>, node_id: i64) -> Result<Vec<ParallelImageDto>> {
+    state.database()?.list_parallel_images(node_id)
+}
+
+#[tauri::command]
+pub fn capture_parallel_images_from_clipboard(
+    state: State<'_, AppState>,
+    node_id: i64,
+    note: Option<String>,
+) -> Result<Vec<ParallelImageDto>> {
+    use crate::db::parallel_images::NewParallelImage;
+    let images = clipboard::image::capture_images()?;
+    let note_text = note.unwrap_or_default();
+    let batch = images
+        .into_iter()
+        .map(|img| NewParallelImage {
+            mime: img.mime,
+            width: img.width,
+            height: img.height,
+            data: img.data,
+            note: note_text.clone(),
+        })
+        .collect();
+    state.database()?.add_parallel_images_batch(node_id, batch)
+}
+
+#[tauri::command]
+pub fn add_parallel_images_from_files(
+    state: State<'_, AppState>,
+    node_id: i64,
+    paths: Vec<String>,
+) -> Result<Vec<ParallelImageDto>> {
+    use crate::db::parallel_images::{NewParallelImage, PARALLEL_IMAGE_LIMIT};
+    const MAX_BATCH_FILES: usize = 30;
+    const MAX_BATCH_TOTAL_BYTES: u64 = 60 * 1024 * 1024;
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    if paths.len() > MAX_BATCH_FILES {
+        return Err(AppError::invalid(format!(
+            "单次最多导入 {MAX_BATCH_FILES} 张图片，请分批导入"
+        )));
+    }
+    let mut total_bytes = 0u64;
+    for raw_path in &paths {
+        let meta = std::fs::metadata(Path::new(raw_path))?;
+        if !meta.is_file() {
+            return Err(AppError::invalid("所选路径不是有效文件"));
+        }
+        if meta.len() > PARALLEL_IMAGE_LIMIT as u64 {
+            return Err(AppError::invalid(format!(
+                "单张图片不能超过 {} MB",
+                PARALLEL_IMAGE_LIMIT / (1024 * 1024)
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(meta.len());
+        if total_bytes > MAX_BATCH_TOTAL_BYTES {
+            return Err(AppError::invalid("单次批量导入图片总大小不能超过 60 MB，请分批导入"));
+        }
+    }
+    let mut batch = Vec::with_capacity(paths.len());
+    for raw_path in &paths {
+        let img = clipboard::image::load_image_file(Path::new(raw_path))?;
+        batch.push(NewParallelImage {
+            mime: img.mime,
+            width: img.width,
+            height: img.height,
+            data: img.data,
+            note: String::new(),
+        });
+    }
+    state.database()?.add_parallel_images_batch(node_id, batch)
+}
+
+#[tauri::command]
+pub fn add_parallel_image_base64(
+    state: State<'_, AppState>,
+    node_id: i64,
+    data_base64: String,
+    note: Option<String>,
+) -> Result<ParallelImageDto> {
+    use crate::db::parallel_images::PARALLEL_IMAGE_LIMIT;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let trimmed = data_base64.trim();
+    let max_b64_len = (PARALLEL_IMAGE_LIMIT / 3 + 2) * 4;
+    if trimmed.len() > max_b64_len {
+        return Err(AppError::invalid(format!(
+            "单张图片不能超过 {} MB",
+            PARALLEL_IMAGE_LIMIT / (1024 * 1024)
+        )));
+    }
+    let bytes = STANDARD
+        .decode(trimmed)
+        .map_err(|e| AppError::invalid(format!("Base64 图片数据无效: {e}")))?;
+    let img = clipboard::image::normalize_image_bytes(bytes)?;
+    state.database()?.add_parallel_image(
+        node_id,
+        &img.mime,
+        img.width,
+        img.height,
+        img.data,
+        note.as_deref().unwrap_or(""),
+    )
+}
+
+#[tauri::command]
+pub fn update_parallel_image_note(
+    state: State<'_, AppState>,
+    image_id: i64,
+    note: String,
+    node_id: Option<i64>,
+) -> Result<ParallelImageDto> {
+    state.database()?.update_parallel_image_note(image_id, &note, node_id)
+}
+
+#[tauri::command]
+pub fn delete_parallel_image(
+    state: State<'_, AppState>,
+    image_id: i64,
+    node_id: Option<i64>,
+) -> Result<()> {
+    state.database()?.delete_parallel_image(image_id, node_id)
+}
+
+#[tauri::command]
+pub fn copy_parallel_image_to_clipboard(
+    state: State<'_, AppState>,
+    window: WebviewWindow,
+    image_id: i64,
+) -> Result<()> {
+    let (mime, raw) = state.database()?.get_parallel_image_raw(image_id)?;
+    #[cfg(windows)]
+    let owner = window
+        .hwnd()
+        .map_err(|error| AppError::new("CLIPBOARD_ERROR", error.to_string()))?
+        .0;
+    #[cfg(not(windows))]
+    let owner = {
+        let _ = window;
+        std::ptr::null_mut()
+    };
+    clipboard::image::publish_image(owner, &mime, &raw)
+}
+
+#[tauri::command]
 pub fn capture_fragment_from_clipboard(state: State<'_, AppState>, node_id: i64) -> Result<CaptureResult> {
     let capture = clipboard::capture()?;
     let mut formats = vec![RTF_FORMAT.into()];
@@ -212,6 +357,46 @@ pub async fn export_rendered_fragment_to_word(
 }
 
 #[tauri::command]
+pub async fn quick_open_fragment_in_word(
+    state: State<'_, AppState>,
+    node_id: i64,
+    preset_id: Option<i64>,
+    overrides: Option<VariableValues>,
+    allow_unresolved: Option<bool>,
+) -> Result<QuickOpenWordResult> {
+    let (title, mut bytes, mut result) = {
+        let db = state.database()?;
+        let title = db.node_title(node_id)?;
+        let rendered = db.render_fragment(node_id, preset_id, overrides, true)?;
+        let (bytes, result) = rendered.into_copy(allow_unresolved.unwrap_or(false))?;
+        (title, bytes, result)
+    };
+    crate::rtf::prepare_clipboard(&mut bytes);
+    let rtf_bytes_len = bytes.len();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        crate::word_export::quick_open_rtf(&bytes, &title)
+    })
+    .await
+    .map_err(|error| AppError::new("WORD_OPEN_ERROR", format!("后台快速打开任务异常中止: {error}")))??;
+
+    result.warnings.extend(outcome.extra_warnings);
+
+    Ok(QuickOpenWordResult {
+        ok: true,
+        path: outcome.path,
+        format: outcome.format.to_string(),
+        bytes_len: outcome.bytes_len,
+        rtf_bytes_len,
+        replaced_count: result.replaced_count,
+        shape_replaced_count: result.shape_replaced_count,
+        engine: outcome.engine.map(str::to_string),
+        warnings: result.warnings,
+        cleaned_temp_count: outcome.cleaned_temp_count,
+        kept_open_temp_count: outcome.kept_open_temp_count,
+    })
+}
+
+#[tauri::command]
 pub async fn export_assembled_manual_to_word(
     state: State<'_, AppState>,
     node_ids: Vec<i64>,
@@ -267,6 +452,15 @@ pub fn list_variables(state: State<'_, AppState>) -> Result<Vec<VariableDefDto>>
 #[tauri::command]
 pub fn upsert_variable(state: State<'_, AppState>, input: UpsertVariableInput) -> Result<VariableDefDto> {
     state.database()?.upsert_variable(input)
+}
+
+#[tauri::command]
+pub fn update_variable_description(
+    state: State<'_, AppState>,
+    id: i64,
+    description: String,
+) -> Result<VariableDefDto> {
+    state.database()?.update_variable_description(id, description)
 }
 
 #[tauri::command]

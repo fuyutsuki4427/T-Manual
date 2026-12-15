@@ -16,7 +16,9 @@ import type {
   MatchHighlightDto,
   MoveNodeInput,
   NodeSummary,
+  ParallelImageDto,
   PresetDto,
+  QuickOpenWordResult,
   RenderPreviewResult,
   UpdateNodeInput,
   UpsertVariableInput,
@@ -54,6 +56,43 @@ export const api = {
   getFragment: (nodeId: number) => invoke<FragmentDetail | null>('get_fragment', { nodeId }),
   listFragmentImages: (nodeId: number) =>
     invoke<FragmentImageDto[]>('list_fragment_images', { nodeId }),
+  listParallelImages: (nodeId: number) =>
+    invoke<ParallelImageDto[]>('list_parallel_images', { nodeId }),
+  captureParallelImagesFromClipboard: (nodeId: number, note?: string | null) =>
+    invoke<ParallelImageDto[]>('capture_parallel_images_from_clipboard', {
+      nodeId,
+      note: note ?? null,
+    }),
+  pickParallelImageFiles: async (): Promise<string[]> => {
+    const chosen = await open({
+      title: '选择要添加到本章并行图片的图片文件',
+      multiple: true,
+      filters: [
+        { name: '图片文件', extensions: ['png', 'jpg', 'jpeg', 'bmp', 'webp', 'gif'] },
+      ],
+    });
+    if (Array.isArray(chosen)) return chosen.filter((p): p is string => typeof p === 'string');
+    if (typeof chosen === 'string') return [chosen];
+    return [];
+  },
+  addParallelImagesFromFiles: (nodeId: number, paths: string[]) =>
+    invoke<ParallelImageDto[]>('add_parallel_images_from_files', { nodeId, paths }),
+  addParallelImageBase64: (nodeId: number, dataBase64: string, note?: string | null) =>
+    invoke<ParallelImageDto>('add_parallel_image_base64', {
+      nodeId,
+      dataBase64,
+      note: note ?? null,
+    }),
+  updateParallelImageNote: (imageId: number, note: string, nodeId?: number | null) =>
+    invoke<ParallelImageDto>('update_parallel_image_note', {
+      imageId,
+      note,
+      nodeId: nodeId ?? null,
+    }),
+  deleteParallelImage: (imageId: number, nodeId?: number | null) =>
+    invoke<void>('delete_parallel_image', { imageId, nodeId: nodeId ?? null }),
+  copyParallelImageToClipboard: (imageId: number) =>
+    invoke<void>('copy_parallel_image_to_clipboard', { imageId }),
   captureFragmentFromClipboard: (nodeId: number) =>
     invoke<CaptureResult>('capture_fragment_from_clipboard', { nodeId }),
   deleteFragment: (nodeId: number) => invoke<void>('delete_fragment', { nodeId }),
@@ -112,6 +151,18 @@ export const api = {
       targetPath,
       allowUnresolved,
     }),
+  quickOpenFragmentInWord: (
+    nodeId: number,
+    presetId: number | null,
+    overrides: Record<string, string> | null,
+    allowUnresolved = false
+  ) =>
+    invoke<QuickOpenWordResult>('quick_open_fragment_in_word', {
+      nodeId,
+      presetId,
+      overrides,
+      allowUnresolved,
+    }),
 
   // Manual Assembly
   previewManualAssembly: (
@@ -160,6 +211,8 @@ export const api = {
   listVariables: () => invoke<VariableDefDto[]>('list_variables'),
   upsertVariable: (input: UpsertVariableInput) =>
     invoke<VariableDefDto>('upsert_variable', { input }),
+  updateVariableDescription: (id: number, description: string) =>
+    invoke<VariableDefDto>('update_variable_description', { id, description }),
   deleteVariable: (id: number) => invoke<void>('delete_variable', { id }),
   createBinding: (input: CreateBindingInput) =>
     invoke<CreateBindingResult>('create_binding', { input }),

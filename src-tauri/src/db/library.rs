@@ -73,6 +73,21 @@ impl Database {
         Ok(dto)
     }
 
+    pub fn update_variable_description(&self, id: i64, description: String) -> Result<VariableDefDto> {
+        let tx = self.connection()?.unchecked_transaction()?;
+        changed(
+            tx.execute(
+                "UPDATE variable_defs SET description = ?1, updated_at = ?2 WHERE id = ?3",
+                params![description.trim(), now(), id],
+            )?,
+            "Variable",
+            id,
+        )?;
+        let dto = tx.query_row(&format!("{VARIABLE_SELECT} WHERE v.id = ?1"), [id], variable_row)?;
+        tx.commit()?;
+        Ok(dto)
+    }
+
     pub fn delete_variable(&self, id: i64) -> Result<()> {
         changed(self.connection()?.execute("DELETE FROM variable_defs WHERE id = ?1", [id])?, "Variable", id)
     }

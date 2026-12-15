@@ -1,16 +1,19 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 import {
   AlertOctagon,
   AlertTriangle,
+  Check,
   ClipboardCopy,
   Crosshair,
+  ExternalLink,
   FileDown,
   ListPlus,
   Loader2,
   RefreshCw,
   Save,
   SlidersHorizontal,
+  StickyNote,
   Trash2,
 } from 'lucide-vue-next';
 import type {
@@ -31,6 +34,7 @@ const props = defineProps<{
   renderPreview: RenderPreviewResult | null;
   copying: boolean;
   exporting: boolean;
+  quickOpening: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -38,11 +42,17 @@ const emit = defineEmits<{
   (e: 'open-preset-manager'): void;
   (e: 'update-override', variableId: number, value: string): void;
   (e: 'save-override-to-preset', variableId: number, value: string): void;
+  (e: 'update-variable-description', payload: {
+    variableId: number;
+    description: string;
+    done?: (ok: boolean) => void;
+  }): void;
   (e: 'locate-binding', binding: VariableBindingDto): void;
   (e: 'rebind-stale', bindingId: number): void;
   (e: 'delete-binding', bindingId: number): void;
   (e: 'copy-rendered', allowUnresolved: boolean): void;
   (e: 'export-word'): void;
+  (e: 'quick-open-word'): void;
   (e: 'enqueue-current'): void;
 }>();
 
@@ -71,6 +81,76 @@ function isOverridden(variableId: number): boolean {
 
 const hasConflicts = computed(() => (props.renderPreview?.conflicts.length ?? 0) > 0);
 const hasUnresolved = computed(() => (props.renderPreview?.unresolvedBindings.length ?? 0) > 0);
+
+const noteDrafts = reactive<Record<number, string>>({});
+const dirtyNoteVarIds = reactive(new Set<number>());
+const inFlightNoteVarIds = reactive(new Set<number>());
+const savedNoteVarId = ref<number | null>(null);
+let savedNoteTimer: ReturnType<typeof setTimeout> | null = null;
+
+function storedVariableDescription(b: VariableBindingDto): string {
+  return varMap.value.get(b.variableId)?.description ?? b.variableDescription ?? '';
+}
+
+watch(
+  [() => props.fragment?.bindings, () => props.variables],
+  () => {
+    const bindings = props.fragment?.bindings ?? [];
+    const activeIds = new Set<number>();
+    for (const b of bindings) {
+      activeIds.add(b.variableId);
+      if (!dirtyNoteVarIds.has(b.variableId) && !inFlightNoteVarIds.has(b.variableId)) {
+        noteDrafts[b.variableId] = storedVariableDescription(b);
+      }
+    }
+    for (const key of Object.keys(noteDrafts)) {
+      const id = Number(key);
+      if (!activeIds.has(id) && !dirtyNoteVarIds.has(id) && !inFlightNoteVarIds.has(id)) {
+        delete noteDrafts[id];
+      }
+    }
+  },
+  { immediate: true }
+);
+
+function onVariableNoteInput(variableId: number) {
+  dirtyNoteVarIds.add(variableId);
+}
+
+function commitVariableDescription(b: VariableBindingDto) {
+  const nextDesc = (noteDrafts[b.variableId] ?? '').trim();
+  const prevDesc = storedVariableDescription(b).trim();
+  if (nextDesc === prevDesc && !inFlightNoteVarIds.has(b.variableId)) {
+    dirtyNoteVarIds.delete(b.variableId);
+    noteDrafts[b.variableId] = prevDesc;
+    return;
+  }
+  const variableId = b.variableId;
+  inFlightNoteVarIds.add(variableId);
+  emit('update-variable-description', {
+    variableId,
+    description: nextDesc,
+    done: (ok) => {
+      inFlightNoteVarIds.delete(variableId);
+      if (ok) {
+        if ((noteDrafts[variableId] ?? '').trim() === nextDesc) {
+          dirtyNoteVarIds.delete(variableId);
+          noteDrafts[variableId] = nextDesc;
+        }
+        savedNoteVarId.value = variableId;
+        if (savedNoteTimer) clearTimeout(savedNoteTimer);
+        savedNoteTimer = setTimeout(() => {
+          savedNoteVarId.value = null;
+        }, 1500);
+      }
+    },
+  });
+}
+
+function resetVariableDescription(b: VariableBindingDto) {
+  dirtyNoteVarIds.delete(b.variableId);
+  noteDrafts[b.variableId] = storedVariableDescription(b);
+}
 
 function modeLabel(b: VariableBindingDto): string {
   if (b.mode === 'exact_occurrence') return '精准锚点';
@@ -253,6 +333,28 @@ function modeLabel(b: VariableBindingDto): string {
             失效原因：{{ b.staleReason || '片段已重新录入，请点右上角「重绑」重新确认位置' }}
           </div>
 
+          <!-- Inline Variable Note / Description -->
+          <div class="mt-2 flex items-center gap-1.5 rounded-md border border-slate-200/90 bg-slate-50/70 px-2 py-1 focus-within:border-blue-400 focus-within:bg-white">
+            <StickyNote class="h-3 w-3 shrink-0 text-slate-400" />
+            <input
+              v-model="noteDrafts[b.variableId]"
+              type="text"
+              placeholder="添加备注说明（如参数含义、单位）..."
+              class="min-w-0 flex-1 bg-transparent text-[11px] text-slate-700 placeholder-slate-400 focus:outline-none"
+              @input="onVariableNoteInput(b.variableId)"
+              @blur="commitVariableDescription(b)"
+              @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+              @keydown.esc.prevent="resetVariableDescription(b); ($event.target as HTMLInputElement).blur()"
+            />
+            <span
+              v-if="savedNoteVarId === b.variableId"
+              class="inline-flex shrink-0 items-center gap-0.5 text-[10px] font-medium text-emerald-600"
+            >
+              <Check class="h-3 w-3" />
+              已存
+            </span>
+          </div>
+
           <!-- Active value input -->
           <div class="mt-2 flex items-center gap-1.5">
             <input
@@ -289,21 +391,36 @@ function modeLabel(b: VariableBindingDto): string {
         <span class="shrink-0 whitespace-nowrap font-mono text-emerald-700">纯 RTF 保真</span>
       </div>
 
-      <button
-        type="button"
-        class="inline-flex w-full items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-emerald-600 px-3 py-2.5 text-[13px] font-medium text-white shadow-sm hover:bg-emerald-700 disabled:opacity-40"
-        :disabled="exporting || copying || hasConflicts"
-        @click="emit('export-word')"
-      >
-        <Loader2 v-if="exporting" class="h-4 w-4 shrink-0 animate-spin" />
-        <FileDown v-else class="h-4 w-4 shrink-0" />
-        <span class="truncate">{{ exporting ? '正在导出到 Word...' : '一键导出到 Word' }}</span>
-      </button>
+      <div class="grid grid-cols-2 gap-2">
+        <button
+          type="button"
+          class="inline-flex min-w-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-emerald-600 px-2.5 py-2.5 text-xs font-medium text-white shadow-sm hover:bg-emerald-700 disabled:opacity-40"
+          :disabled="exporting || quickOpening || copying || hasConflicts"
+          title="选择保存路径，将当前章节成品导出为 Word/RTF 文件"
+          @click="emit('export-word')"
+        >
+          <Loader2 v-if="exporting" class="h-3.5 w-3.5 shrink-0 animate-spin" />
+          <FileDown v-else class="h-3.5 w-3.5 shrink-0" />
+          <span class="truncate">{{ exporting ? '导出中...' : '导出到 Word' }}</span>
+        </button>
+
+        <button
+          type="button"
+          class="inline-flex min-w-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-teal-600 px-2.5 py-2.5 text-xs font-medium text-white shadow-sm hover:bg-teal-700 disabled:opacity-40"
+          :disabled="quickOpening || exporting || copying || hasConflicts"
+          title="生成临时 Word 文件并立即打开显示当前章节，下次点击时自动删除已关闭的旧临时文件"
+          @click="emit('quick-open-word')"
+        >
+          <Loader2 v-if="quickOpening" class="h-3.5 w-3.5 shrink-0 animate-spin" />
+          <ExternalLink v-else class="h-3.5 w-3.5 shrink-0" />
+          <span class="truncate">{{ quickOpening ? '打开中...' : 'Word 快速打开' }}</span>
+        </button>
+      </div>
 
       <button
         type="button"
         class="inline-flex w-full items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-blue-600 px-3 py-2.5 text-[13px] font-medium text-white shadow-sm hover:bg-blue-700 disabled:opacity-40"
-        :disabled="copying || exporting || hasConflicts"
+        :disabled="copying || exporting || quickOpening || hasConflicts"
         @click="emit('copy-rendered', false)"
       >
         <ClipboardCopy class="h-4 w-4 shrink-0" />
@@ -315,7 +432,7 @@ function modeLabel(b: VariableBindingDto): string {
           v-if="hasUnresolved && !hasConflicts"
           type="button"
           class="min-w-[136px] flex-1 whitespace-nowrap rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100"
-          :disabled="copying || exporting"
+          :disabled="copying || exporting || quickOpening"
           @click="emit('copy-rendered', true)"
         >
           忽略失效项强行复制
