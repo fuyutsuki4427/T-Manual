@@ -372,12 +372,16 @@ function submitVar() {
                 <th class="px-3 py-2 font-medium">名称</th>
                 <th class="px-3 py-2 font-medium">Key</th>
                 <th class="px-3 py-2 font-medium">默认值</th>
-                <th class="px-3 py-2 font-medium">已绑定片段数</th>
+                <th class="px-3 py-2 font-medium">已关联规则数</th>
                 <th class="px-3 py-2 text-right font-medium">操作</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-100">
-              <tr v-for="v in variables" :key="v.id" class="hover:bg-slate-50/70">
+              <tr
+                v-for="v in variables"
+                :key="v.id"
+                :class="varForm.id === v.id ? 'bg-blue-50/70' : 'hover:bg-slate-50/70'"
+              >
                 <td class="px-3 py-2 text-slate-500">{{ v.category }}</td>
                 <td class="px-3 py-2">
                   <div class="font-medium text-slate-800">{{ v.label }}</div>

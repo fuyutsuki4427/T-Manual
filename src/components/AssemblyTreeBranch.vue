@@ -200,6 +200,20 @@ function hasAnySelectableFragment(node: TreeNode): boolean {
                 {{ seg.node.title }}
               </span>
               <span
+                v-if="seg.node.hasFragment && seg.node.globalDecoupled"
+                class="shrink-0 rounded bg-orange-100 px-1 py-0.2 text-[10px] font-medium text-orange-800"
+                title="已整体解耦全文变量"
+              >
+                已解耦
+              </span>
+              <span
+                v-else-if="seg.node.hasFragment && seg.node.globalAffectedCount > 0"
+                class="shrink-0 rounded bg-teal-50 px-1 py-0.2 text-[10px] font-medium text-teal-700"
+                :title="`受全文变量影响 ${seg.node.globalAffectedCount} 处`"
+              >
+                全{{ seg.node.globalAffectedCount }}处
+              </span>
+              <span
                 v-if="seg.node.staleBindingCount > 0"
                 class="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-100 px-1 py-0.2 text-[10px] font-medium text-amber-800"
                 :title="`${seg.node.staleBindingCount} 个变量绑定已失效`"
@@ -208,10 +222,10 @@ function hasAnySelectableFragment(node: TreeNode): boolean {
                 {{ seg.node.staleBindingCount }}
               </span>
               <span
-                v-else-if="seg.node.bindingCount > 0"
+                v-else-if="seg.node.localBindingCount > 0"
                 class="shrink-0 rounded bg-blue-100/80 px-1.5 py-0.2 text-[10px] font-medium text-blue-700"
               >
-                {{ seg.node.bindingCount }}变
+                {{ seg.node.localBindingCount }}锚
               </span>
             </div>
             <div v-if="seg.node.conditionNote || seg.node.tags.length > 0" class="mt-0.5 flex flex-wrap items-center gap-1">
@@ -383,6 +397,20 @@ function hasAnySelectableFragment(node: TreeNode): boolean {
                     {{ pNode.title }}
                   </span>
                   <span
+                    v-if="pNode.hasFragment && pNode.globalDecoupled"
+                    class="shrink-0 rounded bg-orange-100 px-1 py-0.2 text-[10px] font-medium text-orange-800"
+                    title="已整体解耦全文变量"
+                  >
+                    已解耦
+                  </span>
+                  <span
+                    v-else-if="pNode.hasFragment && pNode.globalAffectedCount > 0"
+                    class="shrink-0 rounded bg-teal-50 px-1 py-0.2 text-[10px] font-medium text-teal-700"
+                    :title="`受全文变量影响 ${pNode.globalAffectedCount} 处`"
+                  >
+                    全{{ pNode.globalAffectedCount }}处
+                  </span>
+                  <span
                     v-if="pNode.staleBindingCount > 0"
                     class="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-100 px-1 py-0.2 text-[10px] font-medium text-amber-800"
                     :title="`${pNode.staleBindingCount} 个变量绑定已失效`"
@@ -391,10 +419,10 @@ function hasAnySelectableFragment(node: TreeNode): boolean {
                     {{ pNode.staleBindingCount }}
                   </span>
                   <span
-                    v-else-if="pNode.bindingCount > 0"
+                    v-else-if="pNode.localBindingCount > 0"
                     class="shrink-0 rounded bg-violet-100 px-1.5 py-0.2 text-[10px] font-medium text-violet-700"
                   >
-                    {{ pNode.bindingCount }}变
+                    {{ pNode.localBindingCount }}锚
                   </span>
                 </div>
                 <div v-if="pNode.conditionNote || pNode.tags.length > 0" class="mt-0.5 flex flex-wrap items-center gap-1">

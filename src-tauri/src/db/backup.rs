@@ -90,8 +90,22 @@ fn validate(conn: &Connection) -> Result<()> {
     )?.exists([])? {
         return Err(invalid_backup("Invalid chapter kind"));
     }
-    const REQUIRED: [(&str, &str); 7] = [
-        ("fragments", "id,node_id,raw_rtf,content_hash,parser_version,plain_text,preview_html,rtf_meta_json,created_at,updated_at"),
+    let has_decoupled = conn.prepare(
+        "SELECT 1 FROM pragma_table_info('fragments') WHERE name = 'global_decoupled'",
+    )?.exists([])?;
+    let mut fragment_columns = String::from(
+        "id,node_id,raw_rtf,content_hash,parser_version,plain_text,preview_html,rtf_meta_json,created_at,updated_at",
+    );
+    if has_decoupled {
+        fragment_columns.push_str(",global_decoupled");
+    }
+    validate_table(conn, "fragments", &fragment_columns)?;
+    if has_decoupled && conn.prepare(
+        "SELECT 1 FROM fragments WHERE global_decoupled IS NULL OR global_decoupled NOT IN (0, 1)",
+    )?.exists([])? {
+        return Err(invalid_backup("Invalid fragment global decouple status"));
+    }
+    const REQUIRED: [(&str, &str); 6] = [
         ("preview_assets", "content_hash,mime_type,data,created_at"),
         ("fragment_assets", "fragment_id,asset_hash"),
         ("variable_defs", "id,key,label,default_value,category,description,created_at,updated_at"),
@@ -101,6 +115,19 @@ fn validate(conn: &Connection) -> Result<()> {
     ];
     for (table, required_columns) in REQUIRED {
         validate_table(conn, table, required_columns)?;
+    }
+    if conn.prepare(
+        "SELECT 1 FROM variable_bindings WHERE mode = 'exact_occurrence' AND fragment_id IS NULL",
+    )?.exists([])? {
+        return Err(invalid_backup("An exact occurrence binding has no fragment"));
+    }
+    for (table, columns) in [
+        ("fragment_global_exclusions", "fragment_id,binding_id,created_at"),
+        ("fragment_global_matches", "fragment_id,binding_id,match_count"),
+    ] {
+        if conn.prepare("SELECT 1 FROM sqlite_schema WHERE name = ?1")?.exists([table])? {
+            validate_table(conn, table, columns)?;
+        }
     }
     let has_blobs = conn.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'rtf_blobs'")?.exists([])?;
     let missing_blob_sql = if has_blobs {
@@ -264,6 +291,7 @@ impl Database {
             parallel_images::migrate_parallel_images(&conn)?;
             storage::migrate_storage(&conn)?;
             fragments::refresh_non_editable_metadata(&conn)?;
+            fragments::migrate_global_bindings(&conn)?;
             Ok(conn)
         })();
         match restored {

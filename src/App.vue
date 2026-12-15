@@ -22,6 +22,7 @@ import type {
   NodeSummary,
   PresetDto,
   RenderPreviewResult,
+  UpdateBindingInput,
   UpdateNodeInput,
   UpsertVariableInput,
   VariableBindingDto,
@@ -48,6 +49,11 @@ const highlights = ref<MatchHighlightDto[]>([]);
 const renderPreview = ref<RenderPreviewResult | null>(null);
 const activeBindingId = ref<number | null>(null);
 const rebindTargetBindingId = ref<number | null>(null);
+const pendingReanchorMeta = ref<{
+  bindingId: number;
+  variableId?: number;
+  scope?: BindingScope;
+} | null>(null);
 
 const overrides = reactive<Record<string, string>>({});
 const loading = ref(false);
@@ -402,6 +408,7 @@ async function loadSelectedFragment() {
   const targetNodeId = selectedNodeId.value;
   activeBindingId.value = null;
   rebindTargetBindingId.value = null;
+  pendingReanchorMeta.value = null;
   // Clear previous node's fragment immediately when switching nodes so tabs never mismatch nodeId/contentHash
   if (currentFragment.value && currentFragment.value.nodeId !== targetNodeId) {
     currentFragment.value = null;
@@ -688,13 +695,32 @@ async function handleCreateBinding(payload: {
     await refreshGlobalState();
     await loadSelectedFragment();
     activeBindingId.value = res.binding.id;
+    const scopeHint =
+      res.binding.mode === 'global_text'
+        ? `当前片段命中 ${res.matchCount} 处，全文影响 ${res.globalAffectedFragments} 章 ${res.globalAffectedOccurrences} 处`
+        : `命中 ${res.matchCount} 处`;
     notify(
-      `已绑定变量「${res.binding.variableLabel}」（命中 ${res.matchCount} 处）${res.warnings.length ? ' · ' + res.warnings[0] : ''}`,
+      `已绑定变量「${res.binding.variableLabel}」（${scopeHint}）${res.warnings.length ? ' · ' + res.warnings[0] : ''}`,
       'success'
     );
   } catch (err) {
     notify(`绑定变量失败：${formatError(err)}`, 'error');
   }
+}
+
+function handleStartReanchorBinding(payload: {
+  bindingId: number;
+  variableId?: number;
+  scope?: BindingScope;
+}) {
+  pendingReanchorMeta.value = payload;
+  rebindTargetBindingId.value = payload.bindingId;
+  notify('请在中间「标变量视图」中用鼠标划选新的目标文字以完成定位', 'info');
+}
+
+function handleCancelRebind() {
+  rebindTargetBindingId.value = null;
+  pendingReanchorMeta.value = null;
 }
 
 async function handleCompleteRebind(payload: {
@@ -703,14 +729,38 @@ async function handleCompleteRebind(payload: {
   charStart: number;
   charEnd: number;
 }) {
+  if (!currentFragment.value) return;
+  const meta =
+    pendingReanchorMeta.value?.bindingId === payload.bindingId
+      ? pendingReanchorMeta.value
+      : null;
   try {
-    await api.rebindStaleBinding(
-      payload.bindingId,
-      payload.segmentId,
-      payload.charStart,
-      payload.charEnd
-    );
+    if (meta) {
+      const targetSeg = currentFragment.value.segments.find(
+        (s) => s.segmentId === payload.segmentId
+      );
+      const nextScope: BindingScope =
+        targetSeg?.kind === 'shape_text' ? 'shape_only' : 'all';
+      await api.updateBinding({
+        bindingId: payload.bindingId,
+        variableId: meta.variableId ?? null,
+        mode: 'exact_occurrence',
+        scope: nextScope,
+        fragmentId: currentFragment.value.id,
+        segmentId: payload.segmentId,
+        charStart: payload.charStart,
+        charEnd: payload.charEnd,
+      });
+    } else {
+      await api.rebindStaleBinding(
+        payload.bindingId,
+        payload.segmentId,
+        payload.charStart,
+        payload.charEnd
+      );
+    }
     rebindTargetBindingId.value = null;
+    pendingReanchorMeta.value = null;
     await refreshGlobalState();
     await loadSelectedFragment();
     notify('已重新锁定精准锚点', 'success');
@@ -719,12 +769,93 @@ async function handleCompleteRebind(payload: {
   }
 }
 
-async function handleDeleteBinding(bindingId: number) {
+async function handleSaveBindingEdit(payload: {
+  bindingId: number;
+  variableUpdate: UpsertVariableInput | null;
+  bindingUpdate: UpdateBindingInput | null;
+  done?: (ok: boolean) => void;
+}) {
   try {
-    await api.deleteBinding(bindingId);
+    if (payload.variableUpdate) {
+      await api.upsertVariable(payload.variableUpdate);
+    }
+    let updatedRes = null;
+    if (payload.bindingUpdate) {
+      updatedRes = await api.updateBinding(payload.bindingUpdate);
+    }
     await refreshGlobalState();
     await loadSelectedFragment();
-    notify('已解除变量绑定', 'info');
+    if (updatedRes && updatedRes.binding.mode === 'global_text') {
+      notify(
+        `已更新全文变量「${updatedRes.binding.variableLabel}」（全文影响 ${updatedRes.globalAffectedFragments} 章 ${updatedRes.globalAffectedOccurrences} 处）`,
+        'success'
+      );
+    } else {
+      notify('变量与绑定修改已保存', 'success');
+    }
+    payload.done?.(true);
+  } catch (err) {
+    payload.done?.(false);
+    notify(`保存修改失败：${formatError(err)}`, 'error');
+  }
+}
+
+async function handleToggleFragmentDecoupled(decoupled: boolean) {
+  if (selectedNodeId.value === null) return;
+  try {
+    const updated = await api.setFragmentGlobalDecoupled(selectedNodeId.value, decoupled);
+    currentFragment.value = updated;
+    await Promise.all([refreshGlobalState(), refreshHighlights(), refreshRenderPreview()]);
+    notify(
+      decoupled
+        ? '当前片段已解耦全文变量（仅保留精准锚点）'
+        : '当前片段已恢复全文变量联动',
+      'success'
+    );
+  } catch (err) {
+    notify(`切换解耦状态失败：${formatError(err)}`, 'error');
+  }
+}
+
+async function handleToggleBindingExcluded(payload: { bindingId: number; excluded: boolean }) {
+  if (!currentFragment.value) return;
+  try {
+    await api.setFragmentBindingExcluded(
+      currentFragment.value.id,
+      payload.bindingId,
+      payload.excluded
+    );
+    await refreshGlobalState();
+    await loadSelectedFragment();
+    notify(
+      payload.excluded
+        ? '已在本片段单独解耦该全文变量'
+        : '已恢复该全文变量在本片段的联动',
+      'success'
+    );
+  } catch (err) {
+    notify(`切换单条解耦状态失败：${formatError(err)}`, 'error');
+  }
+}
+
+async function handleDeleteBinding(binding: VariableBindingDto) {
+  if (binding.mode === 'global_text') {
+    const confirmed = await askConfirm({
+      title: '删除全文变量规则',
+      message: `确定删除全文内变量规则「${binding.variableLabel}」（原文："${binding.sourceText}"）吗？\n当前影响全库 ${binding.globalAffectedFragments} 个章节共 ${binding.globalAffectedOccurrences} 处。\n如果只想让当前片段不受此规则影响，请取消后点击卡片上的「本片段解耦」图标。`,
+      confirmText: '确认全库删除',
+      danger: true,
+    });
+    if (!confirmed) return;
+  }
+  try {
+    await api.deleteBinding(binding.id);
+    await refreshGlobalState();
+    await loadSelectedFragment();
+    notify(
+      binding.mode === 'global_text' ? '已删除全文变量规则' : '已解除变量绑定',
+      'info'
+    );
   } catch (err) {
     notify(`解绑失败：${formatError(err)}`, 'error');
   }
@@ -762,6 +893,27 @@ async function handleSaveOverrideToPreset(variableId: number, value: string) {
     notify(`已保存到机型方案「${preset.name}」`, 'success');
   } catch (err) {
     notify(`保存失败：${formatError(err)}`, 'error');
+  }
+}
+
+async function handleSaveOverrideToDefault(variableId: number, value: string) {
+  const variable = variables.value.find((v) => v.id === variableId);
+  if (!variable) return;
+  try {
+    await api.upsertVariable({
+      id: variable.id,
+      key: variable.key,
+      label: variable.label,
+      defaultValue: value,
+      category: variable.category,
+      description: variable.description,
+    });
+    delete overrides[String(variableId)];
+    await refreshGlobalState();
+    await loadSelectedFragment();
+    notify(`已更新「${variable.label}」的默认基础值`, 'success');
+  } catch (err) {
+    notify(`保存默认值失败：${formatError(err)}`, 'error');
   }
 }
 
@@ -1064,7 +1216,7 @@ async function handleUpsertVariable(input: UpsertVariableInput) {
   try {
     await api.upsertVariable(input);
     await refreshGlobalState();
-    await refreshRenderPreview();
+    await loadSelectedFragment();
     notify('变量定义已保存', 'success');
   } catch (err) {
     notify(`保存变量失败：${formatError(err)}`, 'error');
@@ -1332,8 +1484,9 @@ onBeforeUnmount(() => {
         @delete-fragment="handleDeleteFragment"
         @create-binding="handleCreateBinding"
         @complete-rebind="handleCompleteRebind"
-        @cancel-rebind="rebindTargetBindingId = null"
+        @cancel-rebind="handleCancelRebind"
         @select-binding="activeBindingId = $event"
+        @toggle-fragment-decoupled="handleToggleFragmentDecoupled"
         @manage-tags="treeRef?.openTagEditor($event)"
         @parallel-images-changed="handleParallelImagesChanged"
         @notify="notify($event.text, $event.kind)"
@@ -1382,9 +1535,14 @@ onBeforeUnmount(() => {
         @open-preset-manager="presetModalOpen = true"
         @update-override="handleUpdateOverride"
         @save-override-to-preset="handleSaveOverrideToPreset"
+        @save-override-to-default="handleSaveOverrideToDefault"
         @update-variable-description="handleUpdateVariableDescription"
+        @save-binding-edit="handleSaveBindingEdit"
+        @start-reanchor-binding="handleStartReanchorBinding"
+        @toggle-fragment-decoupled="handleToggleFragmentDecoupled"
+        @toggle-binding-excluded="handleToggleBindingExcluded"
         @locate-binding="handleLocateBinding"
-        @rebind-stale="rebindTargetBindingId = $event"
+        @rebind-stale="pendingReanchorMeta = null; rebindTargetBindingId = $event"
         @delete-binding="handleDeleteBinding"
         @copy-rendered="handleCopyRendered"
         @export-word="handleExportWord"

@@ -8,6 +8,7 @@ import {
   Eye,
   FileCode2,
   GitBranch,
+  Globe,
   Image as ImageIcon,
   Images,
   Layers,
@@ -16,6 +17,7 @@ import {
   Table2,
   Tag,
   Trash2,
+  Unlink,
   X,
 } from 'lucide-vue-next';
 import { api, formatError } from '../services/tauri';
@@ -73,6 +75,7 @@ const emit = defineEmits<{
   }): void;
   (e: 'cancel-rebind'): void;
   (e: 'select-binding', bindingId: number): void;
+  (e: 'toggle-fragment-decoupled', decoupled: boolean): void;
   (e: 'manage-tags', nodeId: number): void;
   (e: 'parallel-images-changed', payload: { nodeId: number; count: number }): void;
   (e: 'notify', payload: { text: string; kind: 'success' | 'error' | 'info' }): void;
@@ -780,6 +783,30 @@ defineExpose({ scrollToSegment, clearImageCaches });
               <ImageIcon class="h-3 w-3" />
               组合图标注 ({{ shapeSegments.length }})
             </span>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium transition-colors"
+              :class="
+                fragment.globalDecoupled
+                  ? 'bg-orange-100 text-orange-800 ring-1 ring-orange-200 hover:bg-orange-200/80'
+                  : 'bg-teal-50 text-teal-700 ring-1 ring-teal-200/70 hover:bg-teal-100'
+              "
+              :title="
+                fragment.globalDecoupled
+                  ? '当前片段已整体解耦全文变量，点击恢复与全文变量的联动'
+                  : '当前片段参与全文内变量联动，点击可单独解耦本片段'
+              "
+              @click="emit('toggle-fragment-decoupled', !fragment.globalDecoupled)"
+            >
+              <Unlink v-if="fragment.globalDecoupled" class="h-3 w-3 shrink-0" />
+              <Globe v-else class="h-3 w-3 shrink-0" />
+              <template v-if="fragment.globalDecoupled">
+                已解耦全文{{ fragment.globalPotentialCount > 0 ? `（屏蔽 ${fragment.globalPotentialCount} 处）` : '' }}
+              </template>
+              <template v-else>
+                全文联动{{ fragment.globalAffectedCount > 0 ? `（${fragment.globalAffectedCount} 处）` : '' }}
+              </template>
+            </button>
             <span
               v-if="!fragment.rtfMeta.editable"
               class="inline-flex items-center gap-1 rounded bg-amber-100 px-2 py-0.5 font-medium text-amber-800"
@@ -797,7 +824,7 @@ defineExpose({ scrollToSegment, clearImageCaches });
         class="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900"
       >
         <span class="min-w-0 flex-1 font-medium">
-          正在重新定位失效绑定：请在下方「标变量视图」中用鼠标划选新的目标文字以完成重绑。
+          正在重新划选精准锚点位置：请在下方「标变量视图」中用鼠标划选目标文字以完成定位。
         </span>
         <button
           type="button"
@@ -1059,13 +1086,13 @@ defineExpose({ scrollToSegment, clearImageCaches });
                 class="rounded-lg border p-2 text-left transition-colors"
                 :class="
                   bindForm.mode === 'global_text'
-                    ? 'border-blue-500 bg-blue-50 text-blue-900'
+                    ? 'border-teal-500 bg-teal-50 text-teal-900'
                     : 'border-slate-200 text-slate-600 hover:bg-slate-50'
                 "
                 @click="bindForm.mode = 'global_text'"
               >
-                <div class="font-semibold">片段内同名替换</div>
-                <div class="mt-0.5 text-[10px] opacity-80">适合型号/电压等重复出现的参数</div>
+                <div class="font-semibold">全文内同名替换</div>
+                <div class="mt-0.5 text-[10px] opacity-80">全库所有未解耦片段同步生效，支持单章解耦</div>
               </button>
             </div>
           </div>

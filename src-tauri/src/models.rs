@@ -56,6 +56,12 @@ pub struct NodeSummary {
     pub has_fragment: bool,
     pub parallel_image_count: i64,
     pub binding_count: i64,
+    pub local_binding_count: i64,
+    pub global_binding_count: i64,
+    pub global_affected_count: i64,
+    pub global_potential_count: i64,
+    pub global_decoupled: bool,
+    pub decoupled_global_binding_count: i64,
     pub stale_binding_count: i64,
     pub plain_preview: String,
     pub created_at: String,
@@ -103,6 +109,10 @@ pub struct FragmentDetail {
     pub rtf_meta: RtfMeta,
     pub segments: Vec<RtfSegmentDto>,
     pub bindings: Vec<VariableBindingDto>,
+    pub global_decoupled: bool,
+    pub global_affected_count: i64,
+    pub global_potential_count: i64,
+    pub decoupled_global_binding_count: i64,
     pub updated_at: String,
 }
 
@@ -215,7 +225,11 @@ impl BindingScope {
 #[serde(rename_all = "camelCase")]
 pub struct VariableBindingDto {
     pub id: i64,
-    pub fragment_id: i64,
+    pub fragment_id: Option<i64>,
+    pub excluded_in_fragment: bool,
+    pub match_count_in_fragment: usize,
+    pub global_affected_fragments: i64,
+    pub global_affected_occurrences: i64,
     pub variable_id: i64,
     pub variable_key: String,
     pub variable_label: String,
@@ -433,6 +447,32 @@ pub struct CreateBindingInput {
 pub struct CreateBindingResult {
     pub binding: VariableBindingDto,
     pub match_count: i32,
+    pub global_affected_fragments: i64,
+    pub global_affected_occurrences: i64,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateBindingInput {
+    pub binding_id: i64,
+    pub variable_id: Option<i64>,
+    pub mode: Option<BindingMode>,
+    pub source_text: Option<String>,
+    pub scope: Option<BindingScope>,
+    pub fragment_id: Option<i64>,
+    pub segment_id: Option<i64>,
+    pub char_start: Option<usize>,
+    pub char_end: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateBindingResult {
+    pub binding: VariableBindingDto,
+    pub match_count: i32,
+    pub global_affected_fragments: i64,
+    pub global_affected_occurrences: i64,
     pub warnings: Vec<String>,
 }
 

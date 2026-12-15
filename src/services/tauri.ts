@@ -20,6 +20,8 @@ import type {
   PresetDto,
   QuickOpenWordResult,
   RenderPreviewResult,
+  UpdateBindingInput,
+  UpdateBindingResult,
   UpdateNodeInput,
   UpsertVariableInput,
   VariableBindingDto,
@@ -216,7 +218,13 @@ export const api = {
   deleteVariable: (id: number) => invoke<void>('delete_variable', { id }),
   createBinding: (input: CreateBindingInput) =>
     invoke<CreateBindingResult>('create_binding', { input }),
+  updateBinding: (input: UpdateBindingInput) =>
+    invoke<UpdateBindingResult>('update_binding', { input }),
   deleteBinding: (bindingId: number) => invoke<void>('delete_binding', { bindingId }),
+  setFragmentGlobalDecoupled: (nodeId: number, decoupled: boolean) =>
+    invoke<FragmentDetail>('set_fragment_global_decoupled', { nodeId, decoupled }),
+  setFragmentBindingExcluded: (fragmentId: number, bindingId: number, excluded: boolean) =>
+    invoke<void>('set_fragment_binding_excluded', { fragmentId, bindingId, excluded }),
   rebindStaleBinding: (
     bindingId: number,
     segmentId: number,

@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS fragments(
     preview_html TEXT NULL,
     rtf_meta_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    global_decoupled INTEGER NOT NULL DEFAULT 0 CHECK(global_decoupled IN (0, 1))
 );
 CREATE TABLE IF NOT EXISTS preview_assets(
     content_hash TEXT PRIMARY KEY,
@@ -58,13 +59,15 @@ CREATE TABLE IF NOT EXISTS variable_defs(
 );
 CREATE TABLE IF NOT EXISTS variable_bindings(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    fragment_id INTEGER NOT NULL REFERENCES fragments(id) ON DELETE CASCADE,
+    fragment_id INTEGER NULL REFERENCES fragments(id) ON DELETE CASCADE,
     variable_id INTEGER NOT NULL REFERENCES variable_defs(id) ON DELETE CASCADE,
     mode TEXT NOT NULL CHECK(mode IN ('global_text','exact_occurrence')),
     source_text TEXT NOT NULL,
     scope TEXT NOT NULL CHECK(scope IN ('all','body_only','shape_only')),
     locator_json TEXT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    CHECK((mode = 'global_text' AND fragment_id IS NULL) OR
+          (mode = 'exact_occurrence' AND fragment_id IS NOT NULL))
 );
 CREATE TABLE IF NOT EXISTS presets(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -79,7 +82,7 @@ CREATE TABLE IF NOT EXISTS preset_values(
     value TEXT NOT NULL,
     PRIMARY KEY(preset_id, variable_id)
 );
-"#, storage::RTF_BLOBS_SCHEMA, parallel_images::PARALLEL_IMAGES_SCHEMA];
+"#, storage::RTF_BLOBS_SCHEMA, parallel_images::PARALLEL_IMAGES_SCHEMA, fragments::GLOBAL_BINDINGS_SCHEMA];
 
 pub struct Database {
     conn: Option<Connection>,
@@ -128,6 +131,7 @@ impl Database {
         parallel_images::migrate_parallel_images(&conn)?;
         storage::migrate_storage(&conn)?;
         fragments::refresh_non_editable_metadata(&conn)?;
+        fragments::migrate_global_bindings(&conn)?;
         Ok(Self { conn: Some(conn), path: path.to_owned() })
     }
 

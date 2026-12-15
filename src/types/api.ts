@@ -28,6 +28,12 @@ export interface NodeSummary {
   hasFragment: boolean;
   parallelImageCount: number;
   bindingCount: number;
+  localBindingCount: number;
+  globalBindingCount: number;
+  globalAffectedCount: number;
+  globalPotentialCount: number;
+  globalDecoupled: boolean;
+  decoupledGlobalBindingCount: number;
   staleBindingCount: number;
   plainPreview: string;
   createdAt: string;
@@ -97,7 +103,7 @@ export interface ExactLocatorDto {
 
 export interface VariableBindingDto {
   id: number;
-  fragmentId: number;
+  fragmentId: number | null;
   variableId: number;
   variableKey: string;
   variableLabel: string;
@@ -108,6 +114,10 @@ export interface VariableBindingDto {
   locator: ExactLocatorDto | null;
   stale: boolean;
   staleReason: string | null;
+  excludedInFragment: boolean;
+  matchCountInFragment: number;
+  globalAffectedFragments: number;
+  globalAffectedOccurrences: number;
 }
 
 export interface FragmentDetail {
@@ -121,6 +131,10 @@ export interface FragmentDetail {
   rtfMeta: RtfMeta;
   segments: RtfSegmentDto[];
   bindings: VariableBindingDto[];
+  globalDecoupled: boolean;
+  globalAffectedCount: number;
+  globalPotentialCount: number;
+  decoupledGlobalBindingCount: number;
   updatedAt: string;
 }
 
@@ -231,6 +245,28 @@ export interface CreateBindingInput {
 export interface CreateBindingResult {
   binding: VariableBindingDto;
   matchCount: number;
+  globalAffectedFragments: number;
+  globalAffectedOccurrences: number;
+  warnings: string[];
+}
+
+export interface UpdateBindingInput {
+  bindingId: number;
+  variableId?: number | null;
+  mode?: BindingMode | null;
+  sourceText?: string | null;
+  scope?: BindingScope | null;
+  fragmentId?: number | null;
+  segmentId?: number | null;
+  charStart?: number | null;
+  charEnd?: number | null;
+}
+
+export interface UpdateBindingResult {
+  binding: VariableBindingDto;
+  matchCount: number;
+  globalAffectedFragments: number;
+  globalAffectedOccurrences: number;
   warnings: string[];
 }
 

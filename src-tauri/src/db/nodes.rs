@@ -30,7 +30,7 @@ fn normalize_tags(tags: Vec<String>) -> Vec<String> {
 const NODE_SELECT: &str = "
 SELECT n.id, n.parent_id, n.sort_order, n.title, n.condition_note, n.tags_json,
        f.id IS NOT NULL,
-       (SELECT count(*) FROM variable_bindings b WHERE b.fragment_id = f.id),
+       (SELECT count(*) FROM variable_bindings b WHERE b.fragment_id = f.id AND b.mode = 'exact_occurrence'),
        (SELECT count(*) FROM variable_bindings b WHERE b.fragment_id = f.id
           AND b.mode = 'exact_occurrence'
           AND CASE WHEN json_valid(b.locator_json) THEN
@@ -39,7 +39,26 @@ SELECT n.id, n.parent_id, n.sort_order, n.title, n.condition_note, n.tags_json,
               json_extract(f.rtf_meta_json, '$.editable') IS NOT 1
               ELSE 1 END),
        substr(coalesce(f.plain_text, ''), 1, 160), n.created_at, n.updated_at, n.kind,
-       (SELECT count(*) FROM node_parallel_images p WHERE p.node_id = n.id)
+       (SELECT count(*) FROM node_parallel_images p WHERE p.node_id = n.id),
+       coalesce(f.global_decoupled, 0),
+       CASE WHEN f.global_decoupled = 0 THEN (
+           SELECT count(*) FROM fragment_global_matches m
+           WHERE m.fragment_id = f.id AND m.match_count > 0 AND NOT EXISTS (
+               SELECT 1 FROM fragment_global_exclusions e
+               WHERE e.fragment_id = m.fragment_id AND e.binding_id = m.binding_id
+           )
+       ) ELSE 0 END,
+       CASE WHEN f.global_decoupled = 0 THEN coalesce((
+           SELECT sum(m.match_count) FROM fragment_global_matches m
+           WHERE m.fragment_id = f.id AND NOT EXISTS (
+               SELECT 1 FROM fragment_global_exclusions e
+               WHERE e.fragment_id = m.fragment_id AND e.binding_id = m.binding_id
+           )
+       ), 0) ELSE 0 END,
+       coalesce((SELECT sum(m.match_count) FROM fragment_global_matches m WHERE m.fragment_id = f.id), 0),
+       (SELECT count(*) FROM fragment_global_exclusions e JOIN fragment_global_matches m
+          ON m.fragment_id = e.fragment_id AND m.binding_id = e.binding_id
+        WHERE e.fragment_id = f.id AND m.match_count > 0)
 FROM nodes n LEFT JOIN fragments f ON f.node_id = n.id";
 
 fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeSummary> {
@@ -52,11 +71,16 @@ fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeSummary> {
             std::io::Error::new(std::io::ErrorKind::InvalidData, format!("Unknown node kind {value:?}")).into(),
         )),
     };
+    let local_binding_count: i64 = row.get(7)?;
+    let global_binding_count: i64 = row.get(15)?;
     Ok(NodeSummary {
         id: row.get(0)?, parent_id: row.get(1)?, sort_order: row.get(2)?, title: row.get(3)?,
         condition_note: row.get(4)?, tags: json_column(row, 5)?, has_fragment: row.get(6)?,
         parallel_image_count: row.get(13)?,
-        binding_count: row.get(7)?, stale_binding_count: row.get(8)?, plain_preview: row.get(9)?,
+        binding_count: local_binding_count + global_binding_count, local_binding_count, global_binding_count,
+        global_decoupled: row.get(14)?, global_affected_count: row.get(16)?,
+        global_potential_count: row.get(17)?, decoupled_global_binding_count: row.get(18)?,
+        stale_binding_count: row.get(8)?, plain_preview: row.get(9)?,
         created_at: row.get(10)?, updated_at: row.get(11)?, kind,
     })
 }
@@ -87,8 +111,9 @@ fn order_siblings(conn: &Connection, siblings: &[i64], timestamp: &str) -> rusql
 }
 
 fn list_nodes(conn: &Connection) -> Result<Vec<NodeSummary>> {
-    Ok(collect(conn, &format!("{NODE_SELECT} ORDER BY n.parent_id, n.sort_order, n.id"),
-        [PARSER_VERSION], node_row)?)
+    let mut stmt = conn.prepare_cached(&format!("{NODE_SELECT} ORDER BY n.parent_id, n.sort_order, n.id"))?;
+    let rows = stmt.query_map([PARSER_VERSION], node_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 fn change_node_tags(
@@ -122,9 +147,9 @@ fn duplicate_one(conn: &Connection, source: i64, parent: Option<i64>, timestamp:
     let id = conn.last_insert_rowid();
     let fragments = conn.execute(
         "INSERT INTO fragments(node_id, raw_rtf, content_hash, parser_version, plain_text,
-                               preview_html, rtf_meta_json, created_at, updated_at)
+                               preview_html, rtf_meta_json, created_at, updated_at, global_decoupled)
              SELECT ?2, raw_rtf, content_hash, parser_version, plain_text,
-                    preview_html, rtf_meta_json, ?3, ?3 FROM fragments WHERE node_id = ?1",
+                    preview_html, rtf_meta_json, ?3, ?3, global_decoupled FROM fragments WHERE node_id = ?1",
         params![source, id, timestamp],
     )?;
     if fragments != 0 {
@@ -132,8 +157,21 @@ fn duplicate_one(conn: &Connection, source: i64, parent: Option<i64>, timestamp:
         conn.execute(
             "INSERT INTO variable_bindings(fragment_id, variable_id, mode, source_text, scope, locator_json, created_at)
                 SELECT ?2, variable_id, mode, source_text, scope, locator_json, ?3
-                FROM variable_bindings WHERE fragment_id = (SELECT id FROM fragments WHERE node_id = ?1)",
+                FROM variable_bindings WHERE mode = 'exact_occurrence'
+                  AND fragment_id = (SELECT id FROM fragments WHERE node_id = ?1)",
             params![source, fragment_id, timestamp],
+        )?;
+        conn.execute(
+            "INSERT INTO fragment_global_exclusions(fragment_id, binding_id, created_at)
+                SELECT ?2, binding_id, ?3 FROM fragment_global_exclusions
+                WHERE fragment_id = (SELECT id FROM fragments WHERE node_id = ?1)",
+            params![source, fragment_id, timestamp],
+        )?;
+        conn.execute(
+            "INSERT INTO fragment_global_matches(fragment_id, binding_id, match_count)
+                SELECT ?2, binding_id, match_count FROM fragment_global_matches
+                WHERE fragment_id = (SELECT id FROM fragments WHERE node_id = ?1)",
+            params![source, fragment_id],
         )?;
         conn.execute(
             "INSERT INTO fragment_assets(fragment_id, asset_hash)

@@ -76,7 +76,7 @@ watch([tagFilterExpanded, showNodeTags], ([expanded, show]) => {
 });
 
 const searchQuery = ref('');
-const filterMode = ref<'all' | 'with_fragment' | 'parallel' | 'stale'>('all');
+const filterMode = ref<'all' | 'with_fragment' | 'parallel' | 'global_affected' | 'decoupled' | 'stale'>('all');
 const selectedTags = reactive(new Set<string>());
 const expandedIds = reactive(new Set<number>());
 const selectMode = ref(false);
@@ -192,6 +192,12 @@ const hasActiveFilters = computed(
 const parallelNodesCount = computed(
   () => props.nodes.filter((n) => n.kind === 'parallel').length
 );
+const globalAffectedNodesCount = computed(
+  () => props.nodes.filter((n) => n.hasFragment && !n.globalDecoupled && n.globalAffectedCount > 0).length
+);
+const decoupledNodesCount = computed(
+  () => props.nodes.filter((n) => n.hasFragment && (n.globalDecoupled || n.decoupledGlobalBindingCount > 0)).length
+);
 
 const childrenCountById = computed(() => {
   const counts = new Map<number, number>();
@@ -227,6 +233,8 @@ function matchesFilter(node: TreeNode, q: string, effectiveTags: ReadonlySet<str
     filterMode.value === 'all' ||
     (filterMode.value === 'with_fragment' && node.hasFragment) ||
     (filterMode.value === 'parallel' && node.kind === 'parallel') ||
+    (filterMode.value === 'global_affected' && node.hasFragment && !node.globalDecoupled && node.globalAffectedCount > 0) ||
+    (filterMode.value === 'decoupled' && node.hasFragment && (node.globalDecoupled || node.decoupledGlobalBindingCount > 0)) ||
     (filterMode.value === 'stale' && node.staleBindingCount > 0);
   if (!passesMode) return false;
   if (selectedTags.size > 0) {
@@ -909,6 +917,22 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
           @click="filterMode = 'parallel'"
         >
           并行{{ parallelNodesCount > 0 ? ` (${parallelNodesCount})` : '' }}
+        </button>
+        <button
+          type="button"
+          class="rounded px-2 py-0.5 transition-colors"
+          :class="filterMode === 'global_affected' ? 'bg-teal-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'"
+          @click="filterMode = 'global_affected'"
+        >
+          全局影响{{ globalAffectedNodesCount > 0 ? ` (${globalAffectedNodesCount})` : '' }}
+        </button>
+        <button
+          type="button"
+          class="rounded px-2 py-0.5 transition-colors"
+          :class="filterMode === 'decoupled' ? 'bg-orange-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'"
+          @click="filterMode = 'decoupled'"
+        >
+          已解耦{{ decoupledNodesCount > 0 ? ` (${decoupledNodesCount})` : '' }}
         </button>
         <button
           type="button"

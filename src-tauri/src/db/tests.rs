@@ -415,7 +415,7 @@ fn manual_assembly_preview_aggregates_ordered_chapters_and_reports_binding_issue
         }).unwrap();
     }
     db.save_fragment(parallel.id, br"{\rtf1 EXACT MODEL updated}", None, vec![], vec![]).unwrap();
-    assembly_global_binding(&db, normal_fragment.id, conflict.id, "MODEL", BindingScope::BodyOnly);
+    assembly_global_binding(&db, normal_fragment.id, conflict.id, "MODEL MODEL", BindingScope::BodyOnly);
     let result = preview();
     assert!(!result.ok);
     assert_eq!((result.conflict_chapter_count, result.unresolved_chapter_count), (1, 1));
@@ -477,7 +477,7 @@ fn manual_assembly_render_checks_binding_errors_and_prepares_ordered_rtf_chunks(
     assert_eq!(crate::rtf::parse(body_rtf).plain_text(), "replacement unchanged text");
 
     let conflict = assembly_variable(&db, "conflict", "Conflict", "A");
-    assembly_global_binding(&db, body_fragment.id, conflict.id, "A100", BindingScope::BodyOnly);
+    assembly_global_binding(&db, body_fragment.id, conflict.id, "100", BindingScope::BodyOnly);
     for allow in [false, true] {
         let error = render(allow).unwrap_err();
         assert_eq!(error.code, "BINDING_CONFLICT");
@@ -499,12 +499,16 @@ fn opening_and_restoring_refreshes_recoverable_fragment_metadata() {
     let raw = br"{\rtf1 A\'00100}";
     let capture = db.save_fragment(node.id, raw, None, vec![], vec![]).unwrap();
     let fragment = capture.fragment;
+    let variable = variable(&db);
+    let binding = db.create_binding(global_input(fragment.id, variable.id, "A100")).unwrap();
+    assert_eq!(binding.match_count, 1);
     let malformed_raw = br"{\rtf1 missing root close";
     db.save_fragment(malformed.id, malformed_raw, None, vec![], vec![]).unwrap();
     db.connection().unwrap().execute(
         "UPDATE fragments SET rtf_meta_json = ?1, plain_text = 'old text', parser_version = 0",
         [r#"{"editable":false}"#],
     ).unwrap();
+    db.connection().unwrap().execute("DELETE FROM fragment_global_matches", []).unwrap();
     db.export_backup_zip(&backup).unwrap();
     drop(db);
 
@@ -524,6 +528,7 @@ fn opening_and_restoring_refreshes_recoverable_fragment_metadata() {
         assert_eq!(db.raw_fragment(node.id).unwrap(), raw);
         assert_eq!(hash, fragment.content_hash);
         assert_eq!(updated_at, fragment.updated_at);
+        assert_eq!(chapter_by_id(&db.list_nodes().unwrap(), node.id).global_affected_count, 1);
         let broken_version: i64 = conn.query_row(
             "SELECT parser_version FROM fragments WHERE node_id = ?1",
             [malformed.id],
@@ -661,6 +666,269 @@ fn overwrites_deletions_and_explicit_compaction_reclaim_disk_space() {
     assert_eq!(info().reclaimable_bytes_len, 0);
     assert_eq!(blob_count(&db), 0);
     assert!(!conn.prepare("SELECT 1 FROM preview_assets").unwrap().exists([]).unwrap());
+}
+
+fn save_test_fragment(db: &Database, node_id: i64, raw: &[u8]) -> FragmentDetail {
+    db.save_fragment(node_id, raw, None, vec![], vec![]).unwrap().fragment
+}
+
+fn global_input(fragment_id: i64, variable_id: i64, source: &str) -> CreateBindingInput {
+    CreateBindingInput {
+        fragment_id, variable_id, mode: BindingMode::GlobalText, source_text: source.into(),
+        scope: BindingScope::BodyOnly, segment_id: None, char_start: None, char_end: None,
+    }
+}
+
+fn binding_update(binding_id: i64) -> UpdateBindingInput {
+    UpdateBindingInput {
+        binding_id, variable_id: None, mode: None, source_text: None, scope: None,
+        fragment_id: None, segment_id: None, char_start: None, char_end: None,
+    }
+}
+
+#[test]
+fn global_rule_applies_to_current_and_future_fragments_after_deleting_its_origin() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let origin = create(&db, None, "Origin").id;
+    let other = create(&db, None, "Other").id;
+    let future = create(&db, None, "Future").id;
+    let variable = variable(&db);
+    let first = save_test_fragment(&db, origin, br"{\rtf1 MODEL}");
+    save_test_fragment(&db, other, br"{\rtf1 MODEL MODEL}");
+    let created = db.create_binding(global_input(first.id, variable.id, "MODEL")).unwrap();
+    assert_eq!(created.binding.fragment_id, None);
+    assert_eq!((created.match_count, created.global_affected_fragments, created.global_affected_occurrences), (1, 2, 3));
+    let rows = db.list_nodes().unwrap();
+    let row = chapter_by_id(&rows, other);
+    assert_eq!((row.binding_count, row.local_binding_count, row.global_binding_count), (1, 0, 1));
+    assert_eq!((row.global_affected_count, row.global_potential_count, row.decoupled_global_binding_count), (2, 2, 0));
+    assert!(!row.global_decoupled);
+    assert_eq!(db.render_fragment(other, None, None, false).unwrap().preview.segment_previews[0].rendered_text,
+        "default default");
+
+    db.delete_fragment(origin).unwrap();
+    let detail = save_test_fragment(&db, future, br"{\rtf1 future MODEL}");
+    assert_eq!(detail.bindings[0].id, created.binding.id);
+    assert_eq!(detail.bindings[0].global_affected_occurrences, 3);
+    db.delete_variable(variable.id).unwrap();
+    assert!(db.get_fragment(other).unwrap().unwrap().bindings.is_empty());
+    assert_eq!(chapter_by_id(&db.list_nodes().unwrap(), future).global_potential_count, 0);
+}
+
+#[test]
+fn fragment_decouple_and_exclusions_control_all_render_paths_and_survive_copy_and_recapture() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let origin = create(&db, None, "Origin").id;
+    let target = create(&db, None, "Target").id;
+    let variable = variable(&db);
+    let first = save_test_fragment(&db, origin, br"{\rtf1 MODEL NAME}");
+    let second = save_test_fragment(&db, target, br"{\rtf1 MODEL MODEL NAME LOCAL}");
+    let model = db.create_binding(global_input(first.id, variable.id, "MODEL")).unwrap().binding.id;
+    let name = db.create_binding(global_input(first.id, variable.id, "NAME")).unwrap().binding.id;
+    let local = db.create_binding(CreateBindingInput {
+        mode: BindingMode::ExactOccurrence, segment_id: Some(0), char_start: Some(17),
+        char_end: Some(22), ..global_input(second.id, variable.id, "LOCAL")
+    }).unwrap().binding.id;
+    assert_eq!(db.set_fragment_binding_excluded(second.id, local, true).unwrap_err().code, "INVALID_INPUT");
+
+    db.set_fragment_binding_excluded(second.id, model, true).unwrap();
+    let render = || db.render_fragment(target, None, None, true).unwrap();
+    assert_eq!(render().preview.segment_previews[0].rendered_text, "MODEL MODEL default default");
+    let (rtf, _) = render().into_copy(false).unwrap();
+    assert_eq!(crate::rtf::parse(&rtf).plain_text(), "MODEL MODEL default default");
+    let detail = db.get_fragment(target).unwrap().unwrap();
+    let excluded = detail.bindings.iter().find(|binding| binding.id == model).unwrap();
+    assert!(excluded.excluded_in_fragment);
+    assert_eq!((excluded.match_count_in_fragment, excluded.global_affected_fragments,
+        excluded.global_affected_occurrences), (2, 1, 1));
+    assert_eq!((detail.global_affected_count, detail.global_potential_count, detail.decoupled_global_binding_count),
+        (1, 3, 1));
+    assert!(db.locate_variable_matches(target, None, Some(model)).unwrap().is_empty());
+    assert_eq!(db.locate_variable_matches(target, None, Some(name)).unwrap().len(), 1);
+    assert_eq!(db.preview_manual_assembly(&[target], None, None).unwrap().total_replaced_count, 2);
+    assert_eq!(db.render_manual_assembly(&[target], None, None, false).unwrap().total_replaced_count, 2);
+
+    let set_decoupled = |decoupled| db.set_fragment_global_decoupled(target, decoupled, |_, _| {
+        std::sync::Arc::new(Vec::new())
+    }).unwrap();
+    let detail = set_decoupled(true);
+    assert!(detail.global_decoupled);
+    assert_eq!((detail.bindings.len(), detail.global_affected_count, detail.global_potential_count), (3, 0, 3));
+    assert_eq!(db.locate_variable_matches(target, None, None).unwrap()[0].binding_id, local);
+    assert_eq!(render().preview.segment_previews[0].rendered_text, "MODEL MODEL NAME default");
+    assert_eq!(db.preview_manual_assembly(&[target], None, None).unwrap().total_replaced_count, 1);
+    assert_eq!(db.render_manual_assembly(&[target], None, None, false).unwrap().total_replaced_count, 1);
+    let detail = save_test_fragment(&db, target, br"{\rtf1 MODEL MODEL MODEL NAME LOCAL}");
+    assert!(detail.global_decoupled);
+    assert_eq!((detail.global_potential_count, detail.decoupled_global_binding_count), (4, 1));
+
+    let rows = db.duplicate_node(target, false).unwrap();
+    let clone = rows.iter().find(|row| row.id != target && row.title == "Target").unwrap();
+    for row in [clone, chapter_by_id(&rows, target)] {
+        assert!(row.global_decoupled);
+        assert_eq!((row.binding_count, row.local_binding_count, row.global_binding_count), (1, 1, 0));
+        assert_eq!((row.global_affected_count, row.global_potential_count, row.decoupled_global_binding_count),
+            (0, 4, 1));
+    }
+    let copy = db.get_fragment(clone.id).unwrap().unwrap();
+    assert_eq!(copy.bindings.iter().filter(|binding| binding.excluded_in_fragment).count(), 1);
+    assert!(copy.bindings.iter().any(|binding| binding.id == model));
+    let reused = db.create_binding(global_input(second.id, variable.id, "MODEL")).unwrap();
+    assert_eq!(reused.binding.id, model);
+    assert!(!reused.binding.excluded_in_fragment);
+    assert_eq!(reused.warnings.len(), 2);
+    assert_eq!(reused.global_affected_occurrences, 1);
+    let recoupled = set_decoupled(false);
+    assert_eq!((recoupled.global_affected_count, recoupled.decoupled_global_binding_count), (4, 0));
+    db.set_fragment_binding_excluded(copy.id, model, false).unwrap();
+    assert_eq!(chapter_by_id(&db.list_nodes().unwrap(), clone.id).decoupled_global_binding_count, 0);
+}
+
+#[test]
+fn update_binding_changes_rule_mode_scope_variable_and_anchor_transactionally() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let first = create(&db, None, "First").id;
+    let second = create(&db, None, "Second").id;
+    let original = variable(&db);
+    let alternate = assembly_variable(&db, "alt", "Alternate", "A");
+    let one = save_test_fragment(&db, first, br"{\rtf1 MODEL NAME}");
+    let two = save_test_fragment(&db, second, br"{\rtf1 MODEL NAME NAME}");
+    let exact = db.create_binding(CreateBindingInput {
+        mode: BindingMode::ExactOccurrence, segment_id: Some(0), char_start: Some(0),
+        char_end: Some(5), ..global_input(one.id, original.id, "MODEL")
+    }).unwrap().binding.id;
+    let anchored = db.update_binding(UpdateBindingInput {
+        segment_id: Some(0), char_start: Some(6), char_end: Some(10), ..binding_update(exact)
+    }).unwrap();
+    assert_eq!(anchored.binding.source_text, "NAME");
+    assert_eq!((anchored.match_count, anchored.global_affected_occurrences), (1, 1));
+    assert_eq!(db.locate_variable_matches(first, None, Some(exact)).unwrap()[0].char_start, 6);
+    assert_eq!(db.update_binding(UpdateBindingInput {
+        scope: Some(BindingScope::ShapeOnly), ..binding_update(exact)
+    }).unwrap_err().code, "INVALID_INPUT");
+
+    let promoted = db.update_binding(UpdateBindingInput {
+        mode: Some(BindingMode::GlobalText), variable_id: Some(alternate.id), source_text: Some("MODEL".into()),
+        scope: Some(BindingScope::All), ..binding_update(exact)
+    }).unwrap();
+    assert_eq!(promoted.binding.fragment_id, None);
+    assert!(promoted.binding.locator.is_none());
+    assert_eq!(promoted.binding.variable_id, alternate.id);
+    assert_eq!((promoted.match_count, promoted.global_affected_fragments, promoted.global_affected_occurrences),
+        (1, 2, 2));
+
+    let other = db.create_binding(global_input(one.id, original.id, "NAME")).unwrap().binding.id;
+    assert_eq!(db.create_binding(global_input(two.id, alternate.id, "NAME")).unwrap_err().code, "INVALID_INPUT");
+    assert_eq!(db.update_binding(UpdateBindingInput {
+        source_text: Some("NAME".into()), scope: Some(BindingScope::BodyOnly), ..binding_update(exact)
+    }).unwrap_err().code, "INVALID_INPUT");
+    assert_eq!(db.update_binding(UpdateBindingInput {
+        source_text: Some(String::new()), ..binding_update(exact)
+    }).unwrap_err().code, "INVALID_INPUT");
+    let changed = db.update_binding(UpdateBindingInput {
+        source_text: Some("NAME".into()), fragment_id: Some(two.id), ..binding_update(exact)
+    }).unwrap();
+    assert_eq!((changed.match_count, changed.global_affected_fragments, changed.global_affected_occurrences), (2, 2, 3));
+    assert!(db.update_binding(UpdateBindingInput {
+        mode: Some(BindingMode::ExactOccurrence), fragment_id: Some(two.id), ..binding_update(exact)
+    }).unwrap_err().message.contains("0 处或多处"));
+    db.set_fragment_binding_excluded(one.id, exact, true).unwrap();
+    let demoted = db.update_binding(UpdateBindingInput {
+        mode: Some(BindingMode::ExactOccurrence), fragment_id: Some(one.id), ..binding_update(exact)
+    }).unwrap();
+    assert_eq!(demoted.binding.fragment_id, Some(one.id));
+    assert_eq!(demoted.binding.source_text, "NAME");
+    assert_eq!(demoted.match_count, 1);
+    let second_detail = db.get_fragment(second).unwrap().unwrap();
+    assert_eq!(second_detail.bindings.iter().map(|binding| binding.id).collect::<Vec<_>>(), [other]);
+    let rows = db.list_nodes().unwrap();
+    assert_eq!(chapter_by_id(&rows, first).decoupled_global_binding_count, 0);
+    let moved = db.update_binding(UpdateBindingInput {
+        fragment_id: Some(two.id), segment_id: Some(0), char_start: Some(11), char_end: Some(15),
+        ..binding_update(exact)
+    }).unwrap();
+    assert_eq!(moved.binding.fragment_id, Some(two.id));
+    assert_eq!(db.locate_variable_matches(second, None, Some(exact)).unwrap()[0].char_start, 11);
+}
+
+#[test]
+fn legacy_global_bindings_migrate_through_open_import_and_export() {
+    let dir = TestDir::new();
+    let legacy_path = dir.path().join("legacy.db");
+    let legacy_zip = dir.path().join("legacy.zip");
+    let exported_zip = dir.path().join("exported.zip");
+    {
+        let conn = open_connection(&legacy_path).unwrap();
+        let legacy_schema = SCHEMA[0]
+            .replace(",\n    global_decoupled INTEGER NOT NULL DEFAULT 0 CHECK(global_decoupled IN (0, 1))", "")
+            .replace("fragment_id INTEGER NULL REFERENCES fragments", "fragment_id INTEGER NOT NULL REFERENCES fragments")
+            .replace(",\n    CHECK((mode = 'global_text' AND fragment_id IS NULL) OR\n          (mode = 'exact_occurrence' AND fragment_id IS NOT NULL))", "");
+        conn.execute_batch(&legacy_schema).unwrap();
+        conn.execute_batch(
+            "INSERT INTO nodes(id, title, created_at, updated_at) VALUES
+                (1, 'Original', 'created', 'updated'), (2, 'Duplicate', 'created', 'updated'),
+                (3, 'Conflict', 'created', 'updated'), (4, 'Unbound', 'created', 'updated');
+             INSERT INTO variable_defs(id, key, label, default_value, created_at, updated_at) VALUES
+                (1, 'model', 'Model', 'default', 'created', 'updated'),
+                (2, 'alternate', 'Alternate', 'different', 'created', 'updated');",
+        ).unwrap();
+        for (id, raw) in [
+            (1, br"{\rtf1 MODEL}".as_slice()),
+            (2, br"{\rtf1 MODEL}".as_slice()),
+            (3, br"{\rtf1 MODEL MODEL}".as_slice()),
+            (4, br"{\rtf1 MODEL}".as_slice()),
+        ] {
+            conn.execute(
+                "INSERT INTO fragments(id, node_id, raw_rtf, content_hash, parser_version, plain_text,
+                    rtf_meta_json, created_at, updated_at)
+                 VALUES (?1, ?1, ?2, ?3, 0, 'obsolete', '{\"editable\":false}', 'created', 'updated')",
+                params![id, raw, hex::encode(Sha256::digest(raw))],
+            ).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO variable_bindings(id, fragment_id, variable_id, mode, source_text, scope, created_at) VALUES
+                (10, 1, 1, 'global_text', 'MODEL', 'body_only', 'created'),
+                (11, 2, 1, 'global_text', 'MODEL', 'body_only', 'created'),
+                (12, 3, 2, 'global_text', 'MODEL', 'body_only', 'created');",
+        ).unwrap();
+    }
+    zip_fixture(&legacy_path, &legacy_zip);
+
+    let check = |db: &Database| {
+        assert_eq!(pragma(db, "user_version"), 2);
+        let rows = db.list_nodes().unwrap();
+        for id in [1, 2, 4] {
+            let row = chapter_by_id(&rows, id);
+            assert_eq!((row.local_binding_count, row.global_binding_count, row.global_affected_count), (0, 1, 1));
+            let detail = db.get_fragment(id).unwrap().unwrap();
+            assert_eq!(detail.bindings[0].id, 10);
+            assert_eq!(detail.bindings[0].fragment_id, None);
+            assert_eq!(detail.bindings[0].global_affected_fragments, 3);
+        }
+        let conflicted = chapter_by_id(&rows, 3);
+        assert_eq!((conflicted.local_binding_count, conflicted.global_binding_count,
+            conflicted.global_potential_count, conflicted.decoupled_global_binding_count), (2, 0, 2, 1));
+        let detail = db.get_fragment(3).unwrap().unwrap();
+        assert_eq!(detail.bindings.len(), 3);
+        assert!(detail.bindings[0].excluded_in_fragment);
+        assert_eq!(detail.bindings[1].id, 12);
+        assert!(detail.bindings[1..].iter().all(|binding| !binding.stale && binding.variable_id == 2));
+        let rendered = db.render_fragment(3, None, None, false).unwrap().preview;
+        assert!(rendered.ok);
+        assert_eq!(rendered.segment_previews[0].rendered_text, "different different");
+    };
+    let opened = Database::open(&legacy_path).unwrap();
+    check(&opened);
+    let mut restored = Database::open(&dir.path().join("restored.db")).unwrap();
+    restored.import_backup_zip(&legacy_zip).unwrap();
+    check(&restored);
+    restored.export_backup_zip(&exported_zip).unwrap();
+    let mut round_trip = Database::open(&dir.path().join("round_trip.db")).unwrap();
+    round_trip.import_backup_zip(&exported_zip).unwrap();
+    check(&round_trip);
 }
 
 fn zip_fixture(database: &Path, target: &Path) {

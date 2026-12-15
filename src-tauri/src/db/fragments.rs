@@ -15,13 +15,224 @@ struct Fragment {
     parser_version: i64,
     preview_html: Option<String>,
     updated_at: String,
+    global_decoupled: bool,
 }
 
 const FRAGMENT_SELECT: &str =
     "SELECT f.id, f.node_id, f.raw_rtf, f.content_hash, f.parser_version,
             CASE WHEN ?2 THEN f.preview_html END,
-            f.updated_at, b.encoding, b.raw_size, b.data
-     FROM fragments f LEFT JOIN rtf_blobs b ON b.content_hash = f.content_hash";
+            f.updated_at, b.encoding, b.raw_size, b.data,";
+
+pub(super) const GLOBAL_BINDINGS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS fragment_global_exclusions(
+    fragment_id INTEGER NOT NULL REFERENCES fragments(id) ON DELETE CASCADE,
+    binding_id INTEGER NOT NULL REFERENCES variable_bindings(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(fragment_id, binding_id)
+);
+CREATE TABLE IF NOT EXISTS fragment_global_matches(
+    fragment_id INTEGER NOT NULL REFERENCES fragments(id) ON DELETE CASCADE,
+    binding_id INTEGER NOT NULL REFERENCES variable_bindings(id) ON DELETE CASCADE,
+    match_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(fragment_id, binding_id)
+);
+CREATE INDEX IF NOT EXISTS idx_fragment_global_matches_binding
+    ON fragment_global_matches(binding_id);
+CREATE INDEX IF NOT EXISTS idx_fragment_global_exclusions_binding
+    ON fragment_global_exclusions(binding_id);
+";
+
+fn has_decoupled_column(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.prepare("SELECT 1 FROM pragma_table_info('fragments') WHERE name = 'global_decoupled'")?.exists([])
+}
+
+fn has_match_table(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'fragment_global_matches'")?.exists([])
+}
+
+pub(super) fn migrate_global_bindings(conn: &Connection) -> Result<()> {
+    // SQLite only allows changing foreign_keys outside a transaction.
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let migrated = (|| -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        if !has_decoupled_column(&tx)? {
+            tx.execute_batch(
+                "ALTER TABLE fragments ADD COLUMN global_decoupled INTEGER NOT NULL DEFAULT 0
+                 CHECK(global_decoupled IN (0, 1))",
+            )?;
+        }
+        let had_matches = has_match_table(&tx)?;
+        tx.execute_batch(GLOBAL_BINDINGS_SCHEMA)?;
+        let required_fragment: bool = tx.query_row(
+            r#"SELECT "notnull" FROM pragma_table_info('variable_bindings') WHERE name = 'fragment_id'"#,
+            [], |row| row.get(0),
+        )?;
+        let rebuild = required_fragment || tx.prepare(
+            "SELECT 1 FROM variable_bindings WHERE mode = 'global_text' AND fragment_id IS NOT NULL",
+        )?.exists([])?;
+        if rebuild {
+            check_foreign_keys(&tx)?;
+            tx.execute("DELETE FROM fragment_global_matches", [])?;
+            rebuild_legacy_bindings(&tx)?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_variable_bindings_fragment ON variable_bindings(fragment_id);
+             CREATE INDEX IF NOT EXISTS idx_variable_bindings_mode ON variable_bindings(mode, source_text, scope);",
+        )?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version < 2 || rebuild || !had_matches {
+            tx.execute("DELETE FROM fragment_global_matches", [])?;
+            let ids = collect(&tx,
+                "SELECT f.id FROM fragments f WHERE json_extract(f.rtf_meta_json, '$.editable') = 1
+                 AND EXISTS (SELECT 1 FROM variable_bindings b
+                             WHERE b.mode = 'global_text' AND instr(f.plain_text, b.source_text) > 0)",
+                [], |row| row.get::<_, i64>(0),
+            )?;
+            for id in ids {
+                let fragment = fragment_by_id(&tx, id)?;
+                refresh_fragment_matches(&tx, id, &rtf::parse(&fragment.raw))?;
+            }
+            tx.pragma_update(None, "user_version", 2)?;
+        }
+        // Check before committing so a bad legacy reference cannot leave a partial migration.
+        check_foreign_keys(&tx)?;
+        tx.commit()?;
+        Ok(())
+    })();
+    conn.pragma_update(None, "foreign_keys", true)?;
+    migrated?;
+    check_foreign_keys(conn)
+}
+
+fn check_foreign_keys(conn: &Connection) -> Result<()> {
+    if conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err(AppError::new("DATABASE_ERROR", "Invalid references in the database"));
+    }
+    Ok(())
+}
+
+fn rebuild_legacy_bindings(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE variable_bindings_new(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fragment_id INTEGER NULL REFERENCES fragments(id) ON DELETE CASCADE,
+            variable_id INTEGER NOT NULL REFERENCES variable_defs(id) ON DELETE CASCADE,
+            mode TEXT NOT NULL CHECK(mode IN ('global_text','exact_occurrence')),
+            source_text TEXT NOT NULL,
+            scope TEXT NOT NULL CHECK(scope IN ('all','body_only','shape_only')),
+            locator_json TEXT NULL,
+            created_at TEXT NOT NULL,
+            CHECK((mode = 'global_text' AND fragment_id IS NULL) OR
+                  (mode = 'exact_occurrence' AND fragment_id IS NOT NULL))
+        )",
+    )?;
+    // Keep the original locator JSON for exact bindings, including stale locators.
+    let bindings = collect(conn, &format!("{BINDING_SELECT} ORDER BY b.id"),
+        [], |row| Ok((binding_row(row)?, row.get::<_, String>(10)?, row.get::<_, Option<String>>(8)?)),
+    )?;
+    let previous_sequence: Option<i64> = conn.query_row(
+        "SELECT seq FROM sqlite_sequence WHERE name = 'variable_bindings'", [], |row| row.get(0),
+    ).optional()?;
+    let mut next_id = bindings.last().map_or(0, |(binding, _, _)| binding.id)
+        .max(previous_sequence.unwrap_or_default());
+    let mut global_rules = HashMap::new();
+    let mut insert = conn.prepare(
+        "INSERT INTO variable_bindings_new(id, fragment_id, variable_id, mode, source_text, scope, locator_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+    for (binding, created_at, locator_json) in bindings {
+        if binding.mode == BindingMode::ExactOccurrence {
+            insert.execute(params![binding.id, binding.fragment_id, binding.variable_id, binding.mode.as_str(),
+                binding.source_text, binding.scope.as_str(), locator_json, created_at])?;
+            continue;
+        }
+        let key = (binding.source_text.clone(), binding.scope.as_str());
+        let Some(&(kept_id, kept_variable)) = global_rules.get(&key) else {
+            insert.execute(params![binding.id, Option::<i64>::None, binding.variable_id, binding.mode.as_str(),
+                binding.source_text, binding.scope.as_str(), Option::<String>::None, created_at])?;
+            global_rules.insert(key, (binding.id, binding.variable_id));
+            continue;
+        };
+        conn.execute(
+            "INSERT OR IGNORE INTO fragment_global_exclusions(fragment_id, binding_id, created_at)
+             SELECT fragment_id, ?2, created_at FROM fragment_global_exclusions WHERE binding_id = ?1",
+            params![binding.id, kept_id],
+        )?;
+        conn.execute("DELETE FROM fragment_global_exclusions WHERE binding_id = ?1", [binding.id])?;
+        let Some(fragment_id) = binding.fragment_id.filter(|_| binding.variable_id != kept_variable) else {
+            continue;
+        };
+        set_exclusion(conn, fragment_id, kept_id, true)?;
+        let fragment = fragment_by_id(conn, fragment_id)?;
+        let parsed = rtf::parse(&fragment.raw);
+        if !parsed.meta.editable {
+            continue;
+        }
+        let matches = replacer::global_matches(&parsed, binding.scope, &binding.source_text);
+        for (index, (segment_id, chars)) in matches.into_iter().enumerate() {
+            let locator = replacer::make_locator(&parsed, &fragment.content_hash, binding.scope, segment_id, chars)?;
+            let id = if index == 0 {
+                binding.id
+            } else {
+                next_id = next_id.checked_add(1).ok_or_else(|| AppError::invalid("Binding ID overflow"))?;
+                next_id
+            };
+            insert.execute(params![id, fragment_id, binding.variable_id, BindingMode::ExactOccurrence.as_str(),
+                locator.expected_text, binding.scope.as_str(), serde_json::to_string(&locator)?, created_at])?;
+        }
+    }
+    drop(insert);
+    conn.execute_batch(
+        "DROP TABLE variable_bindings;
+         ALTER TABLE variable_bindings_new RENAME TO variable_bindings;",
+    )?;
+    // Deduplication must not make discarded or previously deleted binding IDs reusable.
+    if conn.execute(
+        "UPDATE sqlite_sequence SET seq = max(seq, ?1) WHERE name = 'variable_bindings'", [next_id],
+    )? == 0 && next_id > 0 {
+        conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('variable_bindings', ?1)", [next_id])?;
+    }
+    Ok(())
+}
+
+fn store_match(conn: &Connection, fragment_id: i64, binding_id: i64, count: usize) -> Result<()> {
+    if count > 0 {
+        conn.prepare_cached(
+            "INSERT INTO fragment_global_matches(fragment_id, binding_id, match_count) VALUES (?1, ?2, ?3)",
+        )?.execute(params![fragment_id, binding_id, count])?;
+    }
+    Ok(())
+}
+
+fn refresh_fragment_matches(conn: &Connection, fragment_id: i64, parsed: &ParsedRtf) -> Result<()> {
+    conn.execute("DELETE FROM fragment_global_matches WHERE fragment_id = ?1", [fragment_id])?;
+    if parsed.meta.editable {
+        let candidates = collect(conn, &format!(
+            "{BINDING_SELECT} WHERE b.mode = 'global_text'
+             AND instr((SELECT plain_text FROM fragments WHERE id = ?1), b.source_text) > 0"
+        ), [fragment_id], binding_row)?;
+        for binding in candidates {
+            store_match(conn, fragment_id, binding.id, global_match_count(parsed, &binding))?;
+        }
+    }
+    Ok(())
+}
+
+fn refresh_binding_matches(conn: &Connection, binding: &VariableBindingDto) -> Result<()> {
+    conn.execute("DELETE FROM fragment_global_matches WHERE binding_id = ?1", [binding.id])?;
+    let ids = collect(conn,
+        "SELECT id FROM fragments WHERE instr(plain_text, ?1) > 0
+         AND json_extract(rtf_meta_json, '$.editable') = 1",
+        [&binding.source_text], |row| row.get::<_, i64>(0),
+    )?;
+    for id in ids {
+        let fragment = read_fragment(conn, "f.id", id, false)?
+            .ok_or_else(|| AppError::missing("Fragment", id))?;
+        let parsed = rtf::parse(&fragment.raw);
+        store_match(conn, id, binding.id, global_match_count(&parsed, binding))?;
+    }
+    Ok(())
+}
 
 pub(super) fn refresh_non_editable_metadata(conn: &Connection) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
@@ -29,15 +240,21 @@ pub(super) fn refresh_non_editable_metadata(conn: &Connection) -> Result<()> {
         "SELECT id FROM fragments WHERE json_extract(rtf_meta_json, '$.editable') IS NOT 1",
         [], |row| row.get::<_, i64>(0),
     )?;
+    let has_decoupled = has_decoupled_column(&tx)?;
+    let refresh_matches = has_decoupled && has_match_table(&tx)?;
     let mut update = tx.prepare(
         "UPDATE fragments SET rtf_meta_json = ?2, plain_text = ?3, parser_version = ?4 WHERE id = ?1",
     )?;
     for id in ids {
-        let fragment = fragment_by_id(&tx, id)?;
+        let fragment = read_fragment_with_status(&tx, "f.id", id, false, has_decoupled)?
+            .ok_or_else(|| AppError::missing("Fragment", id))?;
         let parsed = rtf::parse(&fragment.raw);
         if parsed.meta.editable {
             update.execute(params![id, serde_json::to_string(&parsed.meta)?,
                 parsed.plain_text(), PARSER_VERSION])?;
+            if refresh_matches {
+                refresh_fragment_matches(&tx, id, &parsed)?;
+            }
         }
     }
     drop(update);
@@ -46,7 +263,18 @@ pub(super) fn refresh_non_editable_metadata(conn: &Connection) -> Result<()> {
 }
 
 fn read_fragment(conn: &Connection, filter: &str, id: i64, include_html: bool) -> Result<Option<Fragment>> {
-    let mut statement = conn.prepare_cached(&format!("{FRAGMENT_SELECT} WHERE {filter} = ?1"))?;
+    read_fragment_with_status(conn, filter, id, include_html, true)
+}
+
+fn read_fragment_with_status(
+    conn: &Connection, filter: &str, id: i64, include_html: bool, has_decoupled: bool,
+) -> Result<Option<Fragment>> {
+    let decoupled = if has_decoupled { "f.global_decoupled" } else { "0" };
+    let mut statement = conn.prepare_cached(&format!(
+        "{FRAGMENT_SELECT} {decoupled}
+         FROM fragments f LEFT JOIN rtf_blobs b ON b.content_hash = f.content_hash
+         WHERE {filter} = ?1"
+    ))?;
     let mut rows = statement.query(params![id, include_html])?;
     rows.next()?.map(fragment_row).transpose()
 }
@@ -65,6 +293,7 @@ fn fragment_row(row: &Row<'_>) -> Result<Fragment> {
     Ok(Fragment {
         id: row.get(0)?, node_id: row.get(1)?, raw, content_hash,
         parser_version: row.get(4)?, preview_html: row.get(5)?, updated_at: row.get(6)?,
+        global_decoupled: row.get(10)?,
     })
 }
 
@@ -83,7 +312,7 @@ fn fragment_by_id(conn: &Connection, id: i64) -> Result<Fragment> {
 }
 
 const BINDING_SELECT: &str = "
-SELECT b.id, b.fragment_id, b.variable_id, v.key, v.label, b.mode, b.source_text, b.scope, b.locator_json, v.description
+SELECT b.id, b.fragment_id, b.variable_id, v.key, v.label, b.mode, b.source_text, b.scope, b.locator_json, v.description, b.created_at
 FROM variable_bindings b JOIN variable_defs v ON v.id = b.variable_id";
 
 fn binding_row(row: &Row<'_>) -> rusqlite::Result<VariableBindingDto> {
@@ -110,6 +339,8 @@ fn binding_row(row: &Row<'_>) -> rusqlite::Result<VariableBindingDto> {
         variable_key: row.get(3)?, variable_label: row.get(4)?,
         variable_description: row.get(9)?, mode,
         source_text: row.get(6)?, scope, locator, stale: false, stale_reason: None,
+        excluded_in_fragment: false, match_count_in_fragment: 0,
+        global_affected_fragments: 0, global_affected_occurrences: 0,
     })
 }
 
@@ -118,9 +349,113 @@ fn binding_by_id(conn: &Connection, binding_id: i64) -> Result<VariableBindingDt
         "Binding", binding_id)
 }
 
-fn bindings(conn: &Connection, fragment_id: i64) -> Result<Vec<VariableBindingDto>> {
-    Ok(collect(conn, &format!("{BINDING_SELECT} WHERE b.fragment_id = ?1 ORDER BY b.id"),
-        [fragment_id], binding_row)?)
+fn fragment_binding_candidates(
+    conn: &Connection, fragment: &Fragment, include_inactive: bool,
+) -> Result<Vec<VariableBindingDto>> {
+    Ok(collect(conn, &format!(
+        "{BINDING_SELECT}
+         WHERE (b.mode = 'exact_occurrence' AND b.fragment_id = ?1)
+            OR (b.mode = 'global_text' AND (?2 OR (?3 AND NOT EXISTS (
+                SELECT 1 FROM fragment_global_exclusions e WHERE e.fragment_id = ?1 AND e.binding_id = b.id
+            ))))
+         ORDER BY b.id"
+    ), params![fragment.id, include_inactive, !fragment.global_decoupled], binding_row)?)
+}
+
+fn effective_bindings_for_render(
+    conn: &Connection, fragment: &Fragment, parsed: &ParsedRtf,
+) -> Result<Vec<VariableBindingDto>> {
+    let mut bindings = fragment_binding_candidates(conn, fragment, false)?;
+    bindings.retain(|binding| binding.mode == BindingMode::ExactOccurrence ||
+        global_match_count(parsed, binding) > 0);
+    Ok(bindings)
+}
+
+fn global_match_count(parsed: &ParsedRtf, binding: &VariableBindingDto) -> usize {
+    if parsed.meta.editable {
+        replacer::global_matches(parsed, binding.scope, &binding.source_text).len()
+    } else {
+        0
+    }
+}
+
+fn describe_binding(
+    conn: &Connection, binding: &mut VariableBindingDto, fragment_id: Option<i64>,
+) -> Result<()> {
+    if binding.mode == BindingMode::ExactOccurrence {
+        let count = i64::from(!binding.stale);
+        binding.match_count_in_fragment = count as usize;
+        binding.global_affected_fragments = count;
+        binding.global_affected_occurrences = count;
+        return Ok(());
+    }
+    let (fragments, occurrences) = conn.prepare_cached(
+        "SELECT count(*), coalesce(sum(m.match_count), 0)
+         FROM fragment_global_matches m JOIN fragments f ON f.id = m.fragment_id
+         WHERE m.binding_id = ?1 AND m.match_count > 0 AND f.global_decoupled = 0
+           AND NOT EXISTS (
+               SELECT 1 FROM fragment_global_exclusions e
+               WHERE e.fragment_id = m.fragment_id AND e.binding_id = m.binding_id
+           )",
+    )?.query_row([binding.id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    binding.global_affected_fragments = fragments;
+    binding.global_affected_occurrences = occurrences;
+    if let Some(fragment_id) = fragment_id {
+        binding.excluded_in_fragment = conn.prepare_cached(
+            "SELECT 1 FROM fragment_global_exclusions WHERE fragment_id = ?1 AND binding_id = ?2",
+        )?.exists(params![fragment_id, binding.id])?;
+    }
+    Ok(())
+}
+
+fn duplicate_global_rule(
+    conn: &Connection, source: &str, scope: BindingScope, except_id: Option<i64>,
+) -> Result<Option<(i64, i64)>> {
+    Ok(conn.query_row(
+        "SELECT id, variable_id FROM variable_bindings WHERE mode = 'global_text'
+         AND source_text = ?1 AND scope = ?2 AND (?3 IS NULL OR id != ?3) ORDER BY id LIMIT 1",
+        params![source, scope.as_str(), except_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?)
+}
+
+fn set_exclusion(conn: &Connection, fragment_id: i64, binding_id: i64, excluded: bool) -> Result<()> {
+    if excluded {
+        conn.execute(
+            "INSERT OR IGNORE INTO fragment_global_exclusions(fragment_id, binding_id, created_at) VALUES (?1, ?2, ?3)",
+            params![fragment_id, binding_id, now()],
+        )?;
+    } else {
+        conn.execute(
+            "DELETE FROM fragment_global_exclusions WHERE fragment_id = ?1 AND binding_id = ?2",
+            params![fragment_id, binding_id],
+        )?;
+    }
+    Ok(())
+}
+
+fn binding_result(
+    conn: &Connection, mut binding: VariableBindingDto,
+    context: Option<(&Fragment, &ParsedRtf)>, mut warnings: Vec<String>,
+) -> Result<UpdateBindingResult> {
+    if let Some((fragment, parsed)) = context {
+        mark_stale(&mut binding, parsed, &fragment.content_hash);
+        if binding.mode == BindingMode::GlobalText {
+            binding.match_count_in_fragment = global_match_count(parsed, &binding);
+            if binding.match_count_in_fragment == 0 {
+                warnings.push("Source text does not occur in the binding scope".into());
+            }
+            if fragment.global_decoupled {
+                warnings.push("当前片段已解除与全文内变量规则的关联".into());
+            }
+        }
+    }
+    describe_binding(conn, &mut binding, context.map(|(fragment, _)| fragment.id))?;
+    let match_count = i32::try_from(binding.match_count_in_fragment)
+        .map_err(|_| AppError::invalid("Too many matches"))?;
+    Ok(UpdateBindingResult {
+        match_count, global_affected_fragments: binding.global_affected_fragments,
+        global_affected_occurrences: binding.global_affected_occurrences, binding, warnings,
+    })
 }
 
 fn mark_stale(binding: &mut VariableBindingDto, parsed: &ParsedRtf, hash: &str) {
@@ -134,9 +469,29 @@ fn detail(
     get_or_extract: impl FnOnce(&str, &[u8]) -> Arc<Vec<ExtractedPicture>>,
 ) -> Result<FragmentDetail> {
     let parsed = rtf::parse(&fragment.raw);
-    let mut bindings = bindings(conn, fragment.id)?;
-    for binding in &mut bindings {
-        mark_stale(binding, &parsed, &fragment.content_hash);
+    let mut bindings = Vec::new();
+    let mut global_affected_count = 0;
+    let mut global_potential_count = 0;
+    let mut decoupled_global_binding_count = 0;
+    for mut binding in fragment_binding_candidates(conn, &fragment, true)? {
+        if binding.mode == BindingMode::GlobalText {
+            binding.match_count_in_fragment = global_match_count(&parsed, &binding);
+            if binding.match_count_in_fragment == 0 {
+                continue;
+            }
+        }
+        mark_stale(&mut binding, &parsed, &fragment.content_hash);
+        describe_binding(conn, &mut binding, Some(fragment.id))?;
+        if binding.mode == BindingMode::GlobalText {
+            let matches = binding.match_count_in_fragment as i64;
+            global_potential_count += matches;
+            if binding.excluded_in_fragment {
+                decoupled_global_binding_count += 1;
+            } else if !fragment.global_decoupled {
+                global_affected_count += matches;
+            }
+        }
+        bindings.push(binding);
     }
     let preview_html = if let Some(html) = &fragment.preview_html {
         let mut assets = collect(conn,
@@ -165,6 +520,8 @@ fn detail(
         parser_version: fragment.parser_version, rtf_bytes_len: fragment.raw.len(),
         plain_text: parsed.plain_text(), preview_html, segments: parsed.segments.iter().map(|s| s.dto()).collect(),
         rtf_meta: parsed.meta, bindings, updated_at: fragment.updated_at,
+        global_decoupled: fragment.global_decoupled, global_affected_count, global_potential_count,
+        decoupled_global_binding_count,
     })
 }
 
@@ -290,6 +647,7 @@ impl Database {
                 serde_json::to_string(&parsed.meta)?, timestamp],
             |row| row.get(0),
         )?;
+        refresh_fragment_matches(&tx, fragment_id, &parsed)?;
         tx.execute("DELETE FROM fragment_assets WHERE fragment_id = ?1", [fragment_id])?;
         tx.execute("UPDATE nodes SET updated_at = ?2 WHERE id = ?1", params![node_id, timestamp])?;
         if let Some(preview) = preview {
@@ -353,12 +711,13 @@ impl Database {
         let conn = self.connection()?;
         let fragment = required_fragment(conn, node_id)?;
         let parsed = rtf::parse(&fragment.raw);
-        let bindings = bindings(conn, fragment.id)?;
-        let mut values: VariableValues = collect(conn,
-            "SELECT DISTINCT CAST(v.id AS TEXT), v.default_value FROM variable_defs v
-             JOIN variable_bindings b ON v.id = b.variable_id WHERE b.fragment_id = ?1",
-             [fragment.id], |row| Ok((row.get(0)?, row.get(1)?)),
-        )?.into_iter().collect();
+        let bindings = effective_bindings_for_render(conn, &fragment, &parsed)?;
+        let mut values = VariableValues::new();
+        let mut default_value = conn.prepare_cached("SELECT default_value FROM variable_defs WHERE id = ?1")?;
+        for variable_id in bindings.iter().map(|binding| binding.variable_id).collect::<HashSet<_>>() {
+            let value = default_value.query_row([variable_id], |row| row.get(0))?;
+            values.insert(variable_id.to_string(), value);
+        }
         if let Some(id) = preset_id {
             values.extend(super::library::preset(conn, id)?.values);
         }
@@ -388,7 +747,7 @@ impl Database {
                 continue;
             };
             let parsed = rtf::parse(&fragment.raw);
-            let bindings = bindings(conn, fragment.id)?;
+            let bindings = effective_bindings_for_render(conn, &fragment, &parsed)?;
             let preview = replacer::render(
                 &fragment.raw, &parsed, &fragment.content_hash, &bindings, &values, false,
             ).preview;
@@ -454,7 +813,7 @@ impl Database {
                 continue;
             };
             let parsed = rtf::parse(&fragment.raw);
-            let bindings = bindings(conn, fragment.id)?;
+            let bindings = effective_bindings_for_render(conn, &fragment, &parsed)?;
             let rendered = replacer::render(
                 &fragment.raw, &parsed, &fragment.content_hash, &bindings, &values, true,
             );
@@ -480,13 +839,24 @@ impl Database {
         if input.source_text.is_empty() {
             return Err(AppError::invalid("Source text cannot be empty"));
         }
-        let tx = self.connection()?.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(self.connection()?, rusqlite::TransactionBehavior::Immediate)?;
         let fragment = fragment_by_id(&tx, input.fragment_id)?;
         super::library::ensure_variable(&tx, input.variable_id)?;
         let parsed = rtf::parse(&fragment.raw);
-        replacer::ensure_editable(&parsed)?;
-        let (locator, match_count) = match input.mode {
-            BindingMode::GlobalText => (None, replacer::global_matches(&parsed, input.scope, &input.source_text).len()),
+        let mut warnings = Vec::new();
+        let mut existing_id = None;
+        let (fragment_id, locator) = match input.mode {
+            BindingMode::GlobalText => {
+                if let Some((id, variable_id)) = duplicate_global_rule(&tx, &input.source_text, input.scope, None)? {
+                    if variable_id != input.variable_id {
+                        return Err(AppError::invalid("相同源文本和范围的全文内规则已绑定到其他变量"));
+                    }
+                    set_exclusion(&tx, fragment.id, id, false)?;
+                    existing_id = Some(id);
+                    warnings.push("已存在相同的全文内变量规则，已直接复用".into());
+                }
+                (None, None)
+            }
             BindingMode::ExactOccurrence => {
                 let (Some(segment), Some(start), Some(end)) = (input.segment_id, input.char_start, input.char_end)
                     else { return Err(AppError::invalid("Exact occurrence requires segmentId, charStart and charEnd")) };
@@ -494,24 +864,135 @@ impl Database {
                 if locator.expected_text != input.source_text {
                     return Err(AppError::invalid("Selected characters differ from sourceText"));
                 }
-                (Some(serde_json::to_string(&locator)?), 1)
+                (Some(fragment.id), Some(serde_json::to_string(&locator)?))
             }
         };
-        let match_count = i32::try_from(match_count).map_err(|_| AppError::invalid("Too many matches"))?;
-        tx.execute(
-            "INSERT INTO variable_bindings(fragment_id, variable_id, mode, source_text, scope, locator_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![input.fragment_id, input.variable_id, input.mode.as_str(), input.source_text,
-                input.scope.as_str(), locator, now()],
-        )?;
-        let binding = binding_by_id(&tx, tx.last_insert_rowid())?;
-        let warnings = if match_count == 0 {
-            vec!["Source text does not occur in the binding scope".into()]
+        let binding = if let Some(id) = existing_id {
+            binding_by_id(&tx, id)?
         } else {
-            Vec::new()
+            tx.execute(
+                "INSERT INTO variable_bindings(fragment_id, variable_id, mode, source_text, scope, locator_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![fragment_id, input.variable_id, input.mode.as_str(), input.source_text,
+                    input.scope.as_str(), locator, now()],
+            )?;
+            let binding = binding_by_id(&tx, tx.last_insert_rowid())?;
+            if input.mode == BindingMode::GlobalText {
+                refresh_binding_matches(&tx, &binding)?;
+            }
+            binding
         };
+        let result = binding_result(&tx, binding, Some((&fragment, &parsed)), warnings)?;
         tx.commit()?;
-        Ok(CreateBindingResult { binding, match_count, warnings })
+        Ok(CreateBindingResult {
+            binding: result.binding, match_count: result.match_count, warnings: result.warnings,
+            global_affected_fragments: result.global_affected_fragments,
+            global_affected_occurrences: result.global_affected_occurrences,
+        })
+    }
+
+    pub fn update_binding(&self, input: UpdateBindingInput) -> Result<UpdateBindingResult> {
+        let tx = rusqlite::Transaction::new_unchecked(self.connection()?, rusqlite::TransactionBehavior::Immediate)?;
+        let mut binding = binding_by_id(&tx, input.binding_id)?;
+        let previous_mode = binding.mode;
+        let previous_fragment_id = binding.fragment_id;
+        let previous_scope = binding.scope;
+        let mut source_text = input.source_text.as_deref().unwrap_or(&binding.source_text).to_owned();
+        if source_text.is_empty() {
+            return Err(AppError::invalid("Source text cannot be empty"));
+        }
+        binding.mode = input.mode.unwrap_or(binding.mode);
+        binding.scope = input.scope.unwrap_or(binding.scope);
+        binding.variable_id = input.variable_id.unwrap_or(binding.variable_id);
+        super::library::ensure_variable(&tx, binding.variable_id)?;
+        let context_id = input.fragment_id.or(previous_fragment_id);
+        let fragment = context_id.map(|id| fragment_by_id(&tx, id)).transpose()?;
+        let parsed = fragment.as_ref().map(|fragment| rtf::parse(&fragment.raw));
+        let context = fragment.as_ref().zip(parsed.as_ref());
+        let locator_json = match binding.mode {
+            BindingMode::GlobalText => {
+                if duplicate_global_rule(&tx, &source_text, binding.scope, Some(binding.id))?.is_some() {
+                    return Err(AppError::invalid("相同源文本和范围的全文内规则已存在"));
+                }
+                binding.fragment_id = None;
+                None
+            }
+            BindingMode::ExactOccurrence => {
+                let (fragment, parsed) = context.ok_or_else(|| AppError::invalid("Exact occurrence requires fragmentId"))?;
+                binding.fragment_id = Some(fragment.id);
+                let selection = match (input.segment_id, input.char_start, input.char_end) {
+                    (Some(segment), Some(start), Some(end)) => Some((segment, start..end)),
+                    (None, None, None) if previous_mode == BindingMode::GlobalText => {
+                        let matches = replacer::global_matches(parsed, binding.scope, &source_text);
+                        match matches.as_slice() {
+                            [(segment, chars)] if parsed.meta.editable => Some((*segment, chars.clone())),
+                            _ => return Err(AppError::invalid(
+                                "该全文变量在当前片段有 0 处或多处匹配，请在片段中划选精准锚点位置",
+                            )),
+                        }
+                    }
+                    (None, None, None) if previous_fragment_id == binding.fragment_id => None,
+                    _ => return Err(AppError::invalid("Re-anchoring requires segmentId, charStart and charEnd")),
+                };
+                if let Some((segment, chars)) = selection {
+                    let locator = replacer::make_locator(parsed, &fragment.content_hash, binding.scope, segment, chars)?;
+                    source_text = locator.expected_text.clone();
+                    Some(serde_json::to_string(&locator)?)
+                } else {
+                    if previous_scope != binding.scope {
+                        if let Some(reason) = replacer::stale_reason(parsed, &fragment.content_hash, &binding) {
+                            return Err(AppError::invalid(reason));
+                        }
+                    }
+                    source_text.clone_from(&binding.source_text);
+                    // Keep the stored locator verbatim when the anchor is unchanged.
+                    tx.query_row("SELECT locator_json FROM variable_bindings WHERE id = ?1",
+                        [binding.id], |row| row.get(0))?
+                }
+            }
+        };
+        tx.execute(
+            "UPDATE variable_bindings SET fragment_id = ?2, variable_id = ?3, mode = ?4,
+                source_text = ?5, scope = ?6, locator_json = ?7 WHERE id = ?1",
+            params![binding.id, binding.fragment_id, binding.variable_id, binding.mode.as_str(),
+                source_text, binding.scope.as_str(), locator_json],
+        )?;
+        let binding = binding_by_id(&tx, binding.id)?;
+        if binding.mode == BindingMode::GlobalText {
+            refresh_binding_matches(&tx, &binding)?;
+        } else if previous_mode == BindingMode::GlobalText {
+            tx.execute("DELETE FROM fragment_global_matches WHERE binding_id = ?1", [binding.id])?;
+            tx.execute("DELETE FROM fragment_global_exclusions WHERE binding_id = ?1", [binding.id])?;
+        }
+        let result = binding_result(&tx, binding, context, Vec::new())?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn set_fragment_global_decoupled(
+        &self, node_id: i64, decoupled: bool,
+        get_or_extract: impl FnOnce(&str, &[u8]) -> Arc<Vec<ExtractedPicture>>,
+    ) -> Result<FragmentDetail> {
+        let tx = self.connection()?.unchecked_transaction()?;
+        changed(tx.execute(
+            "UPDATE fragments SET global_decoupled = ?2 WHERE node_id = ?1",
+            params![node_id, decoupled],
+        )?, "Fragment for node", node_id)?;
+        let result = detail(&tx, required_fragment(&tx, node_id)?, get_or_extract)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn set_fragment_binding_excluded(&self, fragment_id: i64, binding_id: i64, excluded: bool) -> Result<()> {
+        let tx = self.connection()?.unchecked_transaction()?;
+        require_row(tx.query_row("SELECT 1 FROM fragments WHERE id = ?1", [fragment_id], |_| Ok(())),
+            "Fragment", fragment_id)?;
+        if binding_by_id(&tx, binding_id)?.mode != BindingMode::GlobalText {
+            return Err(AppError::invalid("Only global text bindings can be excluded"));
+        }
+        set_exclusion(&tx, fragment_id, binding_id, excluded)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn delete_binding(&self, id: i64) -> Result<()> {
@@ -523,7 +1004,10 @@ impl Database {
     ) -> Result<VariableBindingDto> {
         let tx = self.connection()?.unchecked_transaction()?;
         let binding = binding_by_id(&tx, id)?;
-        let fragment = fragment_by_id(&tx, binding.fragment_id)?;
+        let fragment_id = binding.fragment_id.ok_or_else(|| {
+            AppError::invalid("Only stale exact occurrence bindings can be rebound")
+        })?;
+        let fragment = fragment_by_id(&tx, fragment_id)?;
         let parsed = rtf::parse(&fragment.raw);
         if replacer::stale_reason(&parsed, &fragment.content_hash, &binding).is_none() {
             return Err(AppError::invalid("Only stale exact occurrence bindings can be rebound"));
@@ -533,7 +1017,9 @@ impl Database {
             "UPDATE variable_bindings SET source_text = ?2, locator_json = ?3 WHERE id = ?1",
             params![id, locator.expected_text, serde_json::to_string(&locator)?],
         )?;
-        let binding = binding_by_id(&tx, id)?;
+        let mut binding = binding_by_id(&tx, id)?;
+        mark_stale(&mut binding, &parsed, &fragment.content_hash);
+        describe_binding(&tx, &mut binding, Some(fragment.id))?;
         tx.commit()?;
         Ok(binding)
     }
@@ -544,7 +1030,7 @@ impl Database {
         let conn = self.connection()?;
         let fragment = required_fragment(conn, node_id)?;
         let parsed = rtf::parse(&fragment.raw);
-        Ok(bindings(conn, fragment.id)?.iter()
+        Ok(effective_bindings_for_render(conn, &fragment, &parsed)?.iter()
             .filter(|binding| variable_id.is_none_or(|id| binding.variable_id == id) &&
                 binding_id.is_none_or(|id| binding.id == id))
             .flat_map(|binding| replacer::highlights(&parsed, &fragment.content_hash, binding))

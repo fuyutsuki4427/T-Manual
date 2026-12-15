@@ -474,6 +474,27 @@ pub fn create_binding(state: State<'_, AppState>, input: CreateBindingInput) -> 
 }
 
 #[tauri::command]
+pub fn update_binding(state: State<'_, AppState>, input: UpdateBindingInput) -> Result<UpdateBindingResult> {
+    state.database()?.update_binding(input)
+}
+
+#[tauri::command]
+pub fn set_fragment_global_decoupled(
+    state: State<'_, AppState>, node_id: i64, decoupled: bool,
+) -> Result<FragmentDetail> {
+    state.database()?.set_fragment_global_decoupled(node_id, decoupled, |hash, raw| {
+        state.fragment_pictures(hash, raw)
+    })
+}
+
+#[tauri::command]
+pub fn set_fragment_binding_excluded(
+    state: State<'_, AppState>, fragment_id: i64, binding_id: i64, excluded: bool,
+) -> Result<()> {
+    state.database()?.set_fragment_binding_excluded(fragment_id, binding_id, excluded)
+}
+
+#[tauri::command]
 pub fn delete_binding(state: State<'_, AppState>, binding_id: i64) -> Result<()> {
     state.database()?.delete_binding(binding_id)
 }

@@ -4,22 +4,34 @@ import {
   AlertOctagon,
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronRight,
   ClipboardCopy,
   Crosshair,
   ExternalLink,
   FileDown,
+  Globe,
+  Info,
+  Link2,
   ListPlus,
   Loader2,
+  Pencil,
   RefreshCw,
   Save,
   SlidersHorizontal,
   StickyNote,
   Trash2,
+  Unlink,
+  X,
 } from 'lucide-vue-next';
 import type {
+  BindingMode,
+  BindingScope,
   FragmentDetail,
   PresetDto,
   RenderPreviewResult,
+  UpdateBindingInput,
+  UpsertVariableInput,
   VariableBindingDto,
   VariableDefDto,
 } from '../types/api';
@@ -42,14 +54,28 @@ const emit = defineEmits<{
   (e: 'open-preset-manager'): void;
   (e: 'update-override', variableId: number, value: string): void;
   (e: 'save-override-to-preset', variableId: number, value: string): void;
+  (e: 'save-override-to-default', variableId: number, value: string): void;
   (e: 'update-variable-description', payload: {
     variableId: number;
     description: string;
     done?: (ok: boolean) => void;
   }): void;
+  (e: 'save-binding-edit', payload: {
+    bindingId: number;
+    variableUpdate: UpsertVariableInput | null;
+    bindingUpdate: UpdateBindingInput | null;
+    done?: (ok: boolean) => void;
+  }): void;
+  (e: 'start-reanchor-binding', payload: {
+    bindingId: number;
+    variableId?: number;
+    scope?: BindingScope;
+  }): void;
+  (e: 'toggle-fragment-decoupled', decoupled: boolean): void;
+  (e: 'toggle-binding-excluded', payload: { bindingId: number; excluded: boolean }): void;
   (e: 'locate-binding', binding: VariableBindingDto): void;
   (e: 'rebind-stale', bindingId: number): void;
-  (e: 'delete-binding', bindingId: number): void;
+  (e: 'delete-binding', binding: VariableBindingDto): void;
   (e: 'copy-rendered', allowUnresolved: boolean): void;
   (e: 'export-word'): void;
   (e: 'quick-open-word'): void;
@@ -82,6 +108,54 @@ function isOverridden(variableId: number): boolean {
 const hasConflicts = computed(() => (props.renderPreview?.conflicts.length ?? 0) > 0);
 const hasUnresolved = computed(() => (props.renderPreview?.unresolvedBindings.length ?? 0) > 0);
 
+// Collapsible warnings (collapsed by default so formatting-run tips never hijack the panel)
+const warningsExpanded = ref(false);
+const decoupledSectionExpanded = ref(false);
+
+watch(
+  () => props.fragment?.id,
+  () => {
+    warningsExpanded.value = false;
+    decoupledSectionExpanded.value = false;
+    editModalOpen.value = false;
+  }
+);
+
+const parsedWarnings = computed(() => {
+  const raw = props.renderPreview?.warnings ?? [];
+  const formatRuns: string[] = [];
+  const others: string[] = [];
+  const fmtRegex = /^Binding\s+(\d+)\s+spans formatting runs in\s+(.+?)\s+at group depth\s+\d+\./i;
+  for (const w of raw) {
+    const match = w.match(fmtRegex);
+    if (match) {
+      formatRuns.push(`绑定 #${match[1]}（${match[2]}）：跨多段样式，继承首字符格式`);
+    } else if (/spans formatting runs/i.test(w)) {
+      formatRuns.push(w);
+    } else {
+      others.push(w);
+    }
+  }
+  return { total: raw.length, formatRuns, others };
+});
+
+const activeBindings = computed(() => {
+  const frag = props.fragment;
+  if (!frag) return [];
+  return frag.bindings.filter(
+    (b) => b.mode === 'exact_occurrence' || (!frag.globalDecoupled && !b.excludedInFragment)
+  );
+});
+
+const decoupledGlobalBindings = computed(() => {
+  const frag = props.fragment;
+  if (!frag) return [];
+  return frag.bindings.filter(
+    (b) => b.mode === 'global_text' && (frag.globalDecoupled || b.excludedInFragment)
+  );
+});
+
+// Inline variable note drafts
 const noteDrafts = reactive<Record<number, string>>({});
 const dirtyNoteVarIds = reactive(new Set<number>());
 const inFlightNoteVarIds = reactive(new Set<number>());
@@ -154,9 +228,149 @@ function resetVariableDescription(b: VariableBindingDto) {
 
 function modeLabel(b: VariableBindingDto): string {
   if (b.mode === 'exact_occurrence') return '精准锚点';
-  if (b.scope === 'shape_only') return '仅组合图标注';
-  if (b.scope === 'body_only') return '仅正文/表格';
-  return '片段内同名';
+  if (b.scope === 'shape_only') return '全文·仅标注';
+  if (b.scope === 'body_only') return '全文·仅正文';
+  return '全文内';
+}
+
+// Edit Variable & Binding Modal
+const editModalOpen = ref(false);
+const editSaving = ref(false);
+const editingOriginal = ref<VariableBindingDto | null>(null);
+const editForm = reactive({
+  bindingId: 0,
+  variableId: 0,
+  mode: 'global_text' as BindingMode,
+  sourceText: '',
+  scope: 'all' as BindingScope,
+  // Variable definition fields (for currently selected variableId)
+  varKey: '',
+  varLabel: '',
+  varDefault: '',
+  varCategory: '机型参数',
+  varDescription: '',
+});
+
+function loadVarFieldsIntoEditForm(variableId: number) {
+  const v = varMap.value.get(variableId);
+  if (v) {
+    editForm.varKey = v.key;
+    editForm.varLabel = v.label;
+    editForm.varDefault = v.defaultValue;
+    editForm.varCategory = v.category;
+    editForm.varDescription = v.description;
+  } else if (editingOriginal.value && editingOriginal.value.variableId === variableId) {
+    editForm.varKey = editingOriginal.value.variableKey;
+    editForm.varLabel = editingOriginal.value.variableLabel;
+    editForm.varDefault = '';
+    editForm.varCategory = '通用';
+    editForm.varDescription = editingOriginal.value.variableDescription;
+  }
+}
+
+function openEditModal(b: VariableBindingDto) {
+  editingOriginal.value = b;
+  editForm.bindingId = b.id;
+  editForm.variableId = b.variableId;
+  editForm.mode = b.mode;
+  editForm.sourceText = b.sourceText;
+  editForm.scope = b.scope;
+  loadVarFieldsIntoEditForm(b.variableId);
+  editSaving.value = false;
+  editModalOpen.value = true;
+}
+
+function onEditVariableSelectChange(nextVariableId: number) {
+  editForm.variableId = nextVariableId;
+  loadVarFieldsIntoEditForm(nextVariableId);
+}
+
+const editNeedsManualAnchor = computed(() => {
+  const orig = editingOriginal.value;
+  if (!orig) return false;
+  return (
+    orig.mode === 'global_text' &&
+    editForm.mode === 'exact_occurrence' &&
+    orig.matchCountInFragment !== 1
+  );
+});
+
+function triggerReanchorFromModal() {
+  const orig = editingOriginal.value;
+  if (!orig) return;
+  editModalOpen.value = false;
+  emit('start-reanchor-binding', {
+    bindingId: orig.id,
+    variableId: editForm.variableId,
+    scope: editForm.scope,
+  });
+}
+
+function submitEditModal() {
+  const orig = editingOriginal.value;
+  if (!orig || editSaving.value) return;
+  if (!editForm.varKey.trim() || !editForm.varLabel.trim()) return;
+  if (editForm.mode === 'global_text' && !editForm.sourceText) return;
+
+  const currentVar = varMap.value.get(editForm.variableId);
+  const nextVarKey = editForm.varKey.trim();
+  const nextVarLabel = editForm.varLabel.trim();
+  const nextVarCategory = editForm.varCategory.trim() || '通用';
+  const nextVarDescription = editForm.varDescription.trim();
+
+  const variableChanged =
+    !currentVar ||
+    currentVar.key !== nextVarKey ||
+    currentVar.label !== nextVarLabel ||
+    currentVar.defaultValue !== editForm.varDefault ||
+    currentVar.category !== nextVarCategory ||
+    currentVar.description !== nextVarDescription;
+
+  const variableUpdate: UpsertVariableInput | null = variableChanged
+    ? {
+        id: editForm.variableId,
+        key: nextVarKey,
+        label: nextVarLabel,
+        defaultValue: editForm.varDefault,
+        category: nextVarCategory,
+        description: nextVarDescription,
+      }
+    : null;
+
+  const bindingChanged =
+    orig.variableId !== editForm.variableId ||
+    orig.mode !== editForm.mode ||
+    orig.scope !== editForm.scope ||
+    (editForm.mode === 'global_text' && orig.sourceText !== editForm.sourceText);
+
+  const bindingUpdate: UpdateBindingInput | null = bindingChanged
+    ? {
+        bindingId: orig.id,
+        variableId: editForm.variableId,
+        mode: editForm.mode,
+        scope: editForm.scope,
+        sourceText: editForm.mode === 'global_text' ? editForm.sourceText : undefined,
+        fragmentId: props.fragment?.id ?? null,
+      }
+    : null;
+
+  if (!variableUpdate && !bindingUpdate) {
+    editModalOpen.value = false;
+    return;
+  }
+
+  editSaving.value = true;
+  emit('save-binding-edit', {
+    bindingId: orig.id,
+    variableUpdate,
+    bindingUpdate,
+    done: (ok) => {
+      editSaving.value = false;
+      if (ok) {
+        editModalOpen.value = false;
+      }
+    },
+  });
 }
 </script>
 
@@ -198,7 +412,7 @@ function modeLabel(b: VariableBindingDto): string {
     </div>
 
     <!-- Main Variable Bindings List -->
-    <div class="flex-1 overflow-x-hidden overflow-y-auto p-3.5 space-y-3">
+    <div class="flex-1 overflow-x-hidden overflow-y-auto p-3.5 space-y-2.5">
       <div
         v-if="!fragment"
         class="py-16 text-center text-xs text-slate-400"
@@ -207,6 +421,49 @@ function modeLabel(b: VariableBindingDto): string {
       </div>
 
       <template v-else>
+        <!-- Global Coupling Status Bar -->
+        <div
+          v-if="fragment.globalDecoupled"
+          class="flex items-center justify-between gap-2 rounded-lg border border-orange-200 bg-orange-50/90 px-2.5 py-2 text-[11px] text-orange-900"
+        >
+          <div class="flex min-w-0 items-center gap-1.5">
+            <Unlink class="h-3.5 w-3.5 shrink-0 text-orange-600" />
+            <span class="truncate font-medium">
+              已整体解耦全文变量{{ fragment.globalPotentialCount > 0 ? `（屏蔽 ${fragment.globalPotentialCount} 处）` : '' }}
+            </span>
+          </div>
+          <button
+            type="button"
+            class="shrink-0 whitespace-nowrap rounded border border-orange-300 bg-white px-2 py-0.5 text-[11px] font-medium text-orange-800 hover:bg-orange-100"
+            @click="emit('toggle-fragment-decoupled', false)"
+          >
+            恢复联动
+          </button>
+        </div>
+
+        <div
+          v-else-if="fragment.globalAffectedCount > 0 || fragment.decoupledGlobalBindingCount > 0"
+          class="flex items-center justify-between gap-2 rounded-lg border border-teal-200/80 bg-teal-50/60 px-2.5 py-1.5 text-[11px] text-teal-900"
+        >
+          <div class="flex min-w-0 items-center gap-1.5">
+            <Globe class="h-3.5 w-3.5 shrink-0 text-teal-600" />
+            <span class="truncate">
+              全文联动：影响 <strong class="font-semibold">{{ fragment.globalAffectedCount }}</strong> 处
+              <template v-if="fragment.decoupledGlobalBindingCount > 0">
+                · 单条解耦 {{ fragment.decoupledGlobalBindingCount }} 个
+              </template>
+            </span>
+          </div>
+          <button
+            type="button"
+            class="shrink-0 whitespace-nowrap rounded border border-teal-200 bg-white px-2 py-0.5 text-[11px] font-medium text-teal-700 hover:border-orange-300 hover:bg-orange-50 hover:text-orange-700"
+            title="解耦后本片段将不再受任何全文内变量影响"
+            @click="emit('toggle-fragment-decoupled', true)"
+          >
+            本片段解耦
+          </button>
+        </div>
+
         <!-- Conflict Banner -->
         <div
           v-if="hasConflicts"
@@ -243,29 +500,63 @@ function modeLabel(b: VariableBindingDto): string {
           </div>
         </div>
 
-        <!-- Warnings -->
+        <!-- Compact Collapsible Warnings (collapsed by default) -->
         <div
-          v-if="(renderPreview?.warnings.length ?? 0) > 0"
-          class="rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-[11px] text-slate-600 space-y-0.5"
+          v-if="parsedWarnings.total > 0"
+          class="rounded-lg border border-slate-200/90 bg-slate-50/90 text-[11px] text-slate-600"
         >
-          <div class="font-medium text-slate-700">替换提示：</div>
-          <div v-for="(w, idx) in renderPreview!.warnings" :key="idx">• {{ w }}</div>
+          <button
+            type="button"
+            class="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left transition-colors hover:bg-slate-100/80"
+            @click="warningsExpanded = !warningsExpanded"
+          >
+            <span class="flex min-w-0 items-center gap-1.5">
+              <Info class="h-3.5 w-3.5 shrink-0 text-slate-400" />
+              <span class="truncate font-medium text-slate-700">
+                <template v-if="parsedWarnings.others.length > 0 && parsedWarnings.formatRuns.length > 0">
+                  替换提示：{{ parsedWarnings.others.length }} 条注意 + {{ parsedWarnings.formatRuns.length }} 处跨格式
+                </template>
+                <template v-else-if="parsedWarnings.formatRuns.length > 0">
+                  替换提示：{{ parsedWarnings.formatRuns.length }} 处跨格式（默认继承首字符格式）
+                </template>
+                <template v-else>
+                  替换提示（{{ parsedWarnings.others.length }} 条）
+                </template>
+              </span>
+            </span>
+            <span class="inline-flex shrink-0 items-center gap-0.5 text-[10px] text-slate-400">
+              {{ warningsExpanded ? '收起' : '详情' }}
+              <ChevronDown v-if="warningsExpanded" class="h-3 w-3" />
+              <ChevronRight v-else class="h-3 w-3" />
+            </span>
+          </button>
+          <div
+            v-if="warningsExpanded"
+            class="max-h-40 overflow-y-auto border-t border-slate-200/80 px-2.5 py-2 space-y-1 text-[11px] leading-relaxed text-slate-500"
+          >
+            <div v-for="(w, idx) in parsedWarnings.others" :key="`o-${idx}`" class="text-amber-800">
+              • {{ w }}
+            </div>
+            <div v-for="(w, idx) in parsedWarnings.formatRuns" :key="`f-${idx}`">
+              • {{ w }}
+            </div>
+          </div>
         </div>
 
         <!-- Empty Bindings State -->
         <div
-          v-if="fragment.bindings.length === 0"
+          v-if="activeBindings.length === 0 && decoupledGlobalBindings.length === 0"
           class="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 p-5 text-center text-xs text-slate-500"
         >
           <p class="font-medium text-slate-700">当前片段尚未绑定变量</p>
           <p class="mt-1 leading-relaxed text-[11px] text-slate-400">
-            在中间「标变量视图」用鼠标划选型号、电压或组合图标注数字，即可设为变量。
+            在中间「标变量视图」用鼠标划选型号、电压或组合图标注数字，即可设为单处精准锚点或全文内同名变量。
           </p>
         </div>
 
-        <!-- Binding Cards -->
+        <!-- Active Binding Cards -->
         <div
-          v-for="b in fragment.bindings"
+          v-for="b in activeBindings"
           :key="b.id"
           class="rounded-lg border p-3 transition-all"
           :class="
@@ -287,13 +578,20 @@ function modeLabel(b: VariableBindingDto): string {
                   :class="
                     b.mode === 'exact_occurrence'
                       ? 'bg-indigo-100 text-indigo-700'
-                      : 'bg-slate-100 text-slate-600'
+                      : 'bg-teal-100 text-teal-800'
                   "
                 >
                   {{ modeLabel(b) }}
                 </span>
+                <span
+                  v-if="b.mode === 'global_text'"
+                  class="shrink-0 whitespace-nowrap rounded bg-slate-100 px-1 py-0.2 text-[10px] text-slate-500"
+                  :title="`本片段命中 ${b.matchCountInFragment} 处；全文共影响 ${b.globalAffectedFragments} 个章节 ${b.globalAffectedOccurrences} 处`"
+                >
+                  本段{{ b.matchCountInFragment }}处 · 全文{{ b.globalAffectedFragments }}章
+                </span>
               </div>
-              <div class="mt-0.5 truncate font-mono text-[11px] text-slate-400">
+              <div class="mt-0.5 truncate font-mono text-[11px] text-slate-400" :title="b.sourceText">
                 原文: "{{ b.sourceText }}"
               </div>
             </div>
@@ -320,9 +618,26 @@ function modeLabel(b: VariableBindingDto): string {
               </button>
               <button
                 type="button"
+                class="rounded p-1 text-slate-500 hover:bg-blue-50 hover:text-blue-600"
+                title="编辑变量定义与绑定规则"
+                @click="openEditModal(b)"
+              >
+                <Pencil class="h-3.5 w-3.5" />
+              </button>
+              <button
+                v-if="b.mode === 'global_text'"
+                type="button"
+                class="rounded p-1 text-slate-400 hover:bg-orange-50 hover:text-orange-600"
+                title="仅在本片段解耦此全文变量（不影响其他章节）"
+                @click="emit('toggle-binding-excluded', { bindingId: b.id, excluded: true })"
+              >
+                <Unlink class="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
                 class="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                title="删除此绑定"
-                @click="emit('delete-binding', b.id)"
+                :title="b.mode === 'global_text' ? '删除此全文变量规则（全库生效）' : '删除此绑定'"
+                @click="emit('delete-binding', b)"
               >
                 <Trash2 class="h-3.5 w-3.5" />
               </button>
@@ -373,6 +688,79 @@ function modeLabel(b: VariableBindingDto): string {
             >
               <Save class="h-3.5 w-3.5" />
             </button>
+            <button
+              v-else-if="isOverridden(b.variableId) && activePresetId === null"
+              type="button"
+              class="shrink-0 rounded-md border border-emerald-200 bg-emerald-50 p-1.5 text-emerald-700 hover:bg-emerald-100"
+              title="将此修改保存为该变量的默认基础值"
+              @click="emit('save-override-to-default', b.variableId, getEffectiveValue(b.variableId))"
+            >
+              <Save class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <!-- Decoupled Global Bindings Section (collapsible) -->
+        <div
+          v-if="decoupledGlobalBindings.length > 0"
+          class="rounded-lg border border-dashed border-orange-200 bg-orange-50/35"
+        >
+          <button
+            type="button"
+            class="flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-[11px] font-medium text-orange-800 hover:bg-orange-50/70"
+            @click="decoupledSectionExpanded = !decoupledSectionExpanded"
+          >
+            <span class="flex min-w-0 items-center gap-1.5">
+              <Unlink class="h-3.5 w-3.5 shrink-0 text-orange-500" />
+              <span class="truncate">
+                本片段已解耦的全文变量 ({{ decoupledGlobalBindings.length }})
+              </span>
+            </span>
+            <ChevronDown v-if="decoupledSectionExpanded" class="h-3.5 w-3.5 shrink-0 text-orange-400" />
+            <ChevronRight v-else class="h-3.5 w-3.5 shrink-0 text-orange-400" />
+          </button>
+
+          <div
+            v-if="decoupledSectionExpanded"
+            class="border-t border-orange-200/70 p-2 space-y-1.5"
+          >
+            <div
+              v-for="b in decoupledGlobalBindings"
+              :key="b.id"
+              class="flex items-center justify-between gap-2 rounded-md border border-slate-200/80 bg-white/90 px-2.5 py-2 text-[11px]"
+            >
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center gap-1.5">
+                  <span class="truncate font-medium text-slate-700">{{ b.variableLabel }}</span>
+                  <span class="shrink-0 rounded bg-slate-100 px-1 py-0.2 text-[10px] text-slate-500">
+                    命中{{ b.matchCountInFragment }}处
+                  </span>
+                </div>
+                <div class="mt-0.5 truncate font-mono text-[10px] text-slate-400">
+                  原文: "{{ b.sourceText }}"
+                </div>
+              </div>
+              <div class="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  class="rounded p-1 text-slate-400 hover:bg-blue-50 hover:text-blue-600"
+                  title="编辑变量定义与全文规则"
+                  @click="openEditModal(b)"
+                >
+                  <Pencil class="h-3 w-3" />
+                </button>
+                <button
+                  v-if="!fragment.globalDecoupled"
+                  type="button"
+                  class="inline-flex items-center gap-0.5 whitespace-nowrap rounded border border-teal-200 bg-teal-50 px-1.5 py-0.5 text-[10px] font-medium text-teal-700 hover:bg-teal-100"
+                  title="恢复此全文变量在本片段生效"
+                  @click="emit('toggle-binding-excluded', { bindingId: b.id, excluded: false })"
+                >
+                  <Link2 class="h-3 w-3" />
+                  恢复
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </template>
@@ -445,6 +833,200 @@ function modeLabel(b: VariableBindingDto): string {
           <ListPlus class="h-3.5 w-3.5 shrink-0" />
           加入按序复制队列
         </button>
+      </div>
+    </div>
+
+    <!-- Edit Variable & Binding Modal -->
+    <div
+      v-if="editModalOpen && editingOriginal"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4"
+      @click.self="editModalOpen = false"
+    >
+      <div class="w-full max-w-lg rounded-xl bg-white p-5 shadow-2xl ring-1 ring-slate-200">
+        <div class="mb-3 flex items-center justify-between">
+          <h3 class="text-base font-semibold text-slate-900">编辑变量与绑定规则</h3>
+          <button
+            type="button"
+            class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+            @click="editModalOpen = false"
+          >
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+
+        <form class="space-y-4 text-xs" @submit.prevent="submitEditModal">
+          <!-- Binding Rule Section -->
+          <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-3">
+            <div class="font-semibold text-slate-700">绑定规则</div>
+
+            <div>
+              <label class="mb-1 block text-[11px] text-slate-600">关联变量</label>
+              <select
+                :value="editForm.variableId"
+                class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+                @change="onEditVariableSelectChange(Number(($event.target as HTMLSelectElement).value))"
+              >
+                <option v-for="v in variables" :key="v.id" :value="v.id">
+                  [{{ v.category }}] {{ v.label }} ({{ v.key }}) — 默认: {{ v.defaultValue }}
+                </option>
+              </select>
+            </div>
+
+            <div>
+              <label class="mb-1 block text-[11px] text-slate-600">替换模式</label>
+              <div class="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  class="rounded-lg border p-2 text-left transition-colors"
+                  :class="
+                    editForm.mode === 'exact_occurrence'
+                      ? 'border-indigo-500 bg-indigo-50 text-indigo-900'
+                      : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                  "
+                  @click="editForm.mode = 'exact_occurrence'"
+                >
+                  <div class="font-semibold">单处精准锚点</div>
+                  <div class="mt-0.5 text-[10px] opacity-80">仅替换当前片段内指定位置</div>
+                </button>
+                <button
+                  type="button"
+                  class="rounded-lg border p-2 text-left transition-colors"
+                  :class="
+                    editForm.mode === 'global_text'
+                      ? 'border-teal-500 bg-teal-50 text-teal-900'
+                      : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                  "
+                  @click="editForm.mode = 'global_text'"
+                >
+                  <div class="font-semibold">全文内同名替换</div>
+                  <div class="mt-0.5 text-[10px] opacity-80">全库所有未解耦片段同步生效</div>
+                </button>
+              </div>
+            </div>
+
+            <template v-if="editForm.mode === 'global_text'">
+              <div class="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label class="mb-1 block text-[11px] text-slate-600">匹配原文 *</label>
+                  <input
+                    v-model="editForm.sourceText"
+                    type="text"
+                    required
+                    class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs focus:border-blue-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label class="mb-1 block text-[11px] text-slate-600">替换范围</label>
+                  <select
+                    v-model="editForm.scope"
+                    class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+                  >
+                    <option value="all">全部（正文 + 表格 + 组合图标注）</option>
+                    <option value="body_only">仅正文与表格</option>
+                    <option value="shape_only">仅组合图标注框</option>
+                  </select>
+                </div>
+              </div>
+              <p class="text-[11px] text-teal-700">
+                提示：全文内规则修改后将同步更新全库所有未解耦章节。
+              </p>
+            </template>
+
+            <div
+              v-else
+              class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-indigo-200/80 bg-white px-2.5 py-2"
+            >
+              <div class="min-w-0 flex-1">
+                <div class="text-[11px] text-slate-500">
+                  当前锚定原文：<span class="font-mono font-semibold text-slate-800">"{{ editingOriginal.sourceText }}"</span>
+                </div>
+                <div v-if="editNeedsManualAnchor" class="mt-0.5 text-[10px] text-amber-700">
+                  该全文规则在当前片段命中 {{ editingOriginal.matchCountInFragment }} 处，转为精准锚点请先在片段中划选目标位置。
+                </div>
+              </div>
+              <button
+                type="button"
+                class="inline-flex shrink-0 items-center gap-1 rounded border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100"
+                @click="triggerReanchorFromModal"
+              >
+                <Crosshair class="h-3 w-3" />
+                重新划选位置
+              </button>
+            </div>
+          </div>
+
+          <!-- Variable Definition Section -->
+          <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+            <div class="flex items-center justify-between">
+              <span class="font-semibold text-slate-700">变量定义（全局共享）</span>
+              <span class="text-[10px] text-slate-400">修改后同步更新引用此变量的全部绑定</span>
+            </div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <div>
+                <label class="mb-1 block text-[11px] text-slate-600">变量显示名 *</label>
+                <input
+                  v-model="editForm.varLabel"
+                  type="text"
+                  required
+                  class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label class="mb-1 block text-[11px] text-slate-600">变量标识 Key *</label>
+                <input
+                  v-model="editForm.varKey"
+                  type="text"
+                  required
+                  class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label class="mb-1 block text-[11px] text-slate-600">默认基础值</label>
+                <input
+                  v-model="editForm.varDefault"
+                  type="text"
+                  class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label class="mb-1 block text-[11px] text-slate-600">分组</label>
+                <input
+                  v-model="editForm.varCategory"
+                  type="text"
+                  class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+              <div class="col-span-2">
+                <label class="mb-1 block text-[11px] text-slate-600">备注说明（可选）</label>
+                <input
+                  v-model="editForm.varDescription"
+                  type="text"
+                  placeholder="如：动力输出轴最大功率 kW(HP)、参数用途说明"
+                  class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div class="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              class="rounded-md border border-slate-200 px-3.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50"
+              @click="editModalOpen = false"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              class="inline-flex items-center gap-1 rounded-md bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+              :disabled="editSaving || editNeedsManualAnchor"
+            >
+              <Loader2 v-if="editSaving" class="h-3.5 w-3.5 animate-spin" />
+              <Check v-else class="h-3.5 w-3.5" />
+              保存修改
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   </aside>

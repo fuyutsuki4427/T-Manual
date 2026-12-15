@@ -10,11 +10,13 @@ import {
   Folder,
   FolderOpen,
   GitBranch,
+  Globe,
   Pencil,
   Plus,
   Square,
   Tag,
   Trash2,
+  Unlink,
 } from 'lucide-vue-next';
 import type { TreeNode } from '../types/api';
 import { tagBadgeStyle } from '../utils/tags';
@@ -215,6 +217,34 @@ function onOpenAddMenu(e: MouseEvent) {
             {{ parallelChildCount }}并行
           </span>
           <span
+            v-if="node.hasFragment && node.globalDecoupled"
+            class="inline-flex shrink-0 items-center gap-0.5 rounded bg-orange-100 px-1 py-0.2 text-[10px] font-medium text-orange-800 ring-1 ring-orange-200/80"
+            :title="
+              node.globalPotentialCount > 0
+                ? `已整体解耦全文变量（受全局影响 0 处，已屏蔽 ${node.globalPotentialCount} 处全文匹配）`
+                : '已整体解耦全文变量（不参与全文内同名替换）'
+            "
+          >
+            <Unlink class="h-2.5 w-2.5 shrink-0" />
+            已解耦
+          </span>
+          <span
+            v-else-if="node.hasFragment && node.decoupledGlobalBindingCount > 0"
+            class="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-50 px-1 py-0.2 text-[10px] font-medium text-amber-700 ring-1 ring-amber-200/80"
+            :title="`本片段已单独解耦 ${node.decoupledGlobalBindingCount} 个全文变量`"
+          >
+            <Unlink class="h-2.5 w-2.5 shrink-0" />
+            解耦{{ node.decoupledGlobalBindingCount }}
+          </span>
+          <span
+            v-if="node.hasFragment && !node.globalDecoupled && node.globalAffectedCount > 0"
+            class="inline-flex shrink-0 items-center gap-0.5 rounded bg-teal-50 px-1 py-0.2 text-[10px] font-medium text-teal-700 ring-1 ring-teal-200/80"
+            :title="`受全文内变量影响 ${node.globalAffectedCount} 处（涉及 ${node.globalBindingCount} 个全文变量）`"
+          >
+            <Globe class="h-2.5 w-2.5 shrink-0" />
+            全{{ node.globalAffectedCount }}处
+          </span>
+          <span
             v-if="node.staleBindingCount > 0"
             class="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-100 px-1 py-0.2 text-[10px] font-medium text-amber-800"
             :title="`${node.staleBindingCount} 个变量绑定已失效，需重新确认`"
@@ -223,10 +253,11 @@ function onOpenAddMenu(e: MouseEvent) {
             {{ node.staleBindingCount }}
           </span>
           <span
-            v-else-if="node.bindingCount > 0"
+            v-else-if="node.localBindingCount > 0"
             class="shrink-0 rounded bg-blue-100/80 px-1 py-0.2 text-[10px] font-medium text-blue-700"
+            :title="`本片段精准锚点绑定 ${node.localBindingCount} 个`"
           >
-            {{ node.bindingCount }}变
+            {{ node.localBindingCount }}锚
           </span>
         </div>
         <div
