@@ -415,6 +415,81 @@ pub struct CreateNodeInput {
     pub tags: Option<Vec<String>>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TocParseOptions {
+    #[serde(default)]
+    pub strip_numbering: bool,
+    #[serde(default = "default_true")]
+    pub clean_artifacts: bool,
+    #[serde(default = "default_true")]
+    pub infer_hierarchy: bool,
+}
+
+impl Default for TocParseOptions {
+    fn default() -> Self {
+        Self { strip_numbering: false, clean_artifacts: true, infer_hierarchy: true }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TocParsedItemDto {
+    pub line_number: usize,
+    pub raw_line: String,
+    pub title: String,
+    pub title_without_numbering: String,
+    pub numbering: Option<String>,
+    pub page_number: Option<String>,
+    pub depth: i64,
+    pub inferred_by: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TocSkippedLineDto {
+    pub line_number: usize,
+    pub raw_line: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TocParseResult {
+    pub items: Vec<TocParsedItemDto>,
+    pub skipped: Vec<TocSkippedLineDto>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchCreateNodeItemInput {
+    pub title: String,
+    pub depth: i64,
+    pub kind: Option<NodeKind>,
+    pub tags: Option<Vec<String>>,
+    pub condition_note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchCreateNodesInput {
+    pub parent_id: Option<i64>,
+    pub items: Vec<BatchCreateNodeItemInput>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchCreateNodesResult {
+    pub created_node_ids: Vec<i64>,
+    pub created_count: usize,
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateNodeInput {

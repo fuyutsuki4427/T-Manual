@@ -7,6 +7,7 @@ mod html_preview;
 mod models;
 mod preassembly;
 mod rtf;
+mod toc_import;
 mod word_export;
 
 use tauri::Manager;
@@ -23,6 +24,9 @@ pub fn run() {
             commands::compact_database,
             commands::list_nodes,
             commands::create_node,
+            commands::read_clipboard_text,
+            commands::parse_toc_outline,
+            commands::batch_create_nodes,
             commands::update_node,
             commands::rename_node_tag,
             commands::delete_node_tag,

@@ -682,3 +682,51 @@ export interface CommitCaptureResult {
   nodes: NodeSummary[];
   state: ContinuousCaptureStateDto;
 }
+
+export interface TocParseOptions {
+  stripNumbering?: boolean;
+  cleanArtifacts?: boolean;
+  inferHierarchy?: boolean;
+}
+
+export interface TocParsedItemDto {
+  lineNumber: number;
+  rawLine: string;
+  title: string;
+  titleWithoutNumbering: string;
+  numbering: string | null;
+  pageNumber: string | null;
+  depth: number;
+  inferredBy: 'numbering' | 'indent' | 'flat' | string;
+}
+
+export interface TocSkippedLineDto {
+  lineNumber: number;
+  rawLine: string;
+  reason: string;
+}
+
+export interface TocParseResult {
+  items: TocParsedItemDto[];
+  skipped: TocSkippedLineDto[];
+  warnings: string[];
+}
+
+export interface BatchCreateNodeItemInput {
+  title: string;
+  depth: number;
+  kind?: NodeKind;
+  tags?: string[];
+  conditionNote?: string;
+}
+
+export interface BatchCreateNodesInput {
+  parentId: number | null;
+  items: BatchCreateNodeItemInput[];
+}
+
+export interface BatchCreateNodesResult {
+  createdNodeIds: number[];
+  createdCount: number;
+  warnings: string[];
+}

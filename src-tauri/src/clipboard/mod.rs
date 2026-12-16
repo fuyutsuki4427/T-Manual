@@ -132,6 +132,26 @@ mod windows {
         finish(result, unlock(handle))
     }
 
+    pub fn read_plain_text() -> Result<String> {
+        const CF_UNICODETEXT: u32 = 13;
+        with_clipboard(ptr::null_mut(), || {
+            if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } == 0 {
+                return Err(AppError::new("CLIPBOARD_NO_TEXT", "剪贴板中没有可读取的文本内容"));
+            }
+            let bytes = read(CF_UNICODETEXT)?;
+            let wide: Vec<u16> = bytes.chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .take_while(|&unit| unit != 0)
+                .collect();
+            let decoded = String::from_utf16_lossy(&wide);
+            let text = decoded.strip_prefix('\u{FEFF}').unwrap_or(&decoded);
+            if text.trim().is_empty() {
+                return Err(AppError::new("CLIPBOARD_NO_TEXT", "剪贴板文本为空"));
+            }
+            Ok(text.to_owned())
+        })
+    }
+
     pub fn capture() -> Result<ClipboardCapture> {
         let rtf_format = register(RTF_FORMAT)?;
         let html_format = register(HTML_FORMAT);
@@ -204,7 +224,7 @@ mod windows {
 }
 
 #[cfg(windows)]
-pub use windows::{capture, publish};
+pub use windows::{capture, publish, read_plain_text};
 
 #[cfg(not(windows))]
 mod unsupported {
@@ -213,6 +233,10 @@ mod unsupported {
 
     fn unavailable() -> AppError {
         AppError::new("CLIPBOARD_UNAVAILABLE", "The RTF clipboard is available on Windows")
+    }
+
+    pub fn read_plain_text() -> Result<String> {
+        Err(AppError::new("UNSUPPORTED_PLATFORM", "Plain-text clipboard read is only supported on Windows"))
     }
 
     pub fn capture() -> Result<ClipboardCapture> {
@@ -225,4 +249,4 @@ mod unsupported {
 }
 
 #[cfg(not(windows))]
-pub use unsupported::{capture, publish};
+pub use unsupported::{capture, publish, read_plain_text};

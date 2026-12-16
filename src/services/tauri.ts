@@ -4,6 +4,8 @@ import { open, save } from '@tauri-apps/plugin-dialog';
 import type {
   AppInfo,
   BackupResult,
+  BatchCreateNodesInput,
+  BatchCreateNodesResult,
   BatchUpdateCaptureItemsInput,
   CaptureItemPreviewDto,
   CaptureResult,
@@ -35,6 +37,8 @@ import type {
   PresetDto,
   QuickOpenWordResult,
   RenderPreviewResult,
+  TocParseOptions,
+  TocParseResult,
   UpdateBindingInput,
   UpdateBindingResult,
   UpdateCaptureItemInput,
@@ -84,6 +88,8 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
     listNodes: () => invoke<NodeSummary[]>('list_nodes', { target }),
     createNode: (input: CreateNodeInput) =>
       invoke<NodeSummary>('create_node', { target, input }),
+    batchCreateNodes: (input: BatchCreateNodesInput) =>
+      invoke<BatchCreateNodesResult>('batch_create_nodes', { target, input }),
     updateNode: (input: UpdateNodeInput) =>
       invoke<NodeSummary>('update_node', { target, input }),
     moveNode: (input: MoveNodeInput) =>
@@ -484,4 +490,15 @@ export const continuousCaptureApi = {
     listen<ContinuousCaptureStateDto>('continuous-capture://open-workbench', (event) => {
       handler(event.payload);
     }),
+};
+
+export const tocImportApi = {
+  readClipboardText: () => invoke<string>('read_clipboard_text'),
+  parseOutline: (rawText: string, options?: TocParseOptions) =>
+    invoke<TocParseResult>('parse_toc_outline', {
+      rawText,
+      options: options ?? null,
+    }),
+  batchCreateNodes: (target: WorkspaceTarget, input: BatchCreateNodesInput) =>
+    invoke<BatchCreateNodesResult>('batch_create_nodes', { target, input }),
 };

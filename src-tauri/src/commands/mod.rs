@@ -117,6 +117,29 @@ pub fn create_node(state: State<'_, AppState>, target: WorkspaceTarget, input: C
 }
 
 #[tauri::command]
+pub fn read_clipboard_text() -> Result<String> {
+    clipboard::read_plain_text()
+}
+
+#[tauri::command]
+pub fn parse_toc_outline(raw_text: String, options: Option<TocParseOptions>) -> Result<TocParseResult> {
+    Ok(crate::toc_import::parse_toc_outline(&raw_text, options.unwrap_or_default()))
+}
+
+#[tauri::command]
+pub fn batch_create_nodes(
+    state: State<'_, AppState>, target: WorkspaceTarget, input: BatchCreateNodesInput,
+) -> Result<BatchCreateNodesResult> {
+    state.with_db_write(&target, |db| {
+        let result = db.batch_create_nodes(input)?;
+        if matches!(target, WorkspaceTarget::Preassembly { .. }) {
+            db.ensure_preassembly_node_tasks()?;
+        }
+        Ok(result)
+    })
+}
+
+#[tauri::command]
 pub fn update_node(state: State<'_, AppState>, target: WorkspaceTarget, input: UpdateNodeInput) -> Result<NodeSummary> {
     state.with_db_write(&target, |db| db.update_node(input))
 }

@@ -25,6 +25,7 @@ import PreassemblyTaskTree from './components/preassembly/PreassemblyTaskTree.vu
 import PreassemblyNoteCards from './components/preassembly/PreassemblyNoteCards.vue';
 import type {
   AppInfo,
+  BatchCreateNodesResult,
   BindingMode,
   BindingScope,
   CommitCaptureResult,
@@ -51,6 +52,7 @@ import PresetManagerModal from './components/PresetManagerModal.vue';
 import BackupModal from './components/BackupModal.vue';
 import ConfirmModal from './components/ConfirmModal.vue';
 import ContinuousCaptureWorkbench from './components/ContinuousCaptureWorkbench.vue';
+import TocImportModal from './components/TocImportModal.vue';
 
 const props = defineProps<{ workspaceId?: string; suspended?: boolean }>();
 const emit = defineEmits<{ 'open-workspace': [id: string]; 'close-workspace': [] }>();
@@ -92,6 +94,7 @@ const taskTreeRef = ref<InstanceType<typeof PreassemblyTaskTree> | null>(null);
 const presetModalOpen = ref(false);
 const backupModalOpen = ref(false);
 const captureWorkbenchOpen = ref(false);
+const tocImportModalOpen = ref(false);
 const continuousCaptureState = ref<ContinuousCaptureStateDto | null>(null);
 let unlistenCaptureUpdated: UnlistenFn | null = null;
 let unlistenCaptureOpenWorkbench: UnlistenFn | null = null;
@@ -1426,6 +1429,21 @@ async function openCaptureWorkbench() {
   captureWorkbenchOpen.value = true;
 }
 
+async function handleTocImported(result: BatchCreateNodesResult) {
+  await refreshGlobalState();
+  if (workspaceId) {
+    await project.load();
+  }
+  treeRef.value?.expandAll();
+  if (result.createdNodeIds.length > 0) {
+    selectedNodeId.value = result.createdNodeIds[0];
+  }
+  notify(`已从目录生成 ${result.createdCount} 个章节`, 'success');
+  for (const w of result.warnings.slice(0, 3)) {
+    notify(w, 'info');
+  }
+}
+
 async function handleCaptureCommitted(result: CommitCaptureResult) {
   continuousCaptureState.value = result.state;
   nodes.value = result.nodes;
@@ -1661,6 +1679,7 @@ onBeforeUnmount(() => {
         @update-gap-note="project.editGap"
         @delete-gap-note="project.deleteNote"
         @create-node-from-gap="project.insertChapter"
+        @open-toc-import="tocImportModalOpen = true"
       />
       <ChapterTree
         v-else-if="!workspaceId"
@@ -1678,6 +1697,7 @@ onBeforeUnmount(() => {
         @rename-tag="handleRenameTag"
         @delete-tag="handleDeleteTag"
         @modal-open-change="treeModalOpen = $event"
+        @open-toc-import="tocImportModalOpen = true"
       />
 
       <!-- Left / Center Resizable Splitter -->
@@ -1729,7 +1749,7 @@ onBeforeUnmount(() => {
           :render-preview="renderPreview"
           :rebind-target-binding-id="rebindTargetBindingId"
           :loading="loading"
-          :editor-active="activeView === 'editor' && !presetModalOpen && !backupModalOpen && !confirmState.open && !queueOpen && !treeModalOpen"
+          :editor-active="activeView === 'editor' && !presetModalOpen && !backupModalOpen && !confirmState.open && !queueOpen && !treeModalOpen && !tocImportModalOpen"
           @capture-clipboard="handleCaptureClipboard"
           @copy-raw="handleCopyRaw"
           @delete-fragment="handleDeleteFragment"
@@ -1876,6 +1896,16 @@ onBeforeUnmount(() => {
       @close="captureWorkbenchOpen = false"
       @state-changed="continuousCaptureState = $event"
       @committed="handleCaptureCommitted"
+      @notify="notify($event.text, $event.kind)"
+    />
+
+    <TocImportModal
+      :open="tocImportModalOpen"
+      :target="api.target"
+      :existing-nodes="nodes"
+      :selected-node-id="selectedNodeId"
+      @close="tocImportModalOpen = false"
+      @imported="handleTocImported"
       @notify="notify($event.text, $event.kind)"
     />
 

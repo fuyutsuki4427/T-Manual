@@ -65,6 +65,100 @@ fn variable(db: &Database) -> VariableDefDto {
     }).unwrap()
 }
 
+fn batch_item(title: &str, depth: i64) -> BatchCreateNodeItemInput {
+    BatchCreateNodeItemInput {
+        title: title.into(), depth, kind: None, tags: None, condition_note: None,
+    }
+}
+
+#[test]
+fn batch_create_appends_nested_chapters_at_root_and_under_existing_parent() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let existing = create(&db, None, "Existing");
+    let existing_child = create(&db, Some(existing.id), "Existing child");
+    db.connection().unwrap().execute(
+        "UPDATE nodes SET sort_order = 10 WHERE id IN (?1, ?2)",
+        params![existing.id, existing_child.id],
+    ).unwrap();
+
+    for (parent_id, existing_id) in [(None, existing.id), (Some(existing.id), existing_child.id)] {
+        let mut child = batch_item("  Child  ", 1);
+        child.tags = Some(vec![" service ".into(), "service".into(), " ".into()]);
+        child.condition_note = Some("When installed".into());
+        let result = db.batch_create_nodes(BatchCreateNodesInput {
+            parent_id,
+            items: vec![batch_item("Chapter", 0), child, batch_item("Detail", 2), batch_item("Next", 0)],
+        }).unwrap();
+        assert_eq!(result.created_count, 4);
+        assert!(result.warnings.is_empty());
+        let nodes = db.list_nodes().unwrap();
+        let rows: Vec<_> = result.created_node_ids.iter().map(|&id| chapter_by_id(&nodes, id)).collect();
+        assert_eq!(rows.iter().map(|row| row.title.as_str()).collect::<Vec<_>>(), ["Chapter", "Child", "Detail", "Next"]);
+        assert_eq!(rows.iter().map(|row| row.parent_id).collect::<Vec<_>>(), [
+            parent_id, Some(rows[0].id), Some(rows[1].id), parent_id,
+        ]);
+        assert_eq!(rows.iter().map(|row| row.sort_order).collect::<Vec<_>>(), [1, 0, 0, 2]);
+        assert_eq!(chapter_by_id(&nodes, existing_id).sort_order, 0);
+        assert_eq!(rows[1].condition_note, "When installed");
+        assert_eq!(rows[1].tags, ["service"]);
+    }
+}
+
+#[test]
+fn batch_create_keeps_items_with_skipped_depths_as_siblings() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let result = db.batch_create_nodes(BatchCreateNodesInput {
+        parent_id: None,
+        items: vec![batch_item("Chapter", 0), batch_item("First", 2), batch_item("Second", 2)],
+    }).unwrap();
+    let nodes = db.list_nodes().unwrap();
+    for (sort_order, &id) in result.created_node_ids[1..].iter().enumerate() {
+        let node = chapter_by_id(&nodes, id);
+        assert_eq!(node.parent_id, Some(result.created_node_ids[0]));
+        assert_eq!(node.sort_order, sort_order as i64);
+    }
+}
+
+#[test]
+fn batch_create_converts_parallel_roots_and_keeps_parallel_children() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let mut root = batch_item("  并列章节  ", -1);
+    root.kind = Some(NodeKind::Parallel);
+    let mut child = batch_item("并列子章节", 1);
+    child.kind = Some(NodeKind::Parallel);
+    let result = db.batch_create_nodes(BatchCreateNodesInput {
+        parent_id: None,
+        items: vec![root, child],
+    }).unwrap();
+    assert_eq!(result.warnings, ["「并列章节」位于根目录，已改为普通章节"]);
+    let nodes = db.list_nodes().unwrap();
+    assert_eq!(chapter_by_id(&nodes, result.created_node_ids[0]).kind, NodeKind::Normal);
+    assert_eq!(chapter_by_id(&nodes, result.created_node_ids[1]).kind, NodeKind::Parallel);
+}
+
+#[test]
+fn batch_create_rolls_back_on_blank_title_and_validates_nonempty_batch_parent() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
+    let invalid = db.batch_create_nodes(BatchCreateNodesInput {
+        parent_id: None,
+        items: vec![batch_item("Valid first item", 0), batch_item(" \t ", 1)],
+    }).unwrap_err();
+    assert_eq!(invalid.code, "INVALID_INPUT");
+    assert!(db.list_nodes().unwrap().is_empty());
+
+    let empty = db.batch_create_nodes(BatchCreateNodesInput { parent_id: Some(100), items: vec![] }).unwrap();
+    assert_eq!(empty.created_count, 0);
+    assert!(empty.created_node_ids.is_empty() && empty.warnings.is_empty());
+    assert!(db.batch_create_nodes(BatchCreateNodesInput {
+        parent_id: Some(100), items: vec![batch_item("Missing parent", 0)],
+    }).is_err());
+    assert!(db.list_nodes().unwrap().is_empty());
+}
+
 #[test]
 fn chapter_crud_reorders_and_rejects_cycles() {
     let dir = TestDir::new();

@@ -11,6 +11,7 @@ import {
   GitBranch,
   GripVertical,
   ListChecks,
+  ListTree,
   Pencil,
   Plus,
   Search,
@@ -39,6 +40,7 @@ const emit = defineEmits<{
   (e: 'rename-tag', oldTag: string, newTag: string): void;
   (e: 'delete-tag', tag: string): void;
   (e: 'modal-open-change', open: boolean): void;
+  (e: 'open-toc-import'): void;
 }>();
 
 const LONG_PRESS_MS = 250;
@@ -861,6 +863,15 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
           >
             <ListChecks class="h-3.5 w-3.5 shrink-0" />
             多选
+          </button>
+          <button
+            type="button"
+            class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-blue-700"
+            title="粘贴目录文本，自动清理点线与页码并批量生成章节树"
+            @click="emit('open-toc-import')"
+          >
+            <ListTree class="h-3.5 w-3.5 shrink-0" />
+            导入目录
           </button>
           <button
             type="button"

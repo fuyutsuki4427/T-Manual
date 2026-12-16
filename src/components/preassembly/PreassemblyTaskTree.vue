@@ -14,6 +14,7 @@ import {
   Folder,
   FolderOpen,
   GitBranch,
+  ListTree,
   MessageSquarePlus,
   MessageSquareText,
   Pencil,
@@ -56,6 +57,7 @@ const emit = defineEmits<{
   (e: 'update-gap-note', payload: { note: PreassemblyNoteDto; body?: string; reply?: string; status?: 'pending' | 'done' }): void;
   (e: 'delete-gap-note', noteId: string): void;
   (e: 'create-node-from-gap', payload: { noteId: string; title: string }): void;
+  (e: 'open-toc-import'): void;
 }>();
 
 type FilterMode = 'all' | 'pending' | 'with_notes';
@@ -401,6 +403,15 @@ defineExpose({
             <Eye v-if="exportScopeMode" class="h-3 w-3" />
             <EyeOff v-else class="h-3 w-3" />
             导出范围
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-0.5 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:border-blue-300 hover:text-blue-700"
+            title="粘贴目录文本，自动清理点线与页码并批量生成章节树"
+            @click="emit('open-toc-import')"
+          >
+            <ListTree class="h-3 w-3" />
+            导入目录
           </button>
           <button
             type="button"

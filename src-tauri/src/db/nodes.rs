@@ -1,8 +1,8 @@
 use super::*;
-use crate::models::{CreateNodeInput, MoveNodeInput, NodeKind, NodeSummary, UpdateNodeInput};
+use crate::models::{BatchCreateNodesInput, BatchCreateNodesResult, CreateNodeInput, MoveNodeInput, NodeKind, NodeSummary, UpdateNodeInput};
 use crate::rtf::PARSER_VERSION;
 use rusqlite::params;
-use std::collections::HashSet;
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 
 const PARALLEL_ROOT_ERROR: &str = "Root chapters cannot be parallel child chapters";
 
@@ -226,6 +226,65 @@ impl Database {
         let summary = node(&tx, tx.last_insert_rowid())?;
         tx.commit()?;
         Ok(summary)
+    }
+
+    pub fn batch_create_nodes(&self, input: BatchCreateNodesInput) -> Result<BatchCreateNodesResult> {
+        let mut created_node_ids = Vec::with_capacity(input.items.len());
+        let mut warnings = Vec::new();
+        if input.items.is_empty() {
+            return Ok(BatchCreateNodesResult { created_node_ids, created_count: 0, warnings });
+        }
+
+        let tx = mutation(self.connection()?)?;
+        if let Some(parent_id) = input.parent_id {
+            ensure_node(&tx, parent_id)?;
+        }
+        let timestamp = now();
+        let mut parents: Vec<(i64, i64)> = Vec::new();
+        let mut next_sort: HashMap<Option<i64>, i64> = HashMap::new();
+        let mut next_sort_order = |parent_id| -> Result<i64> {
+            let next = match next_sort.entry(parent_id) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let list = siblings(&tx, parent_id)?;
+                    order_siblings(&tx, &list, &timestamp)?;
+                    entry.insert(list.len() as i64)
+                }
+            };
+            let sort_order = *next;
+            *next += 1;
+            Ok(sort_order)
+        };
+
+        for item in input.items {
+            let trimmed = item.title.trim();
+            ensure_named(trimmed, "Title")?;
+            let depth = item.depth.clamp(0, 6);
+            while parents.last().is_some_and(|&(previous_depth, _)| previous_depth >= depth) {
+                parents.pop();
+            }
+            let resolved_parent = parents.last().map(|&(_, id)| id).or(input.parent_id);
+            let mut kind = item.kind.unwrap_or_default();
+            if resolved_parent.is_none() && kind == NodeKind::Parallel {
+                kind = NodeKind::Normal;
+                warnings.push(format!("「{}」位于根目录，已改为普通章节", trimmed));
+            }
+            tx.execute(
+                "INSERT INTO nodes(parent_id, sort_order, title, condition_note, tags_json, created_at, updated_at, kind)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+                params![resolved_parent, next_sort_order(resolved_parent)?, trimmed,
+                    item.condition_note.unwrap_or_default(),
+                    serde_json::to_string(&normalize_tags(item.tags.unwrap_or_default()))?,
+                    timestamp, kind.as_str()],
+            )?;
+            let node_id = tx.last_insert_rowid();
+            parents.push((depth, node_id));
+            created_node_ids.push(node_id);
+        }
+
+        tx.commit()?;
+        let created_count = created_node_ids.len();
+        Ok(BatchCreateNodesResult { created_node_ids, created_count, warnings })
     }
 
     pub fn update_node(&self, input: UpdateNodeInput) -> Result<NodeSummary> {

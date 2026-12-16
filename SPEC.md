@@ -82,6 +82,9 @@ All errors serialize as `AppError { code: String, message: String }`.
    `{ id, parentId, kind ("normal"|"parallel"), sortOrder, title, conditionNote, tags, hasFragment, bindingCount, staleBindingCount, plainPreview, createdAt, updatedAt }`
 6. `create_node(input: CreateNodeInput) -> NodeSummary`
    `{ parentId?, kind?, title, conditionNote?, tags? }`
+   - `read_clipboard_text() -> String` (reads Win32 `CF_UNICODETEXT` without WebView permission prompts)
+   - `parse_toc_outline(rawText: String, options: Option<TocParseOptions>) -> TocParseResult` (strips leader dots/tabs/page numbers, standalone wrapped page numbers, TOC headers, repeated running headers/footers; preserves in-title numbers like `TE504`, `每 50 小时`, `Stage V`, `国 IV`, `12~24`; normalizes mixed numbering ranks and indentation; defaults `stripNumbering: false`)
+   - `batch_create_nodes(target: WorkspaceTarget, input: BatchCreateNodesInput) -> BatchCreateNodesResult` (single SQLite transaction using `(depth, node_id)` parent stack; atomic rollback on empty title; root parallel fallback with warning; syncs preassembly node tasks)
 7. `update_node(input: UpdateNodeInput) -> NodeSummary`
    `{ id, kind?, title?, conditionNote?, tags? }`
 8. `rename_node_tag(oldTag: String, newTag: String) -> Vec<NodeSummary>`
@@ -163,7 +166,7 @@ All errors serialize as `AppError { code: String, message: String }`.
   - `get_capture_item_preview(id: String) -> CaptureItemPreviewDto`
   - `commit_capture_session(input: CommitCaptureSessionInput) -> CommitCaptureResult`
 
-## 5. Acceptance Criteria & Automated Test Coverage (76 Rust Tests)
+## 5. Acceptance Criteria & Automated Test Coverage (88 Rust Tests)
 All verified via `cargo test --offline --manifest-path src-tauri/Cargo.toml`:
 1. **Byte-preservation, tables & WPS quirks**: `\binN` raw/NUL bytes preserved bit-for-bit; `\uc1` delimiter & leading spaces preserved; `\ansicpg0`, unsigned `\uN`, surrogate pairs, rotated WPS labels, explicit insets, structured table layout spans, and EMF/picture extraction verified.
 2. **Non-cascading, conflict & isolation**: `A100 -> A200` + `A200 -> A300` non-cascading; overlapping spans always blocked; `Body` / `TableCell` / `ShapeText` isolation, global rule decoupling & exclusions, and excluded ancestor skipping verified.
