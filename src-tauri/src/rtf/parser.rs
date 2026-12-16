@@ -1,4 +1,4 @@
-use crate::models::{RtfMeta, RtfSegmentDto, SegmentKind};
+use crate::models::{LayoutBlockDto, RtfMeta, RtfSegmentDto, SegmentKind, TableCellDto, TableRowDto};
 use encoding_rs::{Encoding, BIG5, EUC_KR, GB18030, GBK, IBM866, MACINTOSH, SHIFT_JIS, UTF_8};
 use std::collections::{hash_map::DefaultHasher, BTreeMap};
 use std::hash::{Hash, Hasher};
@@ -57,6 +57,7 @@ impl Segment {
 pub struct ParsedRtf {
     pub meta: RtfMeta,
     pub segments: Vec<Segment>,
+    pub layout_blocks: Vec<LayoutBlockDto>,
     pub undelimited_word_ends: Vec<usize>,
 }
 
@@ -209,11 +210,242 @@ fn style_key(word: &[u8]) -> Option<&[u8]> {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Merge {
+    #[default]
+    None,
+    Start,
+    Continue,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CellDef {
+    right_x: i64,
+    horizontal: Merge,
+    vertical: Merge,
+}
+
+#[derive(Clone, Default)]
+struct RowDef {
+    left_x: i64,
+    cells: Vec<CellDef>,
+}
+
+struct RawCell {
+    segment_ids: Vec<i64>,
+}
+
+struct RawRow {
+    def: RowDef,
+    cells: Vec<RawCell>,
+}
+
+#[derive(Default)]
+struct TableLayout {
+    row_def: Option<RowDef>,
+    committed_row_def: Option<RowDef>,
+    previous_def: RowDef,
+    pending_cell_def: CellDef,
+    active_cell_segments: Vec<i64>,
+    current_row_cells: Vec<RawCell>,
+    current_table_rows: Vec<RawRow>,
+}
+
+impl TableLayout {
+    fn row_definition(&mut self, word: &[u8], number: Option<i64>) {
+        match (word, number) {
+            (b"trowd", _) => {
+                // Preserve any populated row definition so dummy WPS `\trowd\trleft0`
+                // resets emitted before `\cell` cannot wipe out real `\cellx` geometry.
+                if self.row_def.as_ref().is_some_and(|def| !def.cells.is_empty()) {
+                    self.committed_row_def = self.row_def.take();
+                }
+                self.row_def = Some(RowDef::default());
+                self.pending_cell_def = CellDef::default();
+            }
+            (b"trleft", Some(left_x)) => self.row_def.get_or_insert_with(RowDef::default).left_x = left_x,
+            (b"cellx", Some(right_x)) => {
+                let cell = std::mem::take(&mut self.pending_cell_def);
+                self.row_def.get_or_insert_with(RowDef::default).cells.push(CellDef { right_x, ..cell });
+            }
+            (b"clmgf", _) => self.pending_cell_def.horizontal = Merge::Start,
+            (b"clmrg", _) => self.pending_cell_def.horizontal = Merge::Continue,
+            (b"clvmgf", _) => self.pending_cell_def.vertical = Merge::Start,
+            (b"clvmrg", _) => self.pending_cell_def.vertical = Merge::Continue,
+            _ => {}
+        }
+    }
+
+    fn end_cell(&mut self) {
+        self.current_row_cells.push(RawCell {
+            segment_ids: std::mem::take(&mut self.active_cell_segments),
+        });
+    }
+
+    fn end_row(&mut self) {
+        if !self.active_cell_segments.is_empty() {
+            self.end_cell();
+        }
+        // Resolve the definition here because Word/WPS can repeat it after the last cell,
+        // while skipping empty `\trowd\trleft0` resets emitted inside cells.
+        let latest = self.row_def.take().filter(|def| !def.cells.is_empty());
+        let committed = self.committed_row_def.take().filter(|def| !def.cells.is_empty());
+        if let Some(def) = latest.or(committed) {
+            self.previous_def = def;
+        }
+        self.current_table_rows.push(RawRow {
+            def: self.previous_def.clone(),
+            cells: std::mem::take(&mut self.current_row_cells),
+        });
+        self.pending_cell_def = CellDef::default();
+    }
+
+    fn finish(&mut self) -> Option<LayoutBlockDto> {
+        if !self.active_cell_segments.is_empty()
+            || !self.current_row_cells.is_empty()
+            || self.row_def.as_ref().is_some_and(|def| !def.cells.is_empty())
+            || self.committed_row_def.as_ref().is_some_and(|def| !def.cells.is_empty())
+        {
+            self.end_row();
+        }
+        let rows = std::mem::take(&mut self.current_table_rows);
+        *self = Self::default();
+        if rows.is_empty() {
+            return None;
+        }
+        Some(table_block(rows))
+    }
+}
+
+const TABLE_SNAP_TWIPS: u64 = 60;
+
+fn table_stops(rows: &[RawRow]) -> Vec<i64> {
+    let mut stops: Vec<_> = rows.iter().flat_map(|row| {
+        row.def.cells.iter().filter_map(|cell| {
+            (cell.right_x > row.def.left_x).then_some(cell.right_x)
+        })
+    }).collect();
+    if let Some(left_x) = rows.iter().filter(|row| !row.def.cells.is_empty())
+        .map(|row| row.def.left_x).min()
+    {
+        stops.push(left_x);
+    }
+    stops.sort_unstable();
+    let mut snapped = Vec::<i64>::new();
+    for stop in stops {
+        if snapped.last().is_none_or(|&left| left.abs_diff(stop) > TABLE_SNAP_TWIPS) {
+            snapped.push(stop);
+        }
+    }
+    snapped
+}
+
+fn snapped_stop(stops: &[i64], x: i64) -> usize {
+    let after = stops.partition_point(|&stop| stop <= x);
+    if after == 0 {
+        after
+    } else {
+        let before = after - 1;
+        let distance = stops[before].abs_diff(x);
+        // Keep a stop with the cluster selected during the sorted scan.
+        if distance > TABLE_SNAP_TWIPS && after < stops.len() && stops[after].abs_diff(x) < distance {
+            after
+        } else {
+            before
+        }
+    }
+}
+
+fn row_cells(row: RawRow, stops: &[i64]) -> Vec<(TableCellDto, Merge)> {
+    let cell_count = row.cells.len().max(row.def.cells.len());
+    let boundaries = if stops.len() > 1 && row.def.cells.len() == cell_count {
+        std::iter::once(row.def.left_x).chain(row.def.cells.iter().map(|cell| cell.right_x))
+            .map(|x| snapped_stop(stops, x)).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let use_grid = !boundaries.is_empty() && boundaries.windows(2).all(|pair| pair[0] < pair[1]);
+    let mut cells: Vec<(TableCellDto, Merge)> = Vec::new();
+    let mut raw_cells = row.cells.into_iter();
+    let mut horizontal_merge = false;
+    for index in 0..cell_count {
+        let (start, end) = if use_grid {
+            (boundaries[index], boundaries[index + 1])
+        } else {
+            (index, index + 1)
+        };
+        let def = row.def.cells.get(index).copied().unwrap_or_default();
+        let segment_ids = raw_cells.next().map_or_else(Vec::new, |cell| cell.segment_ids);
+        if def.horizontal == Merge::Continue && horizontal_merge {
+            if let Some((anchor, _)) = cells.last_mut() {
+                anchor.col_span = end - anchor.col_index;
+                anchor.segment_ids.extend(segment_ids);
+                continue;
+            }
+        }
+        horizontal_merge = def.horizontal == Merge::Start;
+        cells.push((TableCellDto {
+            col_index: start,
+            col_span: end - start,
+            row_span: 1,
+            segment_ids,
+        }, def.vertical));
+    }
+    cells
+}
+
+fn table_block(raw_rows: Vec<RawRow>) -> LayoutBlockDto {
+    let stops = table_stops(&raw_rows);
+    let grid_columns = stops.len().saturating_sub(1);
+    let mut rows = Vec::<TableRowDto>::with_capacity(raw_rows.len());
+    let mut anchors = BTreeMap::<(usize, usize), (usize, usize)>::new();
+    let mut columns = grid_columns.max(1);
+    for raw_row in raw_rows {
+        let mut cells = Vec::new();
+        let mut next_anchors = BTreeMap::new();
+        for (cell, vertical) in row_cells(raw_row, &stops) {
+            let end = cell.col_index + cell.col_span;
+            columns = columns.max(end);
+            let range = (cell.col_index, end);
+            if vertical == Merge::Continue {
+                if let Some((row_index, cell_index)) = anchors.remove(&range) {
+                    let anchor = &mut rows[row_index].cells[cell_index];
+                    anchor.row_span += 1;
+                    anchor.segment_ids.extend(cell.segment_ids);
+                    next_anchors.insert(range, (row_index, cell_index));
+                    continue;
+                }
+            }
+            if vertical == Merge::Start {
+                next_anchors.insert(range, (rows.len(), cells.len()));
+            }
+            cells.push(cell);
+        }
+        anchors = next_anchors;
+        rows.push(TableRowDto { cells });
+    }
+    let column_widths_pct = if grid_columns > 0 {
+        let total_width = stops[0].abs_diff(stops[grid_columns]) as f64;
+        // Estimate the width of extra columns in rows with missing cell definitions.
+        let average_width = total_width / grid_columns as f64;
+        let scale = 100.0 / (average_width * columns as f64);
+        let mut widths: Vec<_> = stops.windows(2).map(|pair| {
+            (pair[0].abs_diff(pair[1]) as f64 * scale) as f32
+        }).collect();
+        widths.resize(columns, (average_width * scale) as f32);
+        widths
+    } else {
+        vec![100.0 / columns as f32; columns]
+    };
+    LayoutBlockDto::Table { column_widths_pct, rows }
+}
+
 struct Parser<'a> {
     raw: &'a [u8],
     group: Group<'a>,
     parents: Vec<Group<'a>>,
     parsed: ParsedRtf,
+    table_layout: TableLayout,
     active: Option<((SegmentKind, usize), usize)>,
     counts: [usize; 3],
     ansi: Vec<(u8, Range<usize>)>,
@@ -227,13 +459,14 @@ impl<'a> Parser<'a> {
         Self {
             raw, group: Group::default(), parents: Vec::new(), active: None, counts: [0; 3],
             ansi: Vec::new(), parsed_unit: None, high_surrogate: None, fallback: 0,
+            table_layout: TableLayout::default(),
             parsed: ParsedRtf {
                 meta: RtfMeta {
                     ansi_code_page: 936, has_tables: false, has_floating_tables: false,
                     has_group_shapes: false, has_shape_text: false, has_pictures: false,
                     parse_warnings: Vec::new(), editable: true,
                 },
-                segments: Vec::new(), undelimited_word_ends: Vec::new(),
+                segments: Vec::new(), layout_blocks: Vec::new(), undelimited_word_ends: Vec::new(),
             },
         }
     }
@@ -266,6 +499,16 @@ impl<'a> Parser<'a> {
             text: String::new(), byte_start: start, byte_end: start, atoms: Vec::new(),
         });
         self.active = Some((key, index));
+        // Record IDs only at creation, including any segments started by nested cell boundaries.
+        let segment_id = index as i64;
+        match key.0 {
+            SegmentKind::Body => {
+                self.parsed.layout_blocks.extend(self.table_layout.finish());
+                self.parsed.layout_blocks.push(LayoutBlockDto::Paragraph { segment_id });
+            }
+            SegmentKind::TableCell => self.table_layout.active_cell_segments.push(segment_id),
+            SegmentKind::ShapeText => {}
+        }
         index
     }
 
@@ -459,7 +702,13 @@ impl<'a> Parser<'a> {
                 if self.group.shape.is_none() {
                     self.boundary();
                     self.group.table_depth = self.group.table_depth.max(1);
+                    self.table_layout.row_definition(word, number);
                 }
+            }
+            b"trleft" | b"cellx" | b"clmgf" | b"clmrg" | b"clvmgf" | b"clvmrg"
+                if self.group.shape.is_none() =>
+            {
+                self.table_layout.row_definition(word, number);
             }
             b"intbl" => {
                 self.parsed.meta.has_tables = true;
@@ -475,9 +724,12 @@ impl<'a> Parser<'a> {
             b"cell" | b"nestcell" | b"row" | b"nestrow" if self.group.shape.is_none() => {
                 self.boundary();
                 if word == b"row" {
+                    self.table_layout.end_row();
                     self.group.table_depth = 0;
                 } else if word == b"nestrow" {
                     self.group.table_depth = self.group.table_depth.saturating_sub(1);
+                } else if word == b"cell" {
+                    self.table_layout.end_cell();
                 }
             }
             b"tphmrg" | b"tphpg" | b"tphcol" | b"tpvmrg" | b"tpvpg" | b"tpvpara" |
@@ -630,6 +882,7 @@ impl<'a> Parser<'a> {
         if !closed {
             self.malformed("Unclosed RTF root or nested group");
         }
+        self.parsed.layout_blocks.extend(self.table_layout.finish());
         self.parsed
     }
 }

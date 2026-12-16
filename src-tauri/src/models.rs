@@ -96,6 +96,35 @@ pub struct MoveNodeInput {
     pub new_sort_order: i64,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LayoutBlockDto {
+    Paragraph {
+        #[serde(rename = "segmentId")]
+        segment_id: i64,
+    },
+    Table {
+        #[serde(rename = "columnWidthsPct")]
+        column_widths_pct: Vec<f32>,
+        rows: Vec<TableRowDto>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TableRowDto {
+    pub cells: Vec<TableCellDto>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TableCellDto {
+    pub col_index: usize,
+    pub col_span: usize,
+    pub row_span: usize,
+    pub segment_ids: Vec<i64>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FragmentDetail {
@@ -108,6 +137,7 @@ pub struct FragmentDetail {
     pub preview_html: Option<String>,
     pub rtf_meta: RtfMeta,
     pub segments: Vec<RtfSegmentDto>,
+    pub layout_blocks: Vec<LayoutBlockDto>,
     pub bindings: Vec<VariableBindingDto>,
     pub global_decoupled: bool,
     pub global_affected_count: i64,

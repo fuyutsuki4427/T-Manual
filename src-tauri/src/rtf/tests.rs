@@ -1,6 +1,156 @@
 use super::{parse, replacer, trim_clipboard_padding, PARSER_VERSION};
 use crate::models::*;
 
+fn layout_cell(col_index: usize, col_span: usize, row_span: usize, ids: &[i64]) -> TableCellDto {
+    TableCellDto { col_index, col_span, row_span, segment_ids: ids.to_vec() }
+}
+
+fn layout_row(cells: Vec<TableCellDto>) -> TableRowDto {
+    TableRowDto { cells }
+}
+
+fn assert_layout_complete(parsed: &super::ParsedRtf) {
+    let mut ids = Vec::new();
+    for block in &parsed.layout_blocks {
+        match block {
+            LayoutBlockDto::Paragraph { segment_id } => {
+                assert_eq!(parsed.segment(*segment_id).unwrap().kind, SegmentKind::Body);
+                ids.push(*segment_id);
+            }
+            LayoutBlockDto::Table { rows, .. } => {
+                for id in rows.iter().flat_map(|row| &row.cells).flat_map(|cell| &cell.segment_ids) {
+                    assert_eq!(parsed.segment(*id).unwrap().kind, SegmentKind::TableCell);
+                    ids.push(*id);
+                }
+            }
+        }
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, parsed.segments.iter().filter(|s| s.kind != SegmentKind::ShapeText)
+        .map(|s| s.segment_id).collect::<Vec<_>>());
+}
+
+#[test]
+fn layout_reconstructs_vehicle_dimension_grid_with_spans_and_empty_cells() {
+    let parsed = parse(br"{\rtf1
+\trowd\clvmgf\cellx1500\cellx5000\cellx8000 Class\cell Dimensions\cell Unit\cell\row
+\trowd\clvmrg\cellx1500\cellx5000\cellx8000 SUV\cell\cell mm\cell\row
+\trowd\clvmrg\cellx1500\cellx3250\cellx5000\cellx8000\cell Length\cell Width\cell Height\cell\row
+\trowd\clvmrg\cellx1500\cellx3250\cellx5000\cellx8000 Other\cell 4900\cell\cell 1700\cell\row
+}");
+    assert_eq!(parsed.layout_blocks, vec![LayoutBlockDto::Table {
+        column_widths_pct: vec![18.75, 21.875, 21.875, 37.5],
+        rows: vec![
+            layout_row(vec![layout_cell(0, 1, 4, &[0, 3, 8]), layout_cell(1, 2, 1, &[1]), layout_cell(3, 1, 1, &[2])]),
+            layout_row(vec![layout_cell(1, 2, 1, &[]), layout_cell(3, 1, 1, &[4])]),
+            layout_row(vec![layout_cell(1, 1, 1, &[5]), layout_cell(2, 1, 1, &[6]), layout_cell(3, 1, 1, &[7])]),
+            layout_row(vec![layout_cell(1, 1, 1, &[9]), layout_cell(2, 1, 1, &[]), layout_cell(3, 1, 1, &[10])]),
+        ],
+    }]);
+    assert_layout_complete(&parsed);
+}
+
+#[test]
+fn layout_uses_late_and_repeated_row_defs_and_inherits_the_last_definition() {
+    let parsed = parse(br"{\rtf1
+\pard\intbl A\cell B\cell\trowd\trleft-200\cellx800\cellx2800\row
+\pard\trowd\cellx1400\cellx2400 C\cell D\cell\trowd\trleft-200\cellx800\cellx2800\row
+\pard\intbl E\cell F\cell\row
+}");
+    assert_eq!(parsed.layout_blocks, vec![LayoutBlockDto::Table {
+        column_widths_pct: vec![100.0 / 3.0, 200.0 / 3.0],
+        rows: vec![
+            layout_row(vec![layout_cell(0, 1, 1, &[0]), layout_cell(1, 1, 1, &[1])]),
+            layout_row(vec![layout_cell(0, 1, 1, &[2]), layout_cell(1, 1, 1, &[3])]),
+            layout_row(vec![layout_cell(0, 1, 1, &[4]), layout_cell(1, 1, 1, &[5])]),
+        ],
+    }]);
+    assert_layout_complete(&parsed);
+}
+
+#[test]
+fn layout_interleaves_body_and_tables_and_excludes_shape_segments() {
+    let parsed = parse(br"{\rtf1 Intro\par
+\trowd\cellx1000 A\cell\row
+{\shp{\*\shpinst{\shptxt Callout\trowd\trleft-500\cellx7500\cell\row}}}
+\pard Middle\par
+\trowd\cellx1000 B\cell\row
+}");
+    assert_eq!(parsed.segments[2].kind, SegmentKind::ShapeText);
+    assert_eq!(parsed.layout_blocks, vec![
+        LayoutBlockDto::Paragraph { segment_id: 0 },
+        LayoutBlockDto::Table {
+            column_widths_pct: vec![100.0],
+            rows: vec![layout_row(vec![layout_cell(0, 1, 1, &[1])])],
+        },
+        LayoutBlockDto::Paragraph { segment_id: 3 },
+        LayoutBlockDto::Table {
+            column_widths_pct: vec![100.0],
+            rows: vec![layout_row(vec![layout_cell(0, 1, 1, &[4])])],
+        },
+    ]);
+    assert_layout_complete(&parsed);
+    assert_eq!(serde_json::to_value(&parsed.layout_blocks[..2]).unwrap(), serde_json::json!([
+        { "kind": "paragraph", "segmentId": 0 },
+        { "kind": "table", "columnWidthsPct": [100.0], "rows": [
+            { "cells": [{ "colIndex": 0, "colSpan": 1, "rowSpan": 1, "segmentIds": [1] }] }
+        ] }
+    ]));
+}
+
+#[test]
+fn layout_snaps_jitter_and_keeps_stray_vertical_continuations() {
+    let parsed = parse(br"{\rtf1
+\trowd\clvmgf\cellx1000\cellx4000 A\cell B\cell\row
+\trowd\trleft20\clvmrg\cellx1020\clvmrg\cellx4020 C\cell D\cell\row
+\trowd\cellx1010\cellx4010 E\cell F\cell\row
+\trowd\clvmrg\cellx1000\cellx4000 G\cell H\cell\row
+}");
+    assert_eq!(parsed.layout_blocks, vec![LayoutBlockDto::Table {
+        column_widths_pct: vec![25.0, 75.0],
+        rows: vec![
+            layout_row(vec![layout_cell(0, 1, 2, &[0, 2]), layout_cell(1, 1, 1, &[1])]),
+            layout_row(vec![layout_cell(1, 1, 1, &[3])]),
+            layout_row(vec![layout_cell(0, 1, 1, &[4]), layout_cell(1, 1, 1, &[5])]),
+            layout_row(vec![layout_cell(0, 1, 1, &[6]), layout_cell(1, 1, 1, &[7])]),
+        ],
+    }]);
+    assert_layout_complete(&parsed);
+}
+
+#[test]
+fn layout_keeps_nested_segments_and_legacy_horizontal_merge_content() {
+    let parsed = parse(br"{\rtf1
+\trowd\clmgf\cellx1000\clmrg\cellx2000\cellx4000
+A{\pard\intbl\itap2 B\nestcell C\nestcell
+{\*\nesttableprops\trowd\trleft-900\cellx300\cellx400\nestrow}\nestrow}D\cell E\cell F\cell\row
+}");
+    assert_eq!(parsed.plain_text(), "A\nB\nC\nD\nE\nF");
+    assert_eq!(parsed.layout_blocks, vec![LayoutBlockDto::Table {
+        column_widths_pct: vec![25.0, 25.0, 50.0],
+        rows: vec![layout_row(vec![layout_cell(0, 2, 1, &[0, 1, 2, 3, 4]), layout_cell(2, 1, 1, &[5])])],
+    }]);
+    assert_layout_complete(&parsed);
+}
+
+#[test]
+fn layout_splits_tables_at_empty_body_paragraph_and_flushes_unclosed_row() {
+    let parsed = parse(br"{\rtf1\trowd\cellx1000 A\cell\row\pard\par\intbl B\cell C}");
+    assert_eq!(parsed.segments[1].text, "\n");
+    assert_eq!(parsed.layout_blocks, vec![
+        LayoutBlockDto::Table {
+            column_widths_pct: vec![100.0],
+            rows: vec![layout_row(vec![layout_cell(0, 1, 1, &[0])])],
+        },
+        LayoutBlockDto::Paragraph { segment_id: 1 },
+        LayoutBlockDto::Table {
+            column_widths_pct: vec![50.0, 50.0],
+            rows: vec![layout_row(vec![layout_cell(0, 1, 1, &[2]), layout_cell(1, 1, 1, &[3])])],
+        },
+    ]);
+    assert_layout_complete(&parsed);
+}
+
 fn global(id: i64, source: &str) -> VariableBindingDto {
     VariableBindingDto {
         id, fragment_id: None, variable_id: id, variable_key: id.to_string(),
@@ -255,4 +405,32 @@ fn wps_leaves_other_shapes_and_binary_data_intact() {
         super::prepare_clipboard(&mut copy);
         assert_eq!(copy, raw.as_bytes());
     }
+}
+
+#[test]
+fn layout_ignores_dummy_wps_trowd_inside_cells_without_cellx() {
+    let raw = concat!(
+        r"{\rtf1\ansi\ansicpg936",
+        r"\trowd\trleft-108\clvmgf\cellx1324\cellx4323\cellx7372",
+        r"\pard\intbl Tire\trowd\trleft0\cell Front\trowd\trleft0\cell 9.5-16\trowd\trleft0\cell\row",
+        r"\trowd\trleft-108\clvmrg\cellx1324\cellx4323\cellx7372",
+        r"\pard\intbl\trowd\trleft0\cell Rear\trowd\trleft0\cell 14.9-24\trowd\trleft0\cell\row",
+        r"\trowd\trleft-108\cellx1324\cellx3022\cellx4323\cellx7372",
+        r"\pard\intbl B\trowd\trleft0\cell Track\trowd\trleft0\cell Narrow\trowd\trleft0\cell 1175\trowd\trleft0\cell\row",
+        r"}"
+    );
+    let parsed = parse(raw.as_bytes());
+    assert_eq!(parsed.layout_blocks.len(), 1);
+    let LayoutBlockDto::Table { rows, column_widths_pct } = &parsed.layout_blocks[0] else {
+        panic!("expected a single table block");
+    };
+    assert_eq!(column_widths_pct.len(), 4);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].cells.len(), 3);
+    assert_eq!(rows[0].cells[0].row_span, 2);
+    assert_eq!(rows[0].cells[1].col_span, 2);
+    assert_eq!(rows[1].cells.len(), 2);
+    assert_eq!(rows[1].cells[0].col_index, 1);
+    assert_eq!(rows[1].cells[0].col_span, 2);
+    assert_eq!(rows[2].cells.len(), 4);
 }

@@ -90,6 +90,28 @@ export interface RtfSegmentDto {
   byteEnd: number;
 }
 
+export interface TableCellDto {
+  colIndex: number;
+  colSpan: number;
+  rowSpan: number;
+  segmentIds: number[];
+}
+
+export interface TableRowDto {
+  cells: TableCellDto[];
+}
+
+export type LayoutBlockDto =
+  | {
+      kind: 'paragraph';
+      segmentId: number;
+    }
+  | {
+      kind: 'table';
+      columnWidthsPct: number[];
+      rows: TableRowDto[];
+    };
+
 export interface ExactLocatorDto {
   fragmentContentHash: string;
   parserVersion: number;
@@ -130,6 +152,7 @@ export interface FragmentDetail {
   previewHtml: string | null;
   rtfMeta: RtfMeta;
   segments: RtfSegmentDto[];
+  layoutBlocks: LayoutBlockDto[];
   bindings: VariableBindingDto[];
   globalDecoupled: boolean;
   globalAffectedCount: number;

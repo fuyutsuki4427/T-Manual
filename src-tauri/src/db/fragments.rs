@@ -519,6 +519,7 @@ fn detail(
         id: fragment.id, node_id: fragment.node_id, content_hash: fragment.content_hash,
         parser_version: fragment.parser_version, rtf_bytes_len: fragment.raw.len(),
         plain_text: parsed.plain_text(), preview_html, segments: parsed.segments.iter().map(|s| s.dto()).collect(),
+        layout_blocks: parsed.layout_blocks,
         rtf_meta: parsed.meta, bindings, updated_at: fragment.updated_at,
         global_decoupled: fragment.global_decoupled, global_affected_count, global_potential_count,
         decoupled_global_binding_count,
