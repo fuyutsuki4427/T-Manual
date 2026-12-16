@@ -572,3 +572,113 @@ export interface UpdatePreassemblyMetaInput {
   activePresetId?: number | null;
   updateActivePreset?: boolean;
 }
+
+// ==================== Continuous Capture ====================
+
+export type CaptureSessionStatus = 'idle' | 'capturing' | 'paused';
+
+export type CaptureContentKind =
+  | 'rtf_text'
+  | 'rtf_table'
+  | 'rtf_mixed'
+  | 'rtf_image_only'
+  | 'pure_image';
+
+export type CaptureItemTargetMode = 'chapter' | 'attach_parallel_image' | 'discard';
+
+export interface CaptureDuplicateMatchDto {
+  nodeId: number;
+  title: string;
+}
+
+export interface CaptureDraftItemDto {
+  id: string;
+  sortOrder: number;
+  capturedAt: string;
+  contentKind: CaptureContentKind;
+  contentHash: string;
+  suggestedTitle: string;
+  title: string;
+  inferredDepth: number;
+  depth: number;
+  nodeKind: NodeKind;
+  targetMode: CaptureItemTargetMode;
+  attachToItemId: string | null;
+  attachToNodeId: number | null;
+  tags: string[];
+  conditionNote: string;
+  imageNote: string;
+  plainExcerpt: string;
+  rtfBytesLen: number | null;
+  hasTables: boolean;
+  hasFloatingTables: boolean;
+  hasGroupShapes: boolean;
+  hasPictures: boolean;
+  imageMime: string | null;
+  imageWidth: number | null;
+  imageHeight: number | null;
+  imageBytesLen: number | null;
+  duplicateInSessionOfId: string | null;
+  duplicateInLibrary: CaptureDuplicateMatchDto[];
+}
+
+export interface ContinuousCaptureStateDto {
+  status: CaptureSessionStatus;
+  target: WorkspaceTarget;
+  captureImages: boolean;
+  floatingOpen: boolean;
+  idleTimeoutSecs: number;
+  lastActivityAt: string | null;
+  autoPausedReason: string | null;
+  lastCaptureNotice: string | null;
+  items: CaptureDraftItemDto[];
+}
+
+export interface CaptureItemPreviewDto {
+  id: string;
+  contentKind: CaptureContentKind;
+  plainText: string;
+  previewHtml: string | null;
+  imageDataUrl: string | null;
+  warnings: string[];
+}
+
+export interface UpdateCaptureItemInput {
+  id: string;
+  title?: string | null;
+  depth?: number | null;
+  nodeKind?: NodeKind | null;
+  targetMode?: CaptureItemTargetMode | null;
+  updateAttachTarget?: boolean | null;
+  attachToItemId?: string | null;
+  attachToNodeId?: number | null;
+  tags?: string[] | null;
+  conditionNote?: string | null;
+  imageNote?: string | null;
+}
+
+export interface BatchUpdateCaptureItemsInput {
+  ids: string[];
+  depthDelta?: number | null;
+  setDepth?: number | null;
+  nodeKind?: NodeKind | null;
+  targetMode?: CaptureItemTargetMode | null;
+  addTags?: string[] | null;
+  removeTags?: string[] | null;
+}
+
+export interface CommitCaptureSessionInput {
+  target: WorkspaceTarget;
+  targetParentId?: number | null;
+  itemIds?: string[] | null;
+  clearCommitted?: boolean | null;
+}
+
+export interface CommitCaptureResult {
+  createdNodeIds: number[];
+  attachedImageCount: number;
+  skippedCount: number;
+  warnings: string[];
+  nodes: NodeSummary[];
+  state: ContinuousCaptureStateDto;
+}

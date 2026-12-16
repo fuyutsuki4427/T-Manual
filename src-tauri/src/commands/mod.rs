@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, State, WebviewWindow};
 
 pub mod preassembly;
+pub mod continuous_capture;
 
 pub struct AppState {
     master: Arc<Mutex<Database>>,
@@ -17,6 +18,7 @@ pub struct AppState {
     pub(crate) workspace_operations: Mutex<()>,
     pub(crate) pictures: Mutex<VecDeque<(String, Arc<Vec<ExtractedPicture>>)>>,
     pub(crate) data_dir: PathBuf,
+    pub(crate) capture: Arc<crate::continuous_capture::ContinuousCaptureManager>,
     db_path: PathBuf,
 }
 
@@ -28,12 +30,14 @@ impl AppState {
     pub(crate) fn from_master(db: Database) -> Self {
         let db_path = db.path.clone();
         let data_dir = db_path.parent().expect("database directory").to_owned();
+        let capture = Arc::new(crate::continuous_capture::ContinuousCaptureManager::new(&data_dir));
         Self {
             master: Arc::new(Mutex::new(db)),
             workspaces: Mutex::new(HashMap::new()),
             workspace_operations: Mutex::new(()),
             pictures: Mutex::new(VecDeque::new()),
             data_dir,
+            capture,
             db_path,
         }
     }
@@ -53,9 +57,14 @@ impl AppState {
     pub(crate) fn with_db_write<T>(
         &self, target: &WorkspaceTarget, f: impl FnOnce(&Database) -> Result<T>,
     ) -> Result<T> {
-        self.with_db_read(target, |db| match target {
-            WorkspaceTarget::Master => f(db),
-            WorkspaceTarget::Preassembly { .. } => db.preassembly_write(f),
+        self.with_db_read(target, |db| {
+            let result = match target {
+                WorkspaceTarget::Master => f(db),
+                WorkspaceTarget::Preassembly { .. } => db.preassembly_write(f),
+            };
+            // SQLite allows detaching the staging database after the workspace transaction ends.
+            db.detach_capture_staging()?;
+            result
         })
     }
 

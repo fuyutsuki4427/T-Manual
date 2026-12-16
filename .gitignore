@@ -4,6 +4,7 @@ poc/*.zip
 poc/poc_data/
 dist/
 release/
+output/
 data/
 node_modules/
 src-tauri/target/

@@ -1,5 +1,6 @@
 mod clipboard;
 mod commands;
+mod continuous_capture;
 mod db;
 mod error;
 mod html_preview;
@@ -64,6 +65,22 @@ pub fn run() {
             commands::delete_preset,
             commands::export_backup_zip,
             commands::import_backup_zip,
+            commands::continuous_capture::get_continuous_capture_state,
+            commands::continuous_capture::start_continuous_capture,
+            commands::continuous_capture::pause_continuous_capture,
+            commands::continuous_capture::resume_continuous_capture,
+            commands::continuous_capture::stop_continuous_capture,
+            commands::continuous_capture::set_continuous_capture_options,
+            commands::continuous_capture::toggle_capture_floating_window,
+            commands::continuous_capture::undo_last_capture_item,
+            commands::continuous_capture::delete_capture_items,
+            commands::continuous_capture::clear_capture_session,
+            commands::continuous_capture::update_capture_item,
+            commands::continuous_capture::batch_update_capture_items,
+            commands::continuous_capture::reorder_capture_items,
+            commands::continuous_capture::auto_infer_capture_hierarchy,
+            commands::continuous_capture::get_capture_item_preview,
+            commands::continuous_capture::commit_capture_session,
             commands::preassembly::save_pm_preassembly_draft,
             commands::preassembly::load_pm_preassembly_draft,
             commands::preassembly::clear_pm_preassembly_draft,

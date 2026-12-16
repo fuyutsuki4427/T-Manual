@@ -137,7 +137,7 @@ impl Database {
             return Err(AppError::new("WORKSPACE_NOT_FOUND", "Workspace identity does not match its directory"));
         }
         configure(&conn)?;
-        Ok(Self { conn: Some(conn), path: path.to_owned() })
+        Ok(Self { conn: Some(conn), capture_staging_attached: Default::default(), path: path.to_owned() })
     }
 
     pub(crate) fn open_preassembly(path: &Path) -> Result<Self> {

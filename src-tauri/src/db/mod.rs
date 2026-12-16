@@ -1,7 +1,7 @@
 mod backup;
 mod fragments;
 mod library;
-mod nodes;
+pub(crate) mod nodes;
 pub(crate) mod parallel_images;
 pub(crate) mod preassembly;
 pub(crate) mod storage;
@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS preset_values(
 
 pub struct Database {
     conn: Option<Connection>,
+    capture_staging_attached: std::cell::Cell<bool>,
     pub path: PathBuf,
 }
 
@@ -133,11 +134,27 @@ impl Database {
         storage::migrate_storage(&conn)?;
         fragments::refresh_non_editable_metadata(&conn)?;
         fragments::migrate_global_bindings(&conn)?;
-        Ok(Self { conn: Some(conn), path: path.to_owned() })
+        Ok(Self { conn: Some(conn), capture_staging_attached: Default::default(), path: path.to_owned() })
     }
 
     pub(crate) fn connection(&self) -> Result<&Connection> {
         self.conn.as_ref().ok_or_else(|| AppError::new("DATABASE_ERROR", "The database connection is unavailable"))
+    }
+
+    pub(crate) fn attach_capture_staging(&self, path: &Path) -> Result<()> {
+        self.detach_capture_staging()?;
+        let path = path.to_str().ok_or_else(|| AppError::invalid("采集暂存数据库路径无效"))?;
+        self.connection()?.execute("ATTACH DATABASE ?1 AS capture_staging", [path])?;
+        self.capture_staging_attached.set(true);
+        Ok(())
+    }
+
+    pub(crate) fn detach_capture_staging(&self) -> Result<()> {
+        if self.capture_staging_attached.get() {
+            self.connection()?.execute_batch("DETACH DATABASE capture_staging")?;
+            self.capture_staging_attached.set(false);
+        }
+        Ok(())
     }
 
     pub fn app_info(&self, version: &str, data_dir: &Path, db_path: &Path) -> Result<AppInfo> {
@@ -182,7 +199,7 @@ impl Database {
     }
 }
 
-fn open_connection(path: &Path) -> rusqlite::Result<Connection> {
+pub(crate) fn open_connection(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     configure(&conn)?;
     Ok(conn)

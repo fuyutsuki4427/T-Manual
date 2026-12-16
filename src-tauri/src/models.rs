@@ -3,6 +3,145 @@ use std::collections::HashMap;
 
 pub type VariableValues = HashMap<String, String>;
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureSessionStatus {
+    Idle,
+    Capturing,
+    Paused,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureContentKind {
+    RtfText,
+    RtfTable,
+    RtfMixed,
+    RtfImageOnly,
+    PureImage,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureItemTargetMode {
+    Chapter,
+    AttachParallelImage,
+    Discard,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureDuplicateMatchDto {
+    pub node_id: i64,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureDraftItemDto {
+    pub id: String,
+    pub sort_order: i64,
+    pub captured_at: String,
+    pub content_kind: CaptureContentKind,
+    pub content_hash: String,
+    pub suggested_title: String,
+    pub title: String,
+    pub inferred_depth: i64,
+    pub depth: i64,
+    pub node_kind: NodeKind,
+    pub target_mode: CaptureItemTargetMode,
+    pub attach_to_item_id: Option<String>,
+    pub attach_to_node_id: Option<i64>,
+    pub tags: Vec<String>,
+    pub condition_note: String,
+    pub image_note: String,
+    pub plain_excerpt: String,
+    pub rtf_bytes_len: Option<i64>,
+    pub has_tables: bool,
+    pub has_floating_tables: bool,
+    pub has_group_shapes: bool,
+    pub has_pictures: bool,
+    pub image_mime: Option<String>,
+    pub image_width: Option<u32>,
+    pub image_height: Option<u32>,
+    pub image_bytes_len: Option<i64>,
+    pub duplicate_in_session_of_id: Option<String>,
+    pub duplicate_in_library: Vec<CaptureDuplicateMatchDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContinuousCaptureStateDto {
+    pub status: CaptureSessionStatus,
+    pub target: WorkspaceTarget,
+    pub capture_images: bool,
+    pub floating_open: bool,
+    pub idle_timeout_secs: u64,
+    pub last_activity_at: Option<String>,
+    pub auto_paused_reason: Option<String>,
+    pub last_capture_notice: Option<String>,
+    pub items: Vec<CaptureDraftItemDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureItemPreviewDto {
+    pub id: String,
+    pub content_kind: CaptureContentKind,
+    pub plain_text: String,
+    pub preview_html: Option<String>,
+    pub image_data_url: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCaptureItemInput {
+    pub id: String,
+    pub title: Option<String>,
+    pub depth: Option<i64>,
+    pub node_kind: Option<NodeKind>,
+    pub target_mode: Option<CaptureItemTargetMode>,
+    pub update_attach_target: Option<bool>,
+    pub attach_to_item_id: Option<String>,
+    pub attach_to_node_id: Option<i64>,
+    pub tags: Option<Vec<String>>,
+    pub condition_note: Option<String>,
+    pub image_note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchUpdateCaptureItemsInput {
+    pub ids: Vec<String>,
+    pub depth_delta: Option<i64>,
+    pub set_depth: Option<i64>,
+    pub node_kind: Option<NodeKind>,
+    pub target_mode: Option<CaptureItemTargetMode>,
+    pub add_tags: Option<Vec<String>>,
+    pub remove_tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitCaptureSessionInput {
+    pub target: WorkspaceTarget,
+    pub target_parent_id: Option<i64>,
+    pub item_ids: Option<Vec<String>>,
+    pub clear_committed: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitCaptureResult {
+    pub created_node_ids: Vec<i64>,
+    pub attached_image_count: usize,
+    pub skipped_count: usize,
+    pub warnings: Vec<String>,
+    pub nodes: Vec<NodeSummary>,
+    pub state: ContinuousCaptureStateDto,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum WorkspaceTarget {

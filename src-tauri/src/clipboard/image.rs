@@ -623,10 +623,18 @@ mod windows_img {
     }
 
     pub fn capture_images() -> Result<Vec<CapturedImage>> {
+        capture_images_with_rtf(true)
+    }
+
+    pub fn capture_pure_images() -> Result<Vec<CapturedImage>> {
+        capture_images_with_rtf(false)
+    }
+
+    fn capture_images_with_rtf(allow_rtf: bool) -> Result<Vec<CapturedImage>> {
         let png_fmt = register("PNG").ok();
         let jfif_fmt = register("JFIF").ok();
         let jpeg_fmt = register("image/jpeg").ok();
-        let rtf_fmt = register(RTF_FORMAT).ok();
+        let rtf_fmt = allow_rtf.then(|| register(RTF_FORMAT).ok()).flatten();
 
         enum RawClipboardPayload {
             Encoded(Vec<u8>),
@@ -824,12 +832,19 @@ mod windows_img {
                 owned.release_ownership();
             }
             Ok(())
-        })
+        })?;
+        super::super::mark_self_write();
+        Ok(())
     }
 }
 
 #[cfg(windows)]
-pub use windows_img::{capture_images, publish_image};
+pub use windows_img::{capture_images, capture_pure_images, publish_image};
+
+#[cfg(not(windows))]
+pub fn capture_pure_images() -> Result<Vec<CapturedImage>> {
+    capture_images()
+}
 
 #[cfg(not(windows))]
 pub fn capture_images() -> Result<Vec<CapturedImage>> {

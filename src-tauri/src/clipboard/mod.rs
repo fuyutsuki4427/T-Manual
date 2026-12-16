@@ -1,5 +1,29 @@
 pub mod image;
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+static SELF_WRITE_SEQUENCE: AtomicU32 = AtomicU32::new(0);
+static HAS_SELF_WRITE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+pub fn clipboard_sequence_number() -> u32 {
+    unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+#[cfg(not(windows))]
+pub fn clipboard_sequence_number() -> u32 {
+    0
+}
+
+pub fn mark_self_write() {
+    SELF_WRITE_SEQUENCE.store(clipboard_sequence_number(), Ordering::Release);
+    HAS_SELF_WRITE.store(true, Ordering::Release);
+}
+
+pub fn is_self_write(seq: u32) -> bool {
+    HAS_SELF_WRITE.load(Ordering::Acquire) && SELF_WRITE_SEQUENCE.load(Ordering::Acquire) == seq
+}
+
 pub const RTF_FORMAT: &str = "Rich Text Format";
 pub const HTML_FORMAT: &str = "HTML Format";
 
@@ -171,6 +195,9 @@ mod windows {
         })();
         if !transferred && !unsafe { GlobalFree(handle) }.is_null() {
             return finish(result, Err(win_error("CLIPBOARD_ERROR", "GlobalFree")));
+        }
+        if result.is_ok() {
+            super::mark_self_write();
         }
         result
     }

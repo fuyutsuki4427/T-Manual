@@ -18,7 +18,7 @@ pub(super) fn migrate_nodes(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn normalize_tags(tags: Vec<String>) -> Vec<String> {
+pub(crate) fn normalize_tags(tags: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     tags.iter()
         .map(|tag| tag.trim())
@@ -91,7 +91,7 @@ pub(super) fn node(conn: &Connection, id: i64) -> Result<NodeSummary> {
     ), "Node", id)
 }
 
-pub(super) fn ensure_node(conn: &Connection, id: i64) -> Result<()> {
+pub(crate) fn ensure_node(conn: &Connection, id: i64) -> Result<()> {
     require_row(conn.query_row("SELECT 1 FROM nodes WHERE id = ?1", [id], |_| Ok(())), "Node", id)
 }
 

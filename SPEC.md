@@ -2,10 +2,11 @@
 
 ## 1. Product Goal & Hard Constraints
 - Target environment: **Windows 10 21H2 (pure offline intranet)**, **WPS Commercial 12.1.x**, corporate transparent file encryption (DLP), **WebView2 Runtime installed**.
-- Delivery: Portable green desktop executable (`src-tauri/target/release/t-manual.exe`) built with **Tauri 2 (Rust backend)** + **Vue 3 + TypeScript + Tailwind CSS v4 (frontend)** + **embedded SQLite**.
+- Delivery: Portable green desktop executable (`src-tauri/target/release/t-manual.exe`), standardized via `scripts/refresh-portable.ps1` (`pnpm release:portable`) into `release/portable/T-Manual.exe` (preserving `release/portable/data/`) plus clean archive `release/T-Manual-v0.1.0-win10-portable.zip` (excluding `data/`), built with **Tauri 2 (Rust backend)** + **Vue 3 + TypeScript + Tailwind CSS v4 (frontend)** + **embedded SQLite**.
 - Core workflows:
-  1. **Template Authoring**: Copy manual section from WPS (`Ctrl+C`) -> Paste into nested chapter tree node (`normal` or `parallel`, with custom tags & condition notes) -> Highlight & bind variables (`global_text` or `exact_occurrence`) -> Switch model preset -> One-click export single chapter to Word (`.docx` / `.doc` / `.rtf`) or copy replaced RTF back to Windows Clipboard -> `Ctrl+V` into WPS with **100% native format preservation** (floating tables, borders, fonts, grouped annotated images with editable/rotated callout numbers).
-  2. **Manual Assembly (`说明书组装`)**: Open full-width 3-column assembly workstation (default unchecked + one-click restore last selection) -> Select normal chapters and choose parallel sibling variants (default single-select mutex per group with per-group multi-select switch) while previewing single chapters or the continuous assembled flow -> Review & edit unified variables across all selected chapters -> One-click export merged full Word document (`.docx` / `.doc` via headless WPS/Word COM `InsertFile`, flow-continuous paragraph joining without forced page breaks or injected headings) or send to the Ordered Copy Queue.
+  1. **Continuous Capture (`连续采集模式`)**: Open always-on-top non-focus-stealing mini floating widget (`index.html?mode=capture`, window label `capture-floating`) -> Continuously select & `Ctrl+C` in WPS/Word -> Debounced Win32 clipboard sequence watcher automatically collects RTF fragments (preserving original RTF bytes & HTML preview) and optional pure images while ignoring plain text & self-writes, auto-pausing after 15 minutes of inactivity, and persisting drafts in `data/capture_staging.db` -> Click "完成整理" to open the main-window Batch Organizing Workbench for first-line title suggestions, heading-number hierarchy inference (`Tab`/`Shift+Tab` adjustable), session & library SHA-256 duplicate detection, batch tagging/kind toggling, pure-image parallel-attachment routing, and atomic batch commit to Master or Preassembly workspaces.
+  2. **Template Authoring**: Copy manual section from WPS (`Ctrl+C`) -> Paste into nested chapter tree node (`normal` or `parallel`, with custom tags, condition notes & parallel reserve images) -> Highlight & bind variables in table-aware editor (`global_text` with per-fragment decoupling or `exact_occurrence`) -> Switch model preset -> Quick-open in Word, export single chapter (`.docx` / `.doc` / `.rtf`), or copy replaced RTF back to Windows Clipboard -> `Ctrl+V` into WPS with **100% native format preservation**.
+  3. **Manual Assembly (`说明书组装`) & Preassembly Handoff (`.tmpre`)**: Full-width 3-column assembly workstation -> Select normal chapters and choose parallel sibling variants -> Review unified variables -> Export merged full Word document, send to Ordered Copy Queue, or export a `.tmpre` preassembly handoff package with global/chapter/gap notes for isolated local editing in `data/preassemblies/`.
 
 ## 2. Non-Negotiable Backend Invariants
 1. **Byte-Preserving RTF Engine (`&[u8]`)**:
@@ -139,10 +140,35 @@ All errors serialize as `AppError { code: String, message: String }`.
 32. `set_preset_values(presetId: i64, values: VariableValues) -> PresetDto`
 33. `delete_preset(id: i64) -> ()`
 
-## 5. Acceptance Criteria & Automated Test Coverage (40 Rust Tests)
+### Continuous Capture (`continuous_capture`)
+- **Staging Persistence**: Dedicated SQLite database at `<data_dir>/capture_staging.db` (`DELETE` + `FULL` pragmas), completely isolated from Master/Preassembly backups until explicit commit.
+- **Events**:
+  - `continuous-capture://updated` -> `ContinuousCaptureStateDto`
+  - `continuous-capture://open-workbench` -> `ContinuousCaptureStateDto`
+- **Commands**:
+  - `get_continuous_capture_state(target?: WorkspaceTarget) -> ContinuousCaptureStateDto`
+  - `start_continuous_capture(target: WorkspaceTarget, captureImages?: bool, idleTimeoutSecs?: u64, openFloating?: bool) -> ContinuousCaptureStateDto`
+  - `pause_continuous_capture() -> ContinuousCaptureStateDto`
+  - `resume_continuous_capture() -> ContinuousCaptureStateDto`
+  - `stop_continuous_capture(closeFloating?: bool, focusMain?: bool, openWorkbench?: bool) -> ContinuousCaptureStateDto`
+  - `set_continuous_capture_options(target?: WorkspaceTarget, captureImages?: bool, idleTimeoutSecs?: u64) -> ContinuousCaptureStateDto`
+  - `toggle_capture_floating_window(open?: bool) -> ContinuousCaptureStateDto`
+  - `undo_last_capture_item() -> ContinuousCaptureStateDto`
+  - `delete_capture_items(ids: Vec<String>) -> ContinuousCaptureStateDto`
+  - `clear_capture_session() -> ContinuousCaptureStateDto`
+  - `update_capture_item(input: UpdateCaptureItemInput) -> ContinuousCaptureStateDto`
+  - `batch_update_capture_items(input: BatchUpdateCaptureItemsInput) -> ContinuousCaptureStateDto`
+  - `reorder_capture_items(ids: Vec<String>) -> ContinuousCaptureStateDto`
+  - `auto_infer_capture_hierarchy() -> ContinuousCaptureStateDto`
+  - `get_capture_item_preview(id: String) -> CaptureItemPreviewDto`
+  - `commit_capture_session(input: CommitCaptureSessionInput) -> CommitCaptureResult`
+
+## 5. Acceptance Criteria & Automated Test Coverage (76 Rust Tests)
 All verified via `cargo test --offline --manifest-path src-tauri/Cargo.toml`:
-1. **Byte-preservation & WPS quirks**: `\binN` raw/NUL bytes preserved bit-for-bit; `\uc1` delimiter & leading spaces preserved; `\ansicpg0`, unsigned `\uN`, surrogate pairs, rotated WPS labels, and explicit insets verified.
-2. **Non-cascading, conflict & isolation**: `A100 -> A200` + `A200 -> A300` non-cascading; overlapping spans always blocked; `Body` / `TableCell` / `ShapeText` isolation & excluded ancestor skipping verified.
-3. **HTML preview sanitizer**: byte-offset `CF_HTML` extraction with Chinese text, script/event stripping, temp-root-only image capture, BMP/PNG asset compression & deduplication.
-4. **SQLite, tags, parallel chapters & compression**: CRUD, cycle rejection, tag normalization/rename/delete on root & child nodes, `parallel` kind validation/root-reset/duplication, legacy 8-col -> 9-col migration & backup validation, deduplicated `rtf_blobs` compression & `compact_database` space reclamation.
-5. **Word COM export & multi-chapter assembly**: single-chapter `.rtf` / `.docx` export, multi-chapter assembly preview aggregation & binding error gating, and real Windows WPS/Word COM 3-chapter merge test verifying all chapters appear in `word/document.xml` with post-table text kept cleanly outside `<w:tbl>`.
+1. **Byte-preservation, tables & WPS quirks**: `\binN` raw/NUL bytes preserved bit-for-bit; `\uc1` delimiter & leading spaces preserved; `\ansicpg0`, unsigned `\uN`, surrogate pairs, rotated WPS labels, explicit insets, structured table layout spans, and EMF/picture extraction verified.
+2. **Non-cascading, conflict & isolation**: `A100 -> A200` + `A200 -> A300` non-cascading; overlapping spans always blocked; `Body` / `TableCell` / `ShapeText` isolation, global rule decoupling & exclusions, and excluded ancestor skipping verified.
+3. **HTML preview sanitizer**: byte-offset `CF_HTML` extraction with Chinese text, script/event stripping, temp-root-only image capture, RTF picture backfill, and BMP/PNG asset compression & deduplication.
+4. **SQLite, tags, parallel chapters/images & compression**: CRUD, cycle rejection, tag normalization/rename/delete, `parallel` kind validation/root-reset/duplication, `node_parallel_images` CRUD & isolation, legacy migrations & backup validation, deduplicated `rtf_blobs` compression & `compact_database` space reclamation.
+5. **Word COM export, quick open & multi-chapter assembly**: single-chapter `.rtf` / `.docx` export, quick-open temp cleanup, multi-chapter assembly preview aggregation & binding error gating, and real Windows WPS/Word COM 3-chapter merge test.
+6. **Preassembly handoff workspaces (`.tmpre`)**: package integrity/tamper checks, isolated workspace routing, gap note anchoring, autosave & dirty revision tracking.
+7. **Continuous Capture**: RTF content classification, first-line title & heading numbering depth inference, SQLite staging reload & batch editing, session & library duplicate hash lookup, transactional commit to both Master and Preassembly workspaces (nested hierarchy, parallel root downgrade, pure-image attachment, rollback on staging clear error).

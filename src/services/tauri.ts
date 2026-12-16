@@ -1,10 +1,16 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import type {
   AppInfo,
   BackupResult,
+  BatchUpdateCaptureItemsInput,
+  CaptureItemPreviewDto,
   CaptureResult,
+  CommitCaptureResult,
+  CommitCaptureSessionInput,
   CompactResult,
+  ContinuousCaptureStateDto,
   CopyResult,
   CreateBindingInput,
   CreateBindingResult,
@@ -31,6 +37,7 @@ import type {
   RenderPreviewResult,
   UpdateBindingInput,
   UpdateBindingResult,
+  UpdateCaptureItemInput,
   UpdateNodeInput,
   UpdatePreassemblyMetaInput,
   UpsertPreassemblyNoteInput,
@@ -430,4 +437,51 @@ export const api = {
   importBackupZip: (zipPath: string) =>
     invoke<BackupResult>('import_backup_zip', { zipPath }),
   compactDatabase: () => invoke<CompactResult>('compact_database'),
+};
+
+export const continuousCaptureApi = {
+  getState: (target: WorkspaceTarget) =>
+    invoke<ContinuousCaptureStateDto>('get_continuous_capture_state', { target }),
+  start: (target: WorkspaceTarget, captureImages?: boolean | null, openFloating?: boolean | null) =>
+    invoke<ContinuousCaptureStateDto>('start_continuous_capture', {
+      target,
+      captureImages: captureImages ?? null,
+      openFloating: openFloating ?? null,
+    }),
+  pause: () => invoke<ContinuousCaptureStateDto>('pause_continuous_capture'),
+  resume: () => invoke<ContinuousCaptureStateDto>('resume_continuous_capture'),
+  stop: (opts?: { closeFloating?: boolean; focusMain?: boolean; openWorkbench?: boolean }) =>
+    invoke<ContinuousCaptureStateDto>('stop_continuous_capture', {
+      closeFloating: opts?.closeFloating ?? null,
+      focusMain: opts?.focusMain ?? null,
+      openWorkbench: opts?.openWorkbench ?? null,
+    }),
+  setOptions: (captureImages: boolean) =>
+    invoke<ContinuousCaptureStateDto>('set_continuous_capture_options', { captureImages }),
+  toggleFloatingWindow: (open: boolean) =>
+    invoke<ContinuousCaptureStateDto>('toggle_capture_floating_window', { open }),
+  undoLast: () => invoke<ContinuousCaptureStateDto>('undo_last_capture_item'),
+  deleteItems: (ids: string[]) =>
+    invoke<ContinuousCaptureStateDto>('delete_capture_items', { ids }),
+  clearSession: () => invoke<ContinuousCaptureStateDto>('clear_capture_session'),
+  updateItem: (input: UpdateCaptureItemInput) =>
+    invoke<ContinuousCaptureStateDto>('update_capture_item', { input }),
+  batchUpdateItems: (input: BatchUpdateCaptureItemsInput) =>
+    invoke<ContinuousCaptureStateDto>('batch_update_capture_items', { input }),
+  reorderItems: (ids: string[]) =>
+    invoke<ContinuousCaptureStateDto>('reorder_capture_items', { ids }),
+  autoInferHierarchy: () =>
+    invoke<ContinuousCaptureStateDto>('auto_infer_capture_hierarchy'),
+  getItemPreview: (id: string) =>
+    invoke<CaptureItemPreviewDto>('get_capture_item_preview', { id }),
+  commitSession: (input: CommitCaptureSessionInput) =>
+    invoke<CommitCaptureResult>('commit_capture_session', { input }),
+  onUpdated: (handler: (state: ContinuousCaptureStateDto) => void): Promise<UnlistenFn> =>
+    listen<ContinuousCaptureStateDto>('continuous-capture://updated', (event) => {
+      handler(event.payload);
+    }),
+  onOpenWorkbench: (handler: (state: ContinuousCaptureStateDto) => void): Promise<UnlistenFn> =>
+    listen<ContinuousCaptureStateDto>('continuous-capture://open-workbench', (event) => {
+      handler(event.payload);
+    }),
 };

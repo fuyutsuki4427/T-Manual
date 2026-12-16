@@ -633,6 +633,32 @@ impl Database {
             .transpose()
     }
 
+    pub fn find_nodes_by_fragment_hashes(
+        &self,
+        hashes: &[String],
+    ) -> Result<HashMap<String, Vec<CaptureDuplicateMatchDto>>> {
+        let conn = self.connection()?;
+        let distinct: HashSet<_> = hashes.iter().collect();
+        let distinct: Vec<_> = distinct.into_iter().collect();
+        let mut matches = HashMap::<String, Vec<CaptureDuplicateMatchDto>>::new();
+        for chunk in distinct.chunks(500) {
+            let parameters = vec!["?"; chunk.len()].join(", ");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT f.content_hash, n.id, n.title FROM fragments f
+                 JOIN nodes n ON n.id = f.node_id
+                 WHERE f.content_hash IN ({parameters}) ORDER BY n.id ASC"
+            ))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+            while let Some(row) = rows.next()? {
+                matches.entry(row.get(0)?).or_default().push(CaptureDuplicateMatchDto {
+                    node_id: row.get(1)?,
+                    title: row.get(2)?,
+                });
+            }
+        }
+        Ok(matches)
+    }
+
     pub fn save_fragment(
         &self,
         node_id: i64,

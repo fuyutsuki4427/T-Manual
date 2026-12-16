@@ -5,12 +5,19 @@ import {
   ArrowLeft,
   BookOpen,
   CheckCircle2,
+  ClipboardPlus,
   Layers,
   ListOrdered,
   SlidersHorizontal,
   XCircle,
 } from 'lucide-vue-next';
-import { api as masterApi, createWorkspaceApi, formatError } from './services/tauri';
+import type { UnlistenFn } from '@tauri-apps/api/event';
+import {
+  api as masterApi,
+  continuousCaptureApi,
+  createWorkspaceApi,
+  formatError,
+} from './services/tauri';
 import { provideWorkspaceApi } from './composables/useWorkspaceApi';
 import { usePreassemblyEditor } from './composables/usePreassemblyEditor';
 import PreassemblyLibrary from './components/preassembly/PreassemblyLibrary.vue';
@@ -20,6 +27,8 @@ import type {
   AppInfo,
   BindingMode,
   BindingScope,
+  CommitCaptureResult,
+  ContinuousCaptureStateDto,
   CopyQueueItem,
   CreateNodeInput,
   FragmentDetail,
@@ -41,6 +50,7 @@ import CopyQueueDrawer from './components/CopyQueueDrawer.vue';
 import PresetManagerModal from './components/PresetManagerModal.vue';
 import BackupModal from './components/BackupModal.vue';
 import ConfirmModal from './components/ConfirmModal.vue';
+import ContinuousCaptureWorkbench from './components/ContinuousCaptureWorkbench.vue';
 
 const props = defineProps<{ workspaceId?: string; suspended?: boolean }>();
 const emit = defineEmits<{ 'open-workspace': [id: string]; 'close-workspace': [] }>();
@@ -81,6 +91,10 @@ const libraryRef = ref<InstanceType<typeof PreassemblyLibrary> | null>(null);
 const taskTreeRef = ref<InstanceType<typeof PreassemblyTaskTree> | null>(null);
 const presetModalOpen = ref(false);
 const backupModalOpen = ref(false);
+const captureWorkbenchOpen = ref(false);
+const continuousCaptureState = ref<ContinuousCaptureStateDto | null>(null);
+let unlistenCaptureUpdated: UnlistenFn | null = null;
+let unlistenCaptureOpenWorkbench: UnlistenFn | null = null;
 const queueOpen = ref(false);
 const treeModalOpen = ref(false);
 const copyQueue = ref<CopyQueueItem[]>([]);
@@ -1396,6 +1410,57 @@ async function switchView(view: 'editor' | 'library' | 'assembly') {
   if (await flushEdits()) activeView.value = view;
 }
 
+const captureStagedCount = computed(() => continuousCaptureState.value?.items.length ?? 0);
+const isCaptureRunning = computed(() => continuousCaptureState.value?.status === 'capturing');
+
+async function refreshContinuousCaptureState() {
+  try {
+    continuousCaptureState.value = await continuousCaptureApi.getState(api.target);
+  } catch {
+    // Non-fatal on startup or browser preview
+  }
+}
+
+async function openCaptureWorkbench() {
+  await refreshContinuousCaptureState();
+  captureWorkbenchOpen.value = true;
+}
+
+async function handleCaptureCommitted(result: CommitCaptureResult) {
+  continuousCaptureState.value = result.state;
+  nodes.value = result.nodes;
+  workspaceRef.value?.clearImageCaches();
+  await refreshGlobalState();
+  if (workspaceId) {
+    await project.load();
+  }
+  treeRef.value?.expandAll();
+  if (result.createdNodeIds.length > 0) {
+    selectedNodeId.value = result.createdNodeIds[0];
+  }
+  const parts: string[] = [];
+  if (result.createdNodeIds.length > 0) parts.push(`新建 ${result.createdNodeIds.length} 个章节`);
+  if (result.attachedImageCount > 0) parts.push(`挂载 ${result.attachedImageCount} 张并行图`);
+  if (result.skippedCount > 0) parts.push(`跳过 ${result.skippedCount} 项`);
+  const summaryText = parts.length > 0 ? `批量入库完成：${parts.join('，')}` : '未写入新内容';
+  notify(summaryText, 'success');
+  for (const w of result.warnings.slice(0, 3)) {
+    notify(w, 'info');
+  }
+  if (result.state.items.length === 0) {
+    captureWorkbenchOpen.value = false;
+  }
+}
+
+watch(
+  () => props.suspended,
+  (suspended) => {
+    if (!suspended) {
+      void refreshContinuousCaptureState();
+    }
+  }
+);
+
 onMounted(async () => {
   syncWorkstationWidth();
   if (typeof ResizeObserver !== 'undefined' && workstationRef.value) {
@@ -1407,7 +1472,22 @@ onMounted(async () => {
   window.addEventListener('resize', syncWorkstationWidth);
 
   try {
+    unlistenCaptureUpdated = await continuousCaptureApi.onUpdated((next) => {
+      continuousCaptureState.value = next;
+    });
+    unlistenCaptureOpenWorkbench = await continuousCaptureApi.onOpenWorkbench((next) => {
+      continuousCaptureState.value = next;
+      if (!props.suspended) {
+        captureWorkbenchOpen.value = true;
+      }
+    });
+  } catch {
+    // Ignore outside Tauri runtime
+  }
+
+  try {
     await refreshGlobalState();
+    await refreshContinuousCaptureState();
     if (workspaceId) await project.load();
     treeRef.value?.expandAll();
     if (nodes.value.length > 0 && selectedNodeId.value === null) {
@@ -1424,6 +1504,10 @@ onBeforeUnmount(() => {
   workstationResizeObserver?.disconnect();
   workstationResizeObserver = null;
   window.removeEventListener('resize', syncWorkstationWidth);
+  unlistenCaptureUpdated?.();
+  unlistenCaptureUpdated = null;
+  unlistenCaptureOpenWorkbench?.();
+  unlistenCaptureOpenWorkbench = null;
 });
 </script>
 
@@ -1478,6 +1562,34 @@ onBeforeUnmount(() => {
           <ArrowLeft v-if="activeView === 'assembly'" class="h-3.5 w-3.5 shrink-0" />
           <Layers v-else class="h-3.5 w-3.5 shrink-0" />
           {{ activeView === 'assembly' ? '返回模板编辑' : '说明书组装' }}
+        </button>
+
+        <button
+          type="button"
+          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors"
+          :class="
+            isCaptureRunning
+              ? 'border-emerald-500 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+              : captureStagedCount > 0
+                ? 'border-sky-300 bg-sky-50 text-sky-700 hover:bg-sky-100'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+          "
+          title="开启连续采集悬浮窗或在批量整理台集中入库"
+          @click="openCaptureWorkbench"
+        >
+          <span
+            v-if="isCaptureRunning"
+            class="h-2 w-2 shrink-0 rounded-full bg-emerald-500 animate-pulse"
+          />
+          <ClipboardPlus v-else class="h-3.5 w-3.5 shrink-0 text-sky-600" />
+          {{ isCaptureRunning ? '连续采集中' : '连续采集' }}
+          <span
+            v-if="captureStagedCount > 0"
+            class="rounded-full px-1.5 py-0.2 text-[10px] font-bold text-white"
+            :class="isCaptureRunning ? 'bg-emerald-600' : 'bg-sky-600'"
+          >
+            {{ captureStagedCount }}
+          </span>
         </button>
 
         <button
@@ -1754,6 +1866,17 @@ onBeforeUnmount(() => {
       @export-zip="handleExportZip"
       @import-zip="handleImportZip"
       @compact-db="handleCompactDatabase"
+    />
+
+    <ContinuousCaptureWorkbench
+      :open="captureWorkbenchOpen"
+      :target="api.target"
+      :state="continuousCaptureState"
+      :existing-nodes="nodes"
+      @close="captureWorkbenchOpen = false"
+      @state-changed="continuousCaptureState = $event"
+      @committed="handleCaptureCommitted"
+      @notify="notify($event.text, $event.kind)"
     />
 
     <ConfirmModal
