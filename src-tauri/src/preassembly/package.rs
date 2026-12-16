@@ -1,5 +1,6 @@
 use super::{new_id, sha256};
 use crate::db::{collect, json_column, now, preassembly, storage, Database};
+use crate::db::languages::{register_fragment_languages, DEFAULT_LANG};
 use crate::error::{AppError, Result};
 use crate::models::*;
 use rusqlite::{params, Connection};
@@ -65,6 +66,8 @@ struct Document {
     overrides: BTreeMap<String,String>,
     nodes: Vec<PackNode>,
     fragments: Vec<PackFragment>,
+    #[serde(default)]
+    languages: Vec<PackLanguage>,
     preview_assets: Vec<PackPreviewAsset>,
     parallel_images: Vec<PackParallelImage>,
     variables: Vec<PackVariable>,
@@ -94,6 +97,8 @@ struct PackNode {
 struct PackFragment {
     id: i64,
     node_id: i64,
+    #[serde(default = "default_pack_lang")]
+    lang: String,
     content_hash: String,
     parser_version: i64,
     plain_text: String,
@@ -103,6 +108,22 @@ struct PackFragment {
     created_at: String,
     updated_at: String,
     asset_hashes: Vec<String>,
+}
+
+fn default_pack_lang() -> String {
+    DEFAULT_LANG.to_owned()
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PackLanguage {
+    code: String,
+    name: String,
+    short_label: String,
+    sort_order: i64,
+    is_default: bool,
+    is_builtin: bool,
+    created_at: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -297,9 +318,15 @@ fn snapshot(
     parent_first(&document.nodes)?;
     let node_ids = serde_json::to_string(&content_ids)?;
 
+    document.languages = collect(conn,
+        "SELECT code, name, short_label, sort_order, is_default, is_builtin, created_at
+         FROM languages ORDER BY sort_order, code", [], |row| Ok(PackLanguage {
+            code: row.get(0)?, name: row.get(1)?, short_label: row.get(2)?, sort_order: row.get(3)?,
+            is_default: row.get(4)?, is_builtin: row.get(5)?, created_at: row.get(6)?,
+        }))?;
     let mut fragments = conn.prepare(
         "SELECT id, node_id, content_hash, parser_version, plain_text, preview_html, rtf_meta_json,
-                global_decoupled, created_at, updated_at
+                global_decoupled, created_at, updated_at, lang
          FROM fragments WHERE node_id IN (SELECT value FROM json_each(?1)) ORDER BY id",
     )?;
     let mut rows = fragments.query([&node_ids])?;
@@ -307,19 +334,19 @@ fn snapshot(
     while let Some(row) = rows.next()? {
         let node_id = row.get(1)?;
         let hash: String = row.get(2)?;
-        let raw = db.raw_fragment(node_id)?;
+        let id = row.get(0)?;
+        let raw = db.raw_fragment_by_id(id)?;
         if sha256(&raw) != hash {
             return Err(invalid("Stored RTF hash does not match its bytes"));
         }
         payloads.entry(blob_path(&hash)).or_insert(raw);
-        let id = row.get(0)?;
         let asset_hashes: Vec<String> = collect(conn,
             "SELECT asset_hash FROM fragment_assets WHERE fragment_id = ?1 ORDER BY asset_hash",
             [id], |row| row.get(0),
         )?;
         assets.extend(asset_hashes.iter().cloned());
         document.fragments.push(PackFragment {
-            id, node_id, content_hash: hash, parser_version: row.get(3)?, plain_text: row.get(4)?,
+            id, node_id, lang: row.get(10)?, content_hash: hash, parser_version: row.get(3)?, plain_text: row.get(4)?,
             preview_html: row.get(5)?, rtf_meta_json: row.get(6)?, global_decoupled: row.get(7)?,
             created_at: row.get(8)?, updated_at: row.get(9)?, asset_hashes,
         });
@@ -475,8 +502,20 @@ impl Package {
         let doc = &self.document;
         parent_first(&doc.nodes)?;
         let preview_hashes: HashSet<_> = doc.preview_assets.iter().map(|asset| &asset.content_hash).collect();
+        let mut language_codes = HashSet::new();
+        for language in &doc.languages {
+            if language.code.trim().is_empty() || language.name.trim().is_empty()
+                || !language_codes.insert(&language.code)
+            {
+                return Err(invalid("Invalid or duplicate language definition"));
+            }
+        }
         let mut referenced = HashSet::new();
+        let mut fragment_keys = HashSet::new();
         for fragment in &doc.fragments {
+            if fragment.lang.trim().is_empty() || !fragment_keys.insert((fragment.node_id, &fragment.lang)) {
+                return Err(invalid("Invalid or duplicate fragment language for chapter"));
+            }
             let path = blob_path(&fragment.content_hash);
             if !is_hex(&fragment.content_hash, 64) || !self.payloads.contains_key(&path) {
                 return Err(invalid(format!("Missing or invalid RTF blob {path}")));
@@ -526,6 +565,17 @@ impl Package {
                     serde_json::to_string(&node.tags)?, node.kind, node.created_at, node.updated_at],
             )?;
         }
+        for language in &doc.languages {
+            tx.execute(
+                "INSERT INTO languages(code, name, short_label, sort_order, is_default, is_builtin, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(code) DO UPDATE SET name = excluded.name, short_label = excluded.short_label,
+                     sort_order = excluded.sort_order, is_default = excluded.is_default,
+                     is_builtin = excluded.is_builtin, created_at = excluded.created_at",
+                params![language.code, language.name, language.short_label, language.sort_order,
+                    language.is_default || language.code == DEFAULT_LANG, language.is_builtin, language.created_at],
+            )?;
+        }
         let mut inserted_blobs = HashSet::new();
         for fragment in &doc.fragments {
             if inserted_blobs.insert(&fragment.content_hash) {
@@ -533,14 +583,15 @@ impl Package {
                     &self.payloads[&blob_path(&fragment.content_hash)], &fragment.created_at)?;
             }
             tx.execute(
-                "INSERT INTO fragments(id, node_id, raw_rtf, content_hash, parser_version, plain_text,
+                "INSERT INTO fragments(id, node_id, lang, raw_rtf, content_hash, parser_version, plain_text,
                     preview_html, rtf_meta_json, global_decoupled, created_at, updated_at)
-                 VALUES (?1, ?2, x'', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 VALUES (?1, ?2, ?11, x'', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![fragment.id, fragment.node_id, fragment.content_hash, fragment.parser_version,
                     fragment.plain_text, fragment.preview_html, fragment.rtf_meta_json,
-                    fragment.global_decoupled, fragment.created_at, fragment.updated_at],
+                    fragment.global_decoupled, fragment.created_at, fragment.updated_at, fragment.lang],
             )?;
         }
+        register_fragment_languages(&tx)?;
         for asset in &doc.preview_assets {
             let data = storage::encode_asset(self.asset(&asset.asset_path, &asset.sha256)?.to_vec())?;
             tx.execute("INSERT INTO preview_assets(content_hash, mime_type, data, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -754,7 +805,6 @@ fn open_checked(file: &mut BufReader<File>) -> Result<CheckedZip<'_>> {
     if [manifest.stats.node_count, manifest.stats.fragment_count, manifest.stats.parallel_node_count,
         manifest.stats.variable_count, manifest.stats.preset_count, manifest.stats.note_count]
         .into_iter().any(|value| value < 0)
-        || manifest.stats.fragment_count > manifest.stats.node_count
         || manifest.stats.parallel_node_count > manifest.stats.node_count
     {
         return Err(invalid("Invalid preassembly manifest statistics"));

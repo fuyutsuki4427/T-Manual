@@ -1,5 +1,6 @@
 mod backup;
 mod fragments;
+pub(crate) mod languages;
 mod library;
 pub(crate) mod nodes;
 pub(crate) mod parallel_images;
@@ -12,6 +13,36 @@ use rusqlite::{Connection, OptionalExtension, Params, Row};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+const FRAGMENTS_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS fragments(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    lang TEXT NOT NULL DEFAULT 'zh',
+    raw_rtf BLOB NOT NULL,
+    content_hash TEXT NOT NULL,
+    parser_version INTEGER NOT NULL,
+    plain_text TEXT NOT NULL,
+    preview_html TEXT NULL,
+    rtf_meta_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    global_decoupled INTEGER NOT NULL DEFAULT 0 CHECK(global_decoupled IN (0, 1)),
+    UNIQUE(node_id, lang)
+);
+"#;
+
+const LANGUAGES_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS languages(
+    code TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    short_label TEXT NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    is_default INTEGER NOT NULL DEFAULT 0 CHECK(is_default IN (0, 1)),
+    is_builtin INTEGER NOT NULL DEFAULT 0 CHECK(is_builtin IN (0, 1)),
+    created_at TEXT NOT NULL
+);
+"#;
+
 const SCHEMA: &[&str] = &[r#"
 CREATE TABLE IF NOT EXISTS nodes(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -23,19 +54,6 @@ CREATE TABLE IF NOT EXISTS nodes(
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'normal' CHECK(kind IN ('normal','parallel'))
-);
-CREATE TABLE IF NOT EXISTS fragments(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    node_id INTEGER NOT NULL UNIQUE REFERENCES nodes(id) ON DELETE CASCADE,
-    raw_rtf BLOB NOT NULL,
-    content_hash TEXT NOT NULL,
-    parser_version INTEGER NOT NULL,
-    plain_text TEXT NOT NULL,
-    preview_html TEXT NULL,
-    rtf_meta_json TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    global_decoupled INTEGER NOT NULL DEFAULT 0 CHECK(global_decoupled IN (0, 1))
 );
 CREATE TABLE IF NOT EXISTS preview_assets(
     content_hash TEXT PRIMARY KEY,
@@ -83,7 +101,7 @@ CREATE TABLE IF NOT EXISTS preset_values(
     value TEXT NOT NULL,
     PRIMARY KEY(preset_id, variable_id)
 );
-"#, storage::RTF_BLOBS_SCHEMA, parallel_images::PARALLEL_IMAGES_SCHEMA, fragments::GLOBAL_BINDINGS_SCHEMA];
+"#, FRAGMENTS_SCHEMA, LANGUAGES_SCHEMA, storage::RTF_BLOBS_SCHEMA, parallel_images::PARALLEL_IMAGES_SCHEMA, fragments::GLOBAL_BINDINGS_SCHEMA];
 
 pub struct Database {
     conn: Option<Connection>,
@@ -131,6 +149,7 @@ impl Database {
         })?;
         nodes::migrate_nodes(&conn)?;
         parallel_images::migrate_parallel_images(&conn)?;
+        languages::migrate_languages(&conn)?;
         storage::migrate_storage(&conn)?;
         fragments::refresh_non_editable_metadata(&conn)?;
         fragments::migrate_global_bindings(&conn)?;

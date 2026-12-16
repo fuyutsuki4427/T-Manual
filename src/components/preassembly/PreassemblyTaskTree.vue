@@ -25,6 +25,7 @@ import {
   X,
 } from 'lucide-vue-next';
 import type {
+  LanguageDto,
   NodeSummary,
   PreassemblyNodeTaskDto,
   PreassemblyNoteDto,
@@ -37,6 +38,8 @@ const props = defineProps<{
   selectedNodeId: number | null;
   notes: PreassemblyNoteDto[];
   nodeTasks: PreassemblyNodeTaskDto[];
+  languages?: LanguageDto[];
+  activeLang?: string;
 }>();
 
 const emit = defineEmits<{
@@ -62,6 +65,17 @@ const emit = defineEmits<{
 
 type FilterMode = 'all' | 'pending' | 'with_notes';
 const filterMode = ref<FilterMode>('all');
+
+const langLabelMap = computed(() => {
+  const map = new Map<string, string>();
+  for (const l of props.languages ?? []) {
+    map.set(l.code, l.shortLabel || l.code.toUpperCase());
+  }
+  return map;
+});
+const activeLangShort = computed(
+  () => langLabelMap.value.get(props.activeLang ?? 'zh') ?? (props.activeLang ?? 'zh').toUpperCase(),
+);
 const searchQuery = ref('');
 const exportScopeMode = ref(false);
 
@@ -780,6 +794,27 @@ defineExpose({
                 ]"
               >
                 {{ row.node.title }}
+              </span>
+
+              <span
+                v-if="(row.node.availableLangs?.length ?? 0) > 0 && !row.node.hasFragment"
+                class="shrink-0 rounded bg-amber-50 px-1 py-0 text-[9px] leading-4 font-semibold text-amber-700 ring-1 ring-amber-200"
+                :title="`该章节暂缺「${activeLangShort}」正文`"
+              >
+                缺{{ activeLangShort }}
+              </span>
+              <span
+                v-else-if="(row.node.availableLangs?.length ?? 0) > 1"
+                class="inline-flex shrink-0 items-center gap-0.5"
+              >
+                <span
+                  v-for="code in (row.node.availableLangs ?? []).slice(0, 3)"
+                  :key="code"
+                  class="rounded-sm px-1 py-0 text-[9px] leading-4 font-semibold"
+                  :class="code === (activeLang ?? 'zh') ? 'bg-blue-100 text-blue-700' : 'bg-slate-100 text-slate-500'"
+                >
+                  {{ langLabelMap.get(code) ?? code.toUpperCase() }}
+                </span>
               </span>
 
               <span

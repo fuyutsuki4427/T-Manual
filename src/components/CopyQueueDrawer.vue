@@ -16,6 +16,7 @@ const props = defineProps<{
   currentIndex: number;
   presetName: string;
   copying: boolean;
+  activeLangName?: string;
 }>();
 
 const emit = defineEmits<{
@@ -39,7 +40,15 @@ const currentItem = computed(() => props.items[props.currentIndex] ?? null);
     <!-- Header -->
     <div class="flex items-center justify-between border-b border-slate-200 px-4 py-3">
       <div>
-        <h3 class="text-sm font-semibold text-slate-900">按序复制队列</h3>
+        <div class="flex items-center gap-1.5">
+          <h3 class="text-sm font-semibold text-slate-900">按序复制队列</h3>
+          <span
+            v-if="activeLangName"
+            class="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 ring-1 ring-blue-200"
+          >
+            {{ activeLangName }}
+          </span>
+        </div>
         <p class="text-[11px] text-slate-500">
           当前机型：{{ presetName }} · 进度 {{ completedCount }} / {{ items.length }}
         </p>

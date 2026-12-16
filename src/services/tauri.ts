@@ -21,6 +21,7 @@ import type {
   ExportPreassemblyFromMasterInput,
   FragmentDetail,
   FragmentImageDto,
+  LanguageDto,
   ManualAssemblyExportResult,
   ManualAssemblyPreviewResult,
   MatchHighlightDto,
@@ -44,6 +45,7 @@ import type {
   UpdateCaptureItemInput,
   UpdateNodeInput,
   UpdatePreassemblyMetaInput,
+  UpsertLanguageInput,
   UpsertPreassemblyNoteInput,
   UpsertVariableInput,
   VariableBindingDto,
@@ -84,8 +86,16 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
     target,
     cacheKey,
 
+    // Languages
+    listLanguages: () => invoke<LanguageDto[]>('list_languages', { target }),
+    upsertLanguage: (input: UpsertLanguageInput) =>
+      invoke<LanguageDto[]>('upsert_language', { target, input }),
+    deleteLanguage: (code: string) =>
+      invoke<LanguageDto[]>('delete_language', { target, code }),
+
     // Nodes
-    listNodes: () => invoke<NodeSummary[]>('list_nodes', { target }),
+    listNodes: (lang?: string | null) =>
+      invoke<NodeSummary[]>('list_nodes', { target, lang: lang ?? null }),
     createNode: (input: CreateNodeInput) =>
       invoke<NodeSummary>('create_node', { target, input }),
     batchCreateNodes: (input: BatchCreateNodesInput) =>
@@ -103,10 +113,12 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
       invoke<NodeSummary[]>('delete_node_tag', { target, tag }),
 
     // Fragments & Clipboard
-    getFragment: (nodeId: number) =>
-      invoke<FragmentDetail | null>('get_fragment', { target, nodeId }),
-    listFragmentImages: (nodeId: number) =>
-      invoke<FragmentImageDto[]>('list_fragment_images', { target, nodeId }),
+    getFragment: (nodeId: number, lang?: string | null) =>
+      invoke<FragmentDetail | null>('get_fragment', { target, nodeId, lang: lang ?? null }),
+    listFragmentImages: (nodeId: number, lang?: string | null) =>
+      invoke<FragmentImageDto[]>('list_fragment_images', { target, nodeId, lang: lang ?? null }),
+    copyFragmentToLang: (nodeId: number, fromLang: string, toLang: string) =>
+      invoke<FragmentDetail>('copy_fragment_to_lang', { target, nodeId, fromLang, toLang }),
     listParallelImages: (nodeId: number) =>
       invoke<ParallelImageDto[]>('list_parallel_images', { target, nodeId }),
     captureParallelImagesFromClipboard: (nodeId: number, note?: string | null) =>
@@ -155,18 +167,24 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
       }),
     copyParallelImageToClipboard: (imageId: number) =>
       invoke<void>('copy_parallel_image_to_clipboard', { target, imageId }),
-    captureFragmentFromClipboard: (nodeId: number) =>
-      invoke<CaptureResult>('capture_fragment_from_clipboard', { target, nodeId }),
-    deleteFragment: (nodeId: number) =>
-      invoke<void>('delete_fragment', { target, nodeId }),
+    captureFragmentFromClipboard: (nodeId: number, lang?: string | null) =>
+      invoke<CaptureResult>('capture_fragment_from_clipboard', {
+        target,
+        nodeId,
+        lang: lang ?? null,
+      }),
+    deleteFragment: (nodeId: number, lang?: string | null) =>
+      invoke<void>('delete_fragment', { target, nodeId, lang: lang ?? null }),
     previewRenderedFragment: (
       nodeId: number,
       presetId: number | null,
-      overrides: Record<string, string> | null
+      overrides: Record<string, string> | null,
+      lang?: string | null
     ) =>
       invoke<RenderPreviewResult>('preview_rendered_fragment', {
         target,
         nodeId,
+        lang: lang ?? null,
         presetId,
         overrides,
       }),
@@ -174,17 +192,23 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
       nodeId: number,
       presetId: number | null,
       overrides: Record<string, string> | null,
-      allowUnresolved = false
+      allowUnresolved = false,
+      lang?: string | null
     ) =>
       invoke<CopyResult>('copy_rendered_fragment_to_clipboard', {
         target,
         nodeId,
+        lang: lang ?? null,
         presetId,
         overrides,
         allowUnresolved,
       }),
-    copyRawFragmentToClipboard: (nodeId: number) =>
-      invoke<CopyResult>('copy_raw_fragment_to_clipboard', { target, nodeId }),
+    copyRawFragmentToClipboard: (nodeId: number, lang?: string | null) =>
+      invoke<CopyResult>('copy_raw_fragment_to_clipboard', {
+        target,
+        nodeId,
+        lang: lang ?? null,
+      }),
     pickWordSavePath: async (defaultBaseName: string): Promise<string | null> => {
       const safeName = sanitizeFileName(defaultBaseName, '说明书成品');
       const chosen = await save({
@@ -202,11 +226,13 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
       presetId: number | null,
       overrides: Record<string, string> | null,
       targetPath: string,
-      allowUnresolved = false
+      allowUnresolved = false,
+      lang?: string | null
     ) =>
       invoke<WordExportResult>('export_rendered_fragment_to_word', {
         target,
         nodeId,
+        lang: lang ?? null,
         presetId,
         overrides,
         targetPath,
@@ -216,11 +242,13 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
       nodeId: number,
       presetId: number | null,
       overrides: Record<string, string> | null,
-      allowUnresolved = false
+      allowUnresolved = false,
+      lang?: string | null
     ) =>
       invoke<QuickOpenWordResult>('quick_open_fragment_in_word', {
         target,
         nodeId,
+        lang: lang ?? null,
         presetId,
         overrides,
         allowUnresolved,
@@ -230,11 +258,15 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
     previewManualAssembly: (
       nodeIds: number[],
       presetId: number | null,
-      overrides: Record<string, string> | null
+      overrides: Record<string, string> | null,
+      lang?: string | null,
+      fallbackToDefaultLang = false
     ) =>
       invoke<ManualAssemblyPreviewResult>('preview_manual_assembly', {
         target,
         nodeIds,
+        lang: lang ?? null,
+        fallbackToDefaultLang,
         presetId,
         overrides,
       }),
@@ -255,11 +287,15 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
       presetId: number | null,
       overrides: Record<string, string> | null,
       targetPath: string,
-      allowUnresolved = false
+      allowUnresolved = false,
+      lang?: string | null,
+      fallbackToDefaultLang = false
     ) =>
       invoke<ManualAssemblyExportResult>('export_assembled_manual_to_word', {
         target,
         nodeIds,
+        lang: lang ?? null,
+        fallbackToDefaultLang,
         presetId,
         overrides,
         targetPath,
@@ -279,8 +315,13 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
       invoke<UpdateBindingResult>('update_binding', { target, input }),
     deleteBinding: (bindingId: number) =>
       invoke<void>('delete_binding', { target, bindingId }),
-    setFragmentGlobalDecoupled: (nodeId: number, decoupled: boolean) =>
-      invoke<FragmentDetail>('set_fragment_global_decoupled', { target, nodeId, decoupled }),
+    setFragmentGlobalDecoupled: (nodeId: number, decoupled: boolean, lang?: string | null) =>
+      invoke<FragmentDetail>('set_fragment_global_decoupled', {
+        target,
+        nodeId,
+        lang: lang ?? null,
+        decoupled,
+      }),
     setFragmentBindingExcluded: (fragmentId: number, bindingId: number, excluded: boolean) =>
       invoke<void>('set_fragment_binding_excluded', {
         target,
@@ -304,11 +345,13 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
     locateVariableMatches: (
       nodeId: number,
       variableId?: number | null,
-      bindingId?: number | null
+      bindingId?: number | null,
+      lang?: string | null
     ) =>
       invoke<MatchHighlightDto[]>('locate_variable_matches', {
         target,
         nodeId,
+        lang: lang ?? null,
         variableId: variableId ?? null,
         bindingId: bindingId ?? null,
       }),
@@ -372,8 +415,11 @@ export const preassemblyApi = {
     }),
   listWorkspaces: () =>
     invoke<PreassemblyWorkspaceSummary[]>('list_preassembly_workspaces'),
-  getWorkspaceState: (workspaceId: string) =>
-    invoke<PreassemblyWorkspaceState>('get_preassembly_workspace_state', { workspaceId }),
+  getWorkspaceState: (workspaceId: string, lang?: string | null) =>
+    invoke<PreassemblyWorkspaceState>('get_preassembly_workspace_state', {
+      workspaceId,
+      lang: lang ?? null,
+    }),
   updateMeta: (workspaceId: string, input: UpdatePreassemblyMetaInput) =>
     invoke<PreassemblyWorkspaceSummary>('update_preassembly_meta', { workspaceId, input }),
   setOverrides: (workspaceId: string, overrides: Record<string, string>) =>

@@ -217,6 +217,10 @@ impl Database {
     }
 
     pub(crate) fn preassembly_state(&self, touch_opened: bool) -> Result<PreassemblyWorkspaceState> {
+        self.preassembly_state_for_lang(touch_opened, None)
+    }
+
+    pub(crate) fn preassembly_state_for_lang(&self, touch_opened: bool, lang: Option<&str>) -> Result<PreassemblyWorkspaceState> {
         let summary = if touch_opened { self.touch_preassembly_opened()? } else { self.preassembly_summary()? };
         let conn = self.connection()?;
         let overrides = collect(conn,
@@ -227,7 +231,11 @@ impl Database {
             &format!("SELECT {NOTE_COLUMNS} FROM preassembly_notes ORDER BY sort_order, id"), [], note_row)?;
         let node_tasks = collect(conn,
             &format!("SELECT {TASK_COLUMNS} FROM preassembly_node_tasks ORDER BY node_id"), [], task_row)?;
-        Ok(PreassemblyWorkspaceState { summary, overrides, notes, node_tasks })
+        let nodes = match lang {
+            Some(lang) => self.list_nodes_for_lang(Some(lang))?,
+            None => self.list_nodes()?,
+        };
+        Ok(PreassemblyWorkspaceState { summary, overrides, notes, node_tasks, nodes })
     }
 
     pub(crate) fn update_preassembly_meta(&self, input: UpdatePreassemblyMetaInput) -> Result<PreassemblyWorkspaceSummary> {

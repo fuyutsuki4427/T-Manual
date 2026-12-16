@@ -948,6 +948,13 @@ fn update_binding_changes_rule_mode_scope_variable_and_anchor_transactionally() 
     assert_eq!(db.locate_variable_matches(second, None, Some(exact)).unwrap()[0].char_start, 11);
 }
 
+fn legacy_schema() -> String {
+    format!("{}{}", SCHEMA[0], FRAGMENTS_SCHEMA
+        .replace("node_id INTEGER NOT NULL REFERENCES", "node_id INTEGER NOT NULL UNIQUE REFERENCES")
+        .replace("    lang TEXT NOT NULL DEFAULT 'zh',\n", "")
+        .replace(",\n    UNIQUE(node_id, lang)", ""))
+}
+
 #[test]
 fn legacy_global_bindings_migrate_through_open_import_and_export() {
     let dir = TestDir::new();
@@ -956,7 +963,7 @@ fn legacy_global_bindings_migrate_through_open_import_and_export() {
     let exported_zip = dir.path().join("exported.zip");
     {
         let conn = open_connection(&legacy_path).unwrap();
-        let legacy_schema = SCHEMA[0]
+        let legacy_schema = legacy_schema()
             .replace(",\n    global_decoupled INTEGER NOT NULL DEFAULT 0 CHECK(global_decoupled IN (0, 1))", "")
             .replace("fragment_id INTEGER NULL REFERENCES fragments", "fragment_id INTEGER NOT NULL REFERENCES fragments")
             .replace(",\n    CHECK((mode = 'global_text' AND fragment_id IS NULL) OR\n          (mode = 'exact_occurrence' AND fragment_id IS NOT NULL))", "");
@@ -1043,7 +1050,7 @@ fn legacy_database_open_and_backup_restore_migrate_and_compact_losslessly() {
     let hash = hex::encode(Sha256::digest(&raw));
     {
         let conn = open_connection(&legacy_path).unwrap();
-        conn.execute_batch(SCHEMA[0]).unwrap();
+        conn.execute_batch(&legacy_schema()).unwrap();
         conn.execute_batch(
             "ALTER TABLE nodes DROP COLUMN kind;
              INSERT INTO nodes(id, parent_id, title, created_at, updated_at) VALUES
@@ -1138,7 +1145,7 @@ fn fragment_detail_backfills_missing_preview_images_from_rtf() {
     let dir = TestDir::new();
     let db = Database::open(&dir.path().join("tmanual.db")).unwrap();
     let node = create(&db, None, "RTF picture");
-    assert!(db.fragment_rtf_for_images(node.id).unwrap().is_none());
+    assert!(db.fragment_rtf_for_images_for_lang(node.id, None).unwrap().is_none());
     let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jq2kAAAAASUVORK5CYII=").unwrap();
     let encoded = hex::encode(&png);
     let raw = format!(r"{{\rtf1{{\*\shppict{{\pict\pngblip {encoded}}}}}}}");
@@ -1149,7 +1156,7 @@ fn fragment_detail_backfills_missing_preview_images_from_rtf() {
     db.save_fragment(node.id, raw.as_bytes(), Some(preview), vec![], vec![]).unwrap();
 
     let detail = db.get_fragment(node.id).unwrap().unwrap();
-    let (content_hash, stored_rtf) = db.fragment_rtf_for_images(node.id).unwrap().unwrap();
+    let (content_hash, stored_rtf) = db.fragment_rtf_for_images_for_lang(node.id, None).unwrap().unwrap();
     assert_eq!(detail.content_hash, content_hash);
     assert_eq!(stored_rtf, raw.as_bytes());
     let pictures = crate::rtf::extract_pictures(&stored_rtf);
@@ -1168,7 +1175,7 @@ fn fragment_detail_backfills_missing_preview_images_from_rtf() {
     let html = detail.preview_html.unwrap();
     assert!(html.contains(&format!(r#"<img src="{}" width="456" height="325" align="left">"#, dto.data_url)), "{html}");
 
-    let cached = db.get_fragment_with_picture_cache(node.id, |hash, raw| {
+    let cached = db.get_fragment_with_picture_cache_for_lang(node.id, None, |hash, raw| {
         assert_eq!(hash, content_hash);
         assert_eq!(raw, stored_rtf);
         std::sync::Arc::new(pictures)
@@ -1225,7 +1232,7 @@ fn backup_preserves_parallel_chapters_and_rejects_invalid_kinds() {
     assert_eq!(restored.kind, NodeKind::Parallel);
 
     // Remove the CHECK so integrity_check passes and restore must validate the stored kinds.
-    let schema = SCHEMA[0].replace(" CHECK(kind IN ('normal','parallel'))", "");
+    let schema = legacy_schema().replace(" CHECK(kind IN ('normal','parallel'))", "");
     for kind in ["corrupted", "parallel"] {
         let bad_db = dir.path().join(format!("{kind}.db"));
         let bad_zip = dir.path().join(format!("{kind}.zip"));
@@ -1325,7 +1332,7 @@ fn legacy_database_and_backup_without_parallel_images_remain_compatible() {
     {
         let conn = open_connection(&legacy_path).unwrap();
         // Legacy schema without node_parallel_images table
-        conn.execute_batch(SCHEMA[0]).unwrap();
+        conn.execute_batch(&legacy_schema()).unwrap();
         conn.execute_batch(storage::RTF_BLOBS_SCHEMA).unwrap();
         conn.execute(
             "INSERT INTO nodes(title, created_at, updated_at, kind) VALUES ('旧版章节', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'normal')",
@@ -1344,7 +1351,7 @@ fn legacy_database_and_backup_without_parallel_images_remain_compatible() {
     let legacy_backup_db = dir.path().join("legacy-backup.db");
     {
         let conn = open_connection(&legacy_backup_db).unwrap();
-        conn.execute_batch(SCHEMA[0]).unwrap();
+        conn.execute_batch(&legacy_schema()).unwrap();
         conn.execute_batch(storage::RTF_BLOBS_SCHEMA).unwrap();
         conn.execute(
             "INSERT INTO nodes(title, created_at, updated_at, kind) VALUES ('备份旧章节', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'normal')",
@@ -1447,4 +1454,219 @@ fn update_variable_description_surfaces_in_bindings_and_assembly() {
     let assembly = db.preview_manual_assembly(&[node.id], None, None).unwrap();
     assert_eq!(assembly.variables.len(), 1);
     assert_eq!(assembly.variables[0].description, "动力输出轴最大功率 (kW)");
+}
+
+#[test]
+fn language_presets_and_custom_edits_enforce_deletion_rules() {
+    let dir = TestDir::new();
+    let path = dir.path().join("languages.db");
+    let db = Database::open(&path).unwrap();
+    let presets = db.list_languages().unwrap();
+    assert_eq!(presets.iter().map(|l| l.code.as_str()).collect::<Vec<_>>(), ["zh", "en", "fr", "ru", "es", "pt"]);
+    assert_eq!(presets[0].name, "中文");
+    assert!(presets[0].is_default && presets.iter().all(|l| l.is_builtin));
+    let upsert = |code: &str, name: &str, label: Option<&str>, order| db.upsert_language(UpsertLanguageInput {
+        code: code.into(), name: name.into(), short_label: label.map(str::to_owned), sort_order: order,
+    });
+    for code in ["", "_de", "de de", "de/ch", "é", "abcdefghijklmnopq"] {
+        assert!(upsert(code, "German", None, None).is_err());
+    }
+    assert!(upsert("de", " ", None, None).is_err());
+    let german = upsert(" DE ", " Deutsch ", Some(" "), None).unwrap().pop().unwrap();
+    assert_eq!((german.code.as_str(), german.name.as_str(), german.short_label.as_str(), german.sort_order),
+        ("de", "Deutsch", "De", 6));
+    assert!(!german.is_default && !german.is_builtin);
+    let languages = upsert("de", "German", Some(" DE "), Some(-2)).unwrap();
+    assert_eq!((languages[0].name.as_str(), languages[0].short_label.as_str()), ("German", "DE"));
+    assert_eq!(upsert("de", "Deutsch", None, None).unwrap()[0].sort_order, -2);
+    assert_eq!(db.delete_language(" ZH ").unwrap_err().message, "默认语种不可删除");
+    let node = create(&db, None, "Chapter");
+    assert!(db.save_fragment_for_lang(node.id, Some("it"), br"{\rtf1 Text}", None, vec![], vec![]).is_err());
+    db.save_fragment_for_lang(node.id, Some("de"), br"{\rtf1 Text}", None, vec![], vec![]).unwrap();
+    assert_eq!(db.list_languages().unwrap()[0].fragment_count, 1);
+    assert_eq!(db.delete_language("de").unwrap_err().message, "该语种下仍有 1 个章节内容，请先删除对应内容后再移除语种");
+    db.delete_fragment_for_lang(node.id, Some("de")).unwrap();
+    assert_eq!(db.delete_language(" DE ").unwrap().len(), 6);
+    db.delete_language("fr").unwrap();
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert!(!db.list_languages().unwrap().iter().any(|l| l.code == "fr"));
+}
+
+#[test]
+fn multilingual_fragments_isolate_bindings_and_share_chapter_images() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("library.db")).unwrap();
+    let node = create(&db, None, "Chapter");
+    let image = b"\x89PNG\r\n\x1a\nfixture";
+    db.add_parallel_image(node.id, "image/png", None, None, image.to_vec(), "shared").unwrap();
+    let hash = hex::encode(Sha256::digest(image));
+    let zh_rtf = br"{\rtf1 MODEL zh}";
+    let zh = db.save_fragment(node.id, zh_rtf, Some(HtmlPreview {
+        html: format!(r#"<img src="tmanual-asset://{hash}">"#),
+        assets: vec![PreviewAsset { hash, mime: "image/png".into(), data: image.to_vec() }],
+    }), vec![], vec![]).unwrap().fragment;
+    let en = db.save_fragment_for_lang(node.id, Some(" EN "), br"{\rtf1 OTHER en}", None, vec![], vec![]).unwrap().fragment;
+    let ru = db.save_fragment_for_lang(node.id, Some("ru"), br"{\rtf1 MODEL ru}", None, vec![], vec![]).unwrap().fragment;
+    assert_eq!((zh.lang.as_str(), en.lang.as_str(), ru.lang.as_str()), ("zh", "en", "ru"));
+
+    let variable = variable(&db);
+    for (id, text) in [(zh.id, "MODEL"), (en.id, "OTHER")] {
+        db.create_binding(CreateBindingInput {
+            fragment_id: id, variable_id: variable.id, mode: BindingMode::ExactOccurrence,
+            source_text: text.into(), scope: BindingScope::BodyOnly, segment_id: Some(0),
+            char_start: Some(0), char_end: Some(5),
+        }).unwrap();
+    }
+    let rule = db.create_binding(CreateBindingInput {
+        fragment_id: zh.id, variable_id: variable.id, mode: BindingMode::GlobalText,
+        source_text: "MODEL".into(), scope: BindingScope::BodyOnly, segment_id: None,
+        char_start: None, char_end: None,
+    }).unwrap().binding.id;
+    db.set_fragment_binding_excluded(zh.id, rule, true).unwrap();
+    let english = db.list_nodes_for_lang(Some("en")).unwrap().remove(0);
+    assert_eq!(english.available_langs, ["zh", "en", "ru"]);
+    assert_eq!(english.plain_preview, "OTHER en");
+    assert_eq!(english.local_binding_count, 1);
+    assert_eq!(english.parallel_image_count, 1);
+    assert_eq!(db.list_nodes().unwrap()[0].plain_preview, "MODEL zh");
+    let french = db.list_nodes_for_lang(Some("fr")).unwrap().remove(0);
+    assert!(!french.has_fragment);
+    assert_eq!(french.available_langs, english.available_langs);
+    assert_eq!(french.parallel_image_count, 1);
+    assert!(db.locate_variable_matches_for_lang(node.id, Some("en"), None, Some(rule)).unwrap().is_empty());
+
+    let duplicated = db.duplicate_node(node.id, false).unwrap();
+    let clone = duplicated.iter().find(|entry| entry.id != node.id).unwrap();
+    assert_eq!(clone.available_langs, english.available_langs);
+    assert_eq!(clone.parallel_image_count, 1);
+    let cloned_zh = db.get_fragment(clone.id).unwrap().unwrap();
+    assert_eq!(cloned_zh.preview_html, zh.preview_html);
+    assert!(cloned_zh.bindings.iter().any(|b| b.id == rule && b.excluded_in_fragment));
+    let cloned_en = db.get_fragment_for_lang(clone.id, Some("en")).unwrap().unwrap();
+    assert!(cloned_en.bindings.iter().any(|b| b.fragment_id == Some(cloned_en.id) && b.source_text == "OTHER"));
+    let cloned_ru = db.get_fragment_for_lang(clone.id, Some("ru")).unwrap().unwrap();
+    assert!(cloned_ru.bindings.iter().any(|b| b.id == rule && !b.excluded_in_fragment));
+
+    let copy = |from, to| db.copy_fragment_to_lang(node.id, from, to, |_, raw| {
+        std::sync::Arc::new(crate::rtf::extract_pictures(raw))
+    });
+    assert!(copy("zh", " ZH ").is_err());
+    assert!(copy("es", "fr").is_err());
+    let fr = copy("zh", "fr").unwrap();
+    assert_eq!(db.raw_fragment_for_lang(node.id, Some("fr")).unwrap(), zh_rtf);
+    assert_eq!(fr.preview_html, zh.preview_html);
+    assert_eq!(fr.bindings.len(), 1);
+    assert_eq!(fr.bindings[0].id, rule);
+    assert!(!fr.bindings[0].excluded_in_fragment);
+    let matches = db.find_nodes_by_fragment_hashes(std::slice::from_ref(&zh.content_hash)).unwrap();
+    assert_eq!(matches[&zh.content_hash].iter().map(|m| m.node_id).collect::<Vec<_>>(), [node.id, clone.id]);
+
+    let overwritten = copy("zh", "en").unwrap();
+    assert_eq!(overwritten.id, en.id);
+    assert!(overwritten.bindings.iter().any(|b| b.fragment_id == Some(en.id) && b.stale));
+    assert_eq!(db.set_fragment_global_decoupled_for_lang(node.id, Some("en"), true, |_, raw| {
+        std::sync::Arc::new(crate::rtf::extract_pictures(raw))
+    }).unwrap().global_decoupled, true);
+    db.delete_fragment_for_lang(node.id, Some("en")).unwrap();
+    assert!(db.get_fragment_for_lang(node.id, Some("en")).unwrap().is_none());
+    assert!(!db.get_fragment(node.id).unwrap().unwrap().global_decoupled);
+    assert!(db.get_fragment_for_lang(clone.id, Some("en")).unwrap().is_some());
+    assert_eq!(db.list_nodes().unwrap()[0].available_langs, ["zh", "fr", "ru"]);
+}
+
+#[test]
+fn legacy_fragment_ids_and_relationships_survive_open_and_backup_import() {
+    let dir = TestDir::new();
+    let path = dir.path().join("legacy.db");
+    let legacy_zip = dir.path().join("legacy.zip");
+    let multilingual_zip = dir.path().join("multilingual.zip");
+    let raw = br"{\rtf1 MODEL}";
+    {
+        let conn = open_connection(&path).unwrap();
+        conn.execute_batch(&legacy_schema()).unwrap();
+        conn.execute_batch(fragments::GLOBAL_BINDINGS_SCHEMA).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 2;
+             INSERT INTO nodes(id, title, created_at, updated_at) VALUES (3, 'Chapter', 'created', 'updated');
+             INSERT INTO variable_defs(id, key, label, created_at, updated_at) VALUES (7, 'model', 'Model', 'a', 'b');",
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO fragments(id, node_id, raw_rtf, content_hash, parser_version, plain_text, preview_html,
+                                  rtf_meta_json, created_at, updated_at, global_decoupled)
+             VALUES (42, 3, ?1, ?2, ?3, 'MODEL', '<p>Model</p>', '{\"editable\":true}', 'a', 'b', 1)",
+            params![raw, hex::encode(Sha256::digest(raw)), PARSER_VERSION],
+        ).unwrap();
+        conn.execute_batch(
+            "INSERT INTO preview_assets VALUES ('asset', 'image/png', x'00', 'a');
+             INSERT INTO fragment_assets VALUES (42, 'asset');
+             INSERT INTO variable_bindings VALUES (9, 42, 7, 'exact_occurrence', 'MODEL', 'body_only', NULL, 'a');
+             INSERT INTO variable_bindings VALUES (10, NULL, 7, 'global_text', 'MODEL', 'body_only', NULL, 'a');
+             INSERT INTO fragment_global_exclusions VALUES (42, 10, 'a');
+             INSERT INTO fragment_global_matches VALUES (42, 10, 1);
+             UPDATE sqlite_sequence SET seq = 100 WHERE name = 'fragments';",
+        ).unwrap();
+    }
+    zip_fixture(&path, &legacy_zip);
+    let verify = |db: &Database| {
+        let fragment = db.get_fragment(3).unwrap().unwrap();
+        assert_eq!((fragment.id, fragment.lang.as_str(), fragment.global_decoupled), (42, "zh", true));
+        assert_eq!(db.raw_fragment(3).unwrap(), raw);
+        let conn = db.connection().unwrap();
+        for sql in [
+            "SELECT 1 FROM variable_bindings WHERE id = 9 AND fragment_id = 42",
+            "SELECT 1 FROM fragment_global_exclusions WHERE fragment_id = 42 AND binding_id = 10",
+            "SELECT 1 FROM fragment_global_matches WHERE fragment_id = 42 AND binding_id = 10 AND match_count = 1",
+            "SELECT 1 FROM fragment_assets WHERE fragment_id = 42 AND asset_hash = 'asset'",
+        ] {
+            assert!(conn.prepare(sql).unwrap().exists([]).unwrap(), "{sql}");
+        }
+        assert_eq!(pragma(db, "foreign_keys"), 1);
+        assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+    };
+    let opened = Database::open(&path).unwrap();
+    verify(&opened);
+    let mut restored = Database::open(&dir.path().join("restored.db")).unwrap();
+    restored.import_backup_zip(&legacy_zip).unwrap();
+    verify(&restored);
+    let en = restored.save_fragment_for_lang(3, Some("en"), br"{\rtf1 English}", None, vec![], vec![]).unwrap().fragment;
+    assert!(en.id > 100);
+    // Imported multilingual databases can have fragments whose language metadata is absent.
+    restored.connection().unwrap().execute("UPDATE fragments SET lang = 'de' WHERE id = ?1", [en.id]).unwrap();
+    restored.export_backup_zip(&multilingual_zip).unwrap();
+    let mut round_trip = Database::open(&dir.path().join("round_trip.db")).unwrap();
+    round_trip.import_backup_zip(&multilingual_zip).unwrap();
+    verify(&round_trip);
+    assert_eq!(round_trip.get_fragment_for_lang(3, Some("de")).unwrap().unwrap().id, en.id);
+    let german = round_trip.list_languages().unwrap().pop().unwrap();
+    assert_eq!((german.code.as_str(), german.fragment_count), ("de", 1));
+}
+
+#[test]
+fn assembly_language_selection_reports_missing_and_used_fallbacks_in_requested_order() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("assembly.db")).unwrap();
+    let fallback = create(&db, None, "Default");
+    let english = create(&db, None, "English");
+    let missing = create(&db, None, "Empty");
+    db.save_fragment(fallback.id, br"{\rtf1 Default content}", None, vec![], vec![]).unwrap();
+    db.save_fragment(english.id, br"{\rtf1 Other content}", None, vec![], vec![]).unwrap();
+    db.save_fragment_for_lang(english.id, Some("en"), br"{\rtf1 English content}", None, vec![], vec![]).unwrap();
+    let ids = [fallback.id, missing.id, english.id, fallback.id];
+    let preview = db.preview_manual_assembly_for_lang(&ids, Some(" EN "), false, None, None).unwrap();
+    assert_eq!(preview.lang, "en");
+    assert_eq!(preview.missing_lang_node_ids, [fallback.id, missing.id]);
+    assert!(preview.fallback_node_ids.is_empty());
+    assert_eq!(preview.chapters.iter().map(|c| c.node_id).collect::<Vec<_>>(), [english.id]);
+    let preview = db.preview_manual_assembly_for_lang(&ids, Some("en"), true, None, None).unwrap();
+    assert_eq!(preview.missing_lang_node_ids, [fallback.id, missing.id]);
+    assert_eq!(preview.fallback_node_ids, [fallback.id]);
+    assert_eq!(preview.chapters.iter().map(|c| c.node_id).collect::<Vec<_>>(), [fallback.id, english.id]);
+    for (enabled, expected) in [(false, vec!["English content"]), (true, vec!["Default content", "English content"])] {
+        let rendered = db.render_manual_assembly_for_lang(&ids, Some("en"), enabled, None, None, false).unwrap();
+        assert_eq!(rendered.lang, "en");
+        assert_eq!(rendered.missing_lang_node_ids, [fallback.id, missing.id]);
+        assert_eq!(rendered.fallback_node_ids, if enabled { vec![fallback.id] } else { vec![] });
+        assert_eq!(rendered.rtf_chapters.iter().map(|raw| crate::rtf::parse(raw).plain_text()).collect::<Vec<_>>(), expected);
+    }
 }

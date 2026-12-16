@@ -75,8 +75,9 @@ pub fn get_preassembly_workspace_state(
     state: State<'_, AppState>,
     workspace_id: String,
     touch_opened: Option<bool>,
+    lang: Option<String>,
 ) -> Result<PreassemblyWorkspaceState> {
-    state.with_workspace(&workspace_id, |db| db.preassembly_state(touch_opened.unwrap_or(true)))
+    state.with_workspace(&workspace_id, |db| db.preassembly_state_for_lang(touch_opened.unwrap_or(true), lang.as_deref()))
 }
 
 #[tauri::command]

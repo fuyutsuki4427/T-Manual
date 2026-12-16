@@ -1,4 +1,5 @@
 use super::*;
+use super::languages::{normalize_lang, DEFAULT_LANG};
 use crate::models::{BatchCreateNodesInput, BatchCreateNodesResult, CreateNodeInput, MoveNodeInput, NodeKind, NodeSummary, UpdateNodeInput};
 use crate::rtf::PARSER_VERSION;
 use rusqlite::params;
@@ -59,7 +60,7 @@ SELECT n.id, n.parent_id, n.sort_order, n.title, n.condition_note, n.tags_json,
        (SELECT count(*) FROM fragment_global_exclusions e JOIN fragment_global_matches m
           ON m.fragment_id = e.fragment_id AND m.binding_id = e.binding_id
         WHERE e.fragment_id = f.id AND m.match_count > 0)
-FROM nodes n LEFT JOIN fragments f ON f.node_id = n.id";
+FROM nodes n LEFT JOIN fragments f ON f.node_id = n.id AND f.lang = ?2";
 
 fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeSummary> {
     let kind = match row.get::<_, String>(12)?.as_str() {
@@ -75,7 +76,7 @@ fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeSummary> {
     let global_binding_count: i64 = row.get(15)?;
     Ok(NodeSummary {
         id: row.get(0)?, parent_id: row.get(1)?, sort_order: row.get(2)?, title: row.get(3)?,
-        condition_note: row.get(4)?, tags: json_column(row, 5)?, has_fragment: row.get(6)?,
+        available_langs: Vec::new(), condition_note: row.get(4)?, tags: json_column(row, 5)?, has_fragment: row.get(6)?,
         parallel_image_count: row.get(13)?,
         binding_count: local_binding_count + global_binding_count, local_binding_count, global_binding_count,
         global_decoupled: row.get(14)?, global_affected_count: row.get(16)?,
@@ -86,9 +87,27 @@ fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeSummary> {
 }
 
 pub(super) fn node(conn: &Connection, id: i64) -> Result<NodeSummary> {
-    require_row(conn.query_row(
-        &format!("{NODE_SELECT} WHERE n.id = ?2"), [PARSER_VERSION, id], node_row,
-    ), "Node", id)
+    let mut summary = require_row(conn.query_row(
+        &format!("{NODE_SELECT} WHERE n.id = ?3"), params![PARSER_VERSION, DEFAULT_LANG, id], node_row,
+    ), "Node", id)?;
+    summary.available_langs = available_langs(conn, Some(id))?.remove(&id).unwrap_or_default();
+    Ok(summary)
+}
+
+fn available_langs(conn: &Connection, node_id: Option<i64>) -> Result<HashMap<i64, Vec<String>>> {
+    let sql = "SELECT f.node_id, f.lang FROM fragments f LEFT JOIN languages l ON l.code = f.lang";
+    let order = "ORDER BY coalesce(l.sort_order, 9999), f.lang";
+    let mut statement = conn.prepare_cached(&if node_id.is_some() {
+        format!("{sql} WHERE f.node_id = ? {order}")
+    } else {
+        format!("{sql} {order}")
+    })?;
+    let mut rows = statement.query(rusqlite::params_from_iter(node_id))?;
+    let mut langs = HashMap::<i64, Vec<String>>::new();
+    while let Some(row) = rows.next()? {
+        langs.entry(row.get(0)?).or_default().push(row.get(1)?);
+    }
+    Ok(langs)
 }
 
 pub(crate) fn ensure_node(conn: &Connection, id: i64) -> Result<()> {
@@ -111,9 +130,17 @@ pub(super) fn order_siblings(conn: &Connection, siblings: &[i64], timestamp: &st
 }
 
 fn list_nodes(conn: &Connection) -> Result<Vec<NodeSummary>> {
-    let mut stmt = conn.prepare_cached(&format!("{NODE_SELECT} ORDER BY n.parent_id, n.sort_order, n.id"))?;
-    let rows = stmt.query_map([PARSER_VERSION], node_row)?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    list_nodes_for_lang(conn, DEFAULT_LANG)
+}
+
+fn list_nodes_for_lang(conn: &Connection, lang: &str) -> Result<Vec<NodeSummary>> {
+    let mut nodes = collect(conn, &format!("{NODE_SELECT} ORDER BY n.parent_id, n.sort_order, n.id"),
+        params![PARSER_VERSION, lang], node_row)?;
+    let mut langs = available_langs(conn, None)?;
+    for node in &mut nodes {
+        node.available_langs = langs.remove(&node.id).unwrap_or_default();
+    }
+    Ok(nodes)
 }
 
 fn change_node_tags(
@@ -145,39 +172,41 @@ fn duplicate_one(conn: &Connection, source: i64, parent: Option<i64>, timestamp:
         params![source, parent, timestamp],
     )?;
     let id = conn.last_insert_rowid();
-    let fragments = conn.execute(
-        "INSERT INTO fragments(node_id, raw_rtf, content_hash, parser_version, plain_text,
-                               preview_html, rtf_meta_json, created_at, updated_at, global_decoupled)
-             SELECT ?2, raw_rtf, content_hash, parser_version, plain_text,
-                    preview_html, rtf_meta_json, ?3, ?3, global_decoupled FROM fragments WHERE node_id = ?1",
-        params![source, id, timestamp],
-    )?;
-    if fragments != 0 {
+    let fragment_ids = collect(conn, "SELECT id FROM fragments WHERE node_id = ?1", [source],
+        |row| row.get::<_, i64>(0))?;
+    for source_fragment_id in fragment_ids {
+        conn.execute(
+            "INSERT INTO fragments(node_id, lang, raw_rtf, content_hash, parser_version, plain_text,
+                                   preview_html, rtf_meta_json, created_at, updated_at, global_decoupled)
+             SELECT ?2, lang, raw_rtf, content_hash, parser_version, plain_text,
+                    preview_html, rtf_meta_json, ?3, ?3, global_decoupled FROM fragments WHERE id = ?1",
+            params![source_fragment_id, id, timestamp],
+        )?;
         let fragment_id = conn.last_insert_rowid();
         conn.execute(
             "INSERT INTO variable_bindings(fragment_id, variable_id, mode, source_text, scope, locator_json, created_at)
                 SELECT ?2, variable_id, mode, source_text, scope, locator_json, ?3
                 FROM variable_bindings WHERE mode = 'exact_occurrence'
-                  AND fragment_id = (SELECT id FROM fragments WHERE node_id = ?1)",
-            params![source, fragment_id, timestamp],
+                  AND fragment_id = ?1",
+            params![source_fragment_id, fragment_id, timestamp],
         )?;
         conn.execute(
             "INSERT INTO fragment_global_exclusions(fragment_id, binding_id, created_at)
                 SELECT ?2, binding_id, ?3 FROM fragment_global_exclusions
-                WHERE fragment_id = (SELECT id FROM fragments WHERE node_id = ?1)",
-            params![source, fragment_id, timestamp],
+                WHERE fragment_id = ?1",
+            params![source_fragment_id, fragment_id, timestamp],
         )?;
         conn.execute(
             "INSERT INTO fragment_global_matches(fragment_id, binding_id, match_count)
                 SELECT ?2, binding_id, match_count FROM fragment_global_matches
-                WHERE fragment_id = (SELECT id FROM fragments WHERE node_id = ?1)",
-            params![source, fragment_id],
+                WHERE fragment_id = ?1",
+            params![source_fragment_id, fragment_id],
         )?;
         conn.execute(
             "INSERT INTO fragment_assets(fragment_id, asset_hash)
                 SELECT ?2, asset_hash FROM fragment_assets
-                WHERE fragment_id = (SELECT id FROM fragments WHERE node_id = ?1)",
-            params![source, fragment_id],
+                WHERE fragment_id = ?1",
+            params![source_fragment_id, fragment_id],
         )?;
     }
     conn.execute(
@@ -201,7 +230,11 @@ impl Database {
     }
 
     pub fn list_nodes(&self) -> Result<Vec<NodeSummary>> {
-        list_nodes(self.connection()?)
+        self.list_nodes_for_lang(None)
+    }
+
+    pub fn list_nodes_for_lang(&self, lang: Option<&str>) -> Result<Vec<NodeSummary>> {
+        list_nodes_for_lang(self.connection()?, &normalize_lang(lang))
     }
 
     pub fn create_node(&self, input: CreateNodeInput) -> Result<NodeSummary> {

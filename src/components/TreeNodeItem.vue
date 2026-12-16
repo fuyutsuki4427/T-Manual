@@ -18,7 +18,7 @@ import {
   Trash2,
   Unlink,
 } from 'lucide-vue-next';
-import type { TreeNode } from '../types/api';
+import type { LanguageDto, TreeNode } from '../types/api';
 import { tagBadgeStyle } from '../utils/tags';
 
 const props = defineProps<{
@@ -34,6 +34,8 @@ const props = defineProps<{
   draggedNodeId: number | null;
   dropTargetNodeId: number | null;
   dropTargetPosition: 'before' | 'inside' | 'after' | null;
+  languages?: LanguageDto[];
+  activeLang?: string;
 }>();
 
 const emit = defineEmits<{
@@ -53,6 +55,28 @@ const isSelected = computed(() => props.selectedNodeId === props.node.id);
 const isChecked = computed(() => props.checkedIds.has(props.node.id));
 const isParallel = computed(() => props.node.kind === 'parallel');
 const hasChildren = computed(() => props.node.children.length > 0);
+const langLabelMap = computed(() => {
+  const map = new Map<string, string>();
+  for (const l of props.languages ?? []) {
+    map.set(l.code, l.shortLabel || l.code.toUpperCase());
+  }
+  return map;
+});
+const activeLangLabel = computed(() =>
+  langLabelMap.value.get(props.activeLang ?? 'zh') ?? (props.activeLang ?? 'zh').toUpperCase(),
+);
+const availableLangs = computed(() => props.node.availableLangs ?? []);
+const missingActiveLang = computed(
+  () => availableLangs.value.length > 0 && !props.node.hasFragment,
+);
+const extraLangBadgeCount = computed(() => Math.max(0, availableLangs.value.length - 3));
+const visibleLangBadges = computed(() =>
+  availableLangs.value.slice(0, 3).map((code) => ({
+    code,
+    label: langLabelMap.value.get(code) ?? code.toUpperCase(),
+    active: code === (props.activeLang ?? 'zh'),
+  })),
+);
 const parallelChildCount = computed(
   () => props.node.children.filter((c) => c.kind === 'parallel').length
 );
@@ -191,6 +215,33 @@ function onOpenAddMenu(e: MouseEvent) {
             并行
           </span>
           <span class="min-w-0 flex-1 truncate" :title="node.title">{{ node.title }}</span>
+          <span
+            v-if="missingActiveLang"
+            class="shrink-0 rounded bg-amber-50 px-1 py-0 text-[9px] leading-4 font-semibold text-amber-700 ring-1 ring-amber-200"
+            :title="`该章节暂无「${activeLangLabel}」内容（已有：${availableLangs.map((c) => langLabelMap.get(c) ?? c).join(' / ')}）`"
+          >
+            缺{{ activeLangLabel }}
+          </span>
+          <span
+            v-else-if="availableLangs.length > 1 || (availableLangs.length === 1 && availableLangs[0] !== 'zh')"
+            class="inline-flex shrink-0 items-center gap-0.5"
+            :title="`已录入语种：${availableLangs.map((c) => langLabelMap.get(c) ?? c).join(' / ')}`"
+          >
+            <span
+              v-for="badge in visibleLangBadges"
+              :key="badge.code"
+              class="rounded-sm px-1 py-0 text-[9px] leading-4 font-semibold"
+              :class="badge.active ? 'bg-blue-100 text-blue-700' : 'bg-slate-100 text-slate-500'"
+            >
+              {{ badge.label }}
+            </span>
+            <span
+              v-if="extraLangBadgeCount > 0"
+              class="rounded-sm bg-slate-100 px-1 py-0 text-[9px] leading-4 font-medium text-slate-500"
+            >
+              +{{ extraLangBadgeCount }}
+            </span>
+          </span>
           <span
             v-if="showNodeTags && primaryTag"
             class="inline-flex shrink-0 items-center gap-0.5"
@@ -335,6 +386,8 @@ function onOpenAddMenu(e: MouseEvent) {
         :dragged-node-id="draggedNodeId"
         :drop-target-node-id="dropTargetNodeId"
         :drop-target-position="dropTargetPosition"
+        :languages="languages"
+        :active-lang="activeLang"
         @select="emit('select', $event)"
         @toggle-expand="emit('toggle-expand', $event)"
         @toggle-check="emit('toggle-check', $event)"

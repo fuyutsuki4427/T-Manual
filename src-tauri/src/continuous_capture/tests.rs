@@ -185,6 +185,7 @@ fn commit_fixture(preassembly: bool) {
     drop(store);
 
     let result = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        lang: None,
         target: target.clone(),
         target_parent_id: None,
         item_ids: None,
@@ -214,6 +215,7 @@ fn commit_fixture(preassembly: bool) {
     store.insert(vec![chapter, child]).unwrap();
     drop(store);
     let result = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        lang: Some("en".into()),
         target: target.clone(),
         target_parent_id: Some(existing),
         item_ids: Some(retained),
@@ -223,6 +225,13 @@ fn commit_fixture(preassembly: bool) {
     let node = |id| result.nodes.iter().find(|node| node.id == id).unwrap();
     assert_eq!((node(*chapter).parent_id, node(*chapter).kind), (Some(existing), NodeKind::Parallel));
     assert_eq!(node(*child).parent_id, Some(*chapter));
+    assert!(node(*child).has_fragment);
+    assert_eq!(node(*child).available_langs, ["en"]);
+    state.with_db_read(&target, |db| {
+        assert!(db.get_fragment(*child)?.is_none());
+        assert_eq!(db.get_fragment_for_lang(*child, Some("en"))?.unwrap().lang, "en");
+        Ok(())
+    }).unwrap();
     assert_eq!(result.state.items.len(), 3);
     assert_eq!(result.state.items[1].duplicate_in_library[0].node_id, *chapter);
 
@@ -258,6 +267,7 @@ fn a_failed_staging_clear_rolls_back_the_workspace_write() {
          BEGIN SELECT RAISE(ABORT, 'test staging failure'); END;",
     ).unwrap();
     let commit = || state.capture.commit(None, &state, CommitCaptureSessionInput {
+        lang: None,
         target: WorkspaceTarget::Master,
         target_parent_id: None,
         item_ids: None,
@@ -302,6 +312,7 @@ fn commit_preserves_siblings_across_skipped_depth_levels() {
     drop(store);
 
     let result = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        lang: None,
         target: WorkspaceTarget::Master,
         target_parent_id: None,
         item_ids: None,

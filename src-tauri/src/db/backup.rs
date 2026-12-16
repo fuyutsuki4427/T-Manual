@@ -99,7 +99,27 @@ fn validate(conn: &Connection) -> Result<()> {
     if has_decoupled {
         fragment_columns.push_str(",global_decoupled");
     }
+    let has_lang = conn.prepare(
+        "SELECT 1 FROM pragma_table_info('fragments') WHERE name = 'lang'",
+    )?.exists([])?;
+    if has_lang {
+        fragment_columns.insert_str("id,node_id,".len(), "lang,");
+    }
     validate_table(conn, "fragments", &fragment_columns)?;
+    if has_lang && conn.prepare(
+        "SELECT 1 FROM fragments WHERE typeof(lang) <> 'text' OR trim(lang, char(9,10,11,12,13,32)) = ''",
+    )?.exists([])? {
+        return Err(invalid_backup("Invalid fragment language"));
+    }
+    if conn.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'languages' AND type = 'table'")?.exists([])? {
+        validate_table(conn, "languages", "code,name,short_label,sort_order,is_default,is_builtin,created_at")?;
+        if conn.prepare(
+            "SELECT 1 FROM languages WHERE typeof(code) <> 'text' OR typeof(name) <> 'text'
+             OR trim(code, char(9,10,11,12,13,32)) = '' OR trim(name, char(9,10,11,12,13,32)) = ''",
+        )?.exists([])? {
+            return Err(invalid_backup("Invalid language code or name"));
+        }
+    }
     if has_decoupled && conn.prepare(
         "SELECT 1 FROM fragments WHERE global_decoupled IS NULL OR global_decoupled NOT IN (0, 1)",
     )?.exists([])? {
@@ -289,6 +309,7 @@ impl Database {
             let conn = open_existing(&self.path)?;
             nodes::migrate_nodes(&conn)?;
             parallel_images::migrate_parallel_images(&conn)?;
+            languages::migrate_languages(&conn)?;
             storage::migrate_storage(&conn)?;
             fragments::refresh_non_editable_metadata(&conn)?;
             fragments::migrate_global_bindings(&conn)?;

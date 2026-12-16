@@ -6,6 +6,7 @@ import {
   BookOpen,
   CheckCircle2,
   ClipboardPlus,
+  Globe,
   Layers,
   ListOrdered,
   SlidersHorizontal,
@@ -33,12 +34,14 @@ import type {
   CopyQueueItem,
   CreateNodeInput,
   FragmentDetail,
+  LanguageDto,
   MatchHighlightDto,
   NodeSummary,
   PresetDto,
   RenderPreviewResult,
   UpdateBindingInput,
   UpdateNodeInput,
+  UpsertLanguageInput,
   UpsertVariableInput,
   VariableBindingDto,
   VariableDefDto,
@@ -53,6 +56,7 @@ import BackupModal from './components/BackupModal.vue';
 import ConfirmModal from './components/ConfirmModal.vue';
 import ContinuousCaptureWorkbench from './components/ContinuousCaptureWorkbench.vue';
 import TocImportModal from './components/TocImportModal.vue';
+import LanguageManagerModal from './components/LanguageManagerModal.vue';
 
 const props = defineProps<{ workspaceId?: string; suspended?: boolean }>();
 const emit = defineEmits<{ 'open-workspace': [id: string]; 'close-workspace': [] }>();
@@ -66,10 +70,29 @@ const appInfo = ref<AppInfo | null>(null);
 const nodes = ref<NodeSummary[]>([]);
 const variables = ref<VariableDefDto[]>([]);
 const presets = ref<PresetDto[]>([]);
+const languages = ref<LanguageDto[]>([]);
+
+const ACTIVE_LANG_STORAGE_KEY = 't-manual:active-lang:v1';
+function loadSavedLang(): string {
+  try {
+    return window.localStorage.getItem(ACTIVE_LANG_STORAGE_KEY) || 'zh';
+  } catch {
+    return 'zh';
+  }
+}
+const activeLang = ref<string>(loadSavedLang());
+const defaultLangCode = computed(
+  () => languages.value.find((l) => l.isDefault)?.code ?? 'zh',
+);
+const activeLangObj = computed(
+  () => languages.value.find((l) => l.code === activeLang.value) ?? null,
+);
+const activeLangName = computed(() => activeLangObj.value?.name ?? activeLang.value);
 
 const selectedNodeId = ref<number | null>(null);
 const activePresetId = ref<number | null>(null);
 const currentFragment = ref<FragmentDetail | null>(null);
+const referenceFragment = ref<FragmentDetail | null>(null);
 const highlights = ref<MatchHighlightDto[]>([]);
 const renderPreview = ref<RenderPreviewResult | null>(null);
 const activeBindingId = ref<number | null>(null);
@@ -95,6 +118,7 @@ const presetModalOpen = ref(false);
 const backupModalOpen = ref(false);
 const captureWorkbenchOpen = ref(false);
 const tocImportModalOpen = ref(false);
+const languageModalOpen = ref(false);
 const continuousCaptureState = ref<ContinuousCaptureStateDto | null>(null);
 let unlistenCaptureUpdated: UnlistenFn | null = null;
 let unlistenCaptureOpenWorkbench: UnlistenFn | null = null;
@@ -175,7 +199,15 @@ function notify(text: string, kind: 'success' | 'error' | 'info' = 'info') {
   }, 4200);
 }
 
-const project = usePreassemblyEditor(workspaceId ?? '', nodes, selectedNodeId, activePresetId, overrides, notify);
+const project = usePreassemblyEditor(
+  workspaceId ?? '',
+  nodes,
+  selectedNodeId,
+  activePresetId,
+  overrides,
+  notify,
+  activeLang
+);
 const { state: projectState, cards: noteCards, saving, error: saveError, packaging, globalNote, chapterNotes, wordIds } = project;
 
 async function startPreassembly() {
@@ -196,7 +228,7 @@ async function exportProjectWord() {
     const path = await api.pickAssemblyWordSavePath(projectState.value.summary.title);
     if (!path) return;
     const result = await api.exportAssembledManualToWord(
-      wordIds.value, activePresetId.value, getOverridesPayload(), path
+      wordIds.value, activePresetId.value, getOverridesPayload(), path, false, activeLang.value
     );
     notify(`已导出 ${result.chapterCount} 章至 ${result.path}`, 'success');
     for (const warning of result.warnings) notify(warning, 'info');
@@ -455,9 +487,14 @@ function clearOverrides() {
 }
 
 async function refreshGlobalState() {
+  const langList = await api.listLanguages();
+  languages.value = langList;
+  if (langList.length > 0 && !langList.some((l) => l.code === activeLang.value)) {
+    activeLang.value = langList.find((l) => l.isDefault)?.code ?? langList[0].code;
+  }
   const [info, nodeList, varList, presetList] = await Promise.all([
     api.getAppInfo(),
-    api.listNodes(),
+    api.listNodes(activeLang.value),
     api.listVariables(),
     api.listPresets(),
   ]);
@@ -483,14 +520,18 @@ async function loadSelectedFragment() {
   activeBindingId.value = null;
   rebindTargetBindingId.value = null;
   pendingReanchorMeta.value = null;
-  // Clear previous node's fragment immediately when switching nodes so tabs never mismatch nodeId/contentHash
-  if (currentFragment.value && currentFragment.value.nodeId !== targetNodeId) {
+  // Clear previous node's fragment immediately when switching nodes or languages
+  if (
+    currentFragment.value &&
+    (currentFragment.value.nodeId !== targetNodeId || currentFragment.value.lang !== activeLang.value)
+  ) {
     currentFragment.value = null;
     highlights.value = [];
     renderPreview.value = null;
   }
   if (targetNodeId === null) {
     currentFragment.value = null;
+    referenceFragment.value = null;
     highlights.value = [];
     renderPreview.value = null;
     loading.value = false;
@@ -498,9 +539,15 @@ async function loadSelectedFragment() {
   }
   loading.value = true;
   try {
-    const frag = await api.getFragment(targetNodeId);
+    const curLang = activeLang.value;
+    const defLang = defaultLangCode.value;
+    const [frag, refFrag] = await Promise.all([
+      api.getFragment(targetNodeId, curLang),
+      curLang !== defLang ? api.getFragment(targetNodeId, defLang) : Promise.resolve(null),
+    ]);
     if (seq !== fragmentLoadSeq) return;
     currentFragment.value = frag;
+    referenceFragment.value = refFrag;
     if (frag) {
       await Promise.all([refreshHighlights(seq), refreshRenderPreview(seq)]);
     } else {
@@ -526,7 +573,7 @@ async function refreshHighlights(expectedSeq?: number) {
     return;
   }
   try {
-    const list = await api.locateVariableMatches(targetNodeId, null, null);
+    const list = await api.locateVariableMatches(targetNodeId, null, null, activeLang.value);
     if (targetSeq !== fragmentLoadSeq || selectedNodeId.value !== targetNodeId) return;
     highlights.value = list;
   } catch {
@@ -547,7 +594,8 @@ async function refreshRenderPreview(expectedSeq?: number) {
     const result = await api.previewRenderedFragment(
       targetNodeId,
       activePresetId.value,
-      getOverridesPayload()
+      getOverridesPayload(),
+      activeLang.value
     );
     if (targetSeq !== fragmentLoadSeq || selectedNodeId.value !== targetNodeId) return;
     renderPreview.value = result;
@@ -561,6 +609,59 @@ async function refreshRenderPreview(expectedSeq?: number) {
 watch(selectedNodeId, () => {
   loadSelectedFragment();
 });
+
+async function handleSelectLang(code: string) {
+  if (!code || code === activeLang.value) return;
+  activeLang.value = code;
+  try {
+    window.localStorage.setItem(ACTIVE_LANG_STORAGE_KEY, code);
+  } catch {
+    // Ignore storage errors
+  }
+  await refreshGlobalState();
+  await loadSelectedFragment();
+}
+
+async function handleUpsertLanguage(input: UpsertLanguageInput) {
+  try {
+    languages.value = await api.upsertLanguage(input);
+    notify(`已保存语种「${input.name}」`, 'success');
+  } catch (err) {
+    notify(`保存语种失败：${formatError(err)}`, 'error');
+  }
+}
+
+async function handleDeleteLanguage(code: string) {
+  try {
+    languages.value = await api.deleteLanguage(code);
+    if (activeLang.value === code) {
+      await handleSelectLang(defaultLangCode.value);
+    }
+    notify(`已移除语种 ${code}`, 'info');
+  } catch (err) {
+    notify(`移除语种失败：${formatError(err)}`, 'error');
+  }
+}
+
+async function handleCopyFromDefaultLang() {
+  if (selectedNodeId.value === null) return;
+  const targetNodeId = selectedNodeId.value;
+  const seq = ++fragmentLoadSeq;
+  loading.value = true;
+  try {
+    const frag = await api.copyFragmentToLang(targetNodeId, defaultLangCode.value, activeLang.value);
+    await refreshGlobalState();
+    if (seq === fragmentLoadSeq && selectedNodeId.value === targetNodeId) {
+      currentFragment.value = frag;
+      await Promise.all([refreshHighlights(seq), refreshRenderPreview(seq)]);
+    }
+    notify(`已将原稿模板复制到「${activeLangName.value}」`, 'success');
+  } catch (err) {
+    notify(`复制模板失败：${formatError(err)}`, 'error');
+  } finally {
+    if (seq === fragmentLoadSeq) loading.value = false;
+  }
+}
 
 watch(activePresetId, () => {
   clearOverrides();
@@ -592,7 +693,8 @@ async function handleUpdateNode(input: UpdateNodeInput) {
 
 async function handleMoveNode(payload: { id: number; newParentId: number | null; newSortOrder: number }) {
   try {
-    nodes.value = await api.moveNode(payload);
+    await api.moveNode(payload);
+    nodes.value = await api.listNodes(activeLang.value);
   } catch (err) {
     notify(`移动节点失败：${formatError(err)}`, 'error');
   }
@@ -634,7 +736,8 @@ async function handleDeleteNode(id: number) {
 
 async function handleRenameTag(oldTag: string, newTag: string) {
   try {
-    nodes.value = await api.renameNodeTag(oldTag, newTag);
+    await api.renameNodeTag(oldTag, newTag);
+    nodes.value = await api.listNodes(activeLang.value);
     notify(`标签「${oldTag}」已重命名为「${newTag}」`, 'success');
   } catch (err) {
     notify(`重命名标签失败：${formatError(err)}`, 'error');
@@ -651,7 +754,8 @@ async function handleDeleteTag(tag: string) {
   if (!confirmed) return;
 
   try {
-    nodes.value = await api.deleteNodeTag(tag);
+    await api.deleteNodeTag(tag);
+    nodes.value = await api.listNodes(activeLang.value);
     notify(`已移除标签「${tag}」`, 'info');
   } catch (err) {
     notify(`移除标签失败：${formatError(err)}`, 'error');
@@ -666,7 +770,7 @@ async function handleCaptureClipboard() {
   const seq = ++fragmentLoadSeq;
   loading.value = true;
   try {
-    const res = await api.captureFragmentFromClipboard(targetNodeId);
+    const res = await api.captureFragmentFromClipboard(targetNodeId, activeLang.value);
     await refreshGlobalState();
     if (seq === fragmentLoadSeq && selectedNodeId.value === targetNodeId) {
       currentFragment.value = res.fragment;
@@ -696,7 +800,7 @@ async function handleCopyRaw() {
   if (selectedNodeId.value === null) return;
   copying.value = true;
   try {
-    const res = await api.copyRawFragmentToClipboard(selectedNodeId.value);
+    const res = await api.copyRawFragmentToClipboard(selectedNodeId.value, activeLang.value);
     notify(`已复制原稿 RTF (${(res.rtfBytesLen / 1024).toFixed(1)} KB)，回 WPS 按 Ctrl+V 即可`, 'success');
   } catch (err) {
     notify(`复制原稿失败：${formatError(err)}`, 'error');
@@ -708,14 +812,14 @@ async function handleCopyRaw() {
 async function handleDeleteFragment() {
   if (selectedNodeId.value === null) return;
   const confirmed = await askConfirm({
-    title: '清空说明书片段',
-    message: '确定清空此节点的说明书片段及其全部变量绑定吗？此操作不可撤销。',
+    title: `清空「${activeLangName.value}」说明书片段`,
+    message: `确定清空此节点在「${activeLangName.value}」下的说明书片段及其全部变量绑定吗？其他语种不受影响，此操作不可撤销。`,
     confirmText: '确认清空',
     danger: true,
   });
   if (!confirmed) return;
   try {
-    await api.deleteFragment(selectedNodeId.value);
+    await api.deleteFragment(selectedNodeId.value, activeLang.value);
     currentFragment.value = null;
     highlights.value = [];
     renderPreview.value = null;
@@ -878,7 +982,11 @@ async function handleSaveBindingEdit(payload: {
 async function handleToggleFragmentDecoupled(decoupled: boolean) {
   if (selectedNodeId.value === null) return;
   try {
-    const updated = await api.setFragmentGlobalDecoupled(selectedNodeId.value, decoupled);
+    const updated = await api.setFragmentGlobalDecoupled(
+      selectedNodeId.value,
+      decoupled,
+      activeLang.value
+    );
     currentFragment.value = updated;
     await Promise.all([refreshGlobalState(), refreshHighlights(), refreshRenderPreview()]);
     notify(
@@ -1031,7 +1139,8 @@ async function handleCopyRendered(allowUnresolved: boolean) {
       selectedNodeId.value,
       activePresetId.value,
       getOverridesPayload(),
-      allowUnresolved
+      allowUnresolved,
+      activeLang.value
     );
     const shapeInfo = res.shapeReplacedCount > 0 ? `（含 ${res.shapeReplacedCount} 处组合图标注）` : '';
     notify(
@@ -1079,7 +1188,8 @@ async function handleExportWord() {
       activePresetId.value,
       getOverridesPayload(),
       targetPath,
-      allowUnresolved
+      allowUnresolved,
+      activeLang.value
     );
     const fileName = res.path.split(/[\\/]/).pop() || res.path;
     const shapeInfo = res.shapeReplacedCount > 0 ? `，含 ${res.shapeReplacedCount} 处组合图标注` : '';
@@ -1123,7 +1233,8 @@ async function handleQuickOpenWord() {
       targetNodeId,
       activePresetId.value,
       getOverridesPayload(),
-      allowUnresolved
+      allowUnresolved,
+      activeLang.value
     );
     const cleanupNotes: string[] = [];
     if (res.cleanedTempCount > 0) {
@@ -1215,7 +1326,8 @@ async function copyQueueCurrent(advance: boolean) {
       item.nodeId,
       activePresetId.value,
       getOverridesPayload(),
-      false
+      false,
+      activeLang.value
     );
     item.copied = true;
     item.lastCopiedAt = new Date().toLocaleTimeString();
@@ -1610,6 +1722,34 @@ onBeforeUnmount(() => {
           </span>
         </button>
 
+        <!-- Global Active Language Switcher -->
+        <div
+          v-if="languages.length > 0"
+          class="inline-flex shrink-0 items-center overflow-hidden rounded-md border border-slate-200 bg-slate-50 text-xs"
+          title="切换当前工作区语种"
+        >
+          <span class="inline-flex items-center gap-1 border-r border-slate-200 px-2 py-1.5 text-slate-500">
+            <Globe class="h-3.5 w-3.5 text-blue-600" />
+          </span>
+          <select
+            :value="activeLang"
+            class="bg-transparent py-1.5 pl-2 pr-1.5 text-xs font-semibold text-slate-800 focus:outline-none"
+            @change="handleSelectLang(($event.target as HTMLSelectElement).value)"
+          >
+            <option v-for="l in languages" :key="l.code" :value="l.code">
+              {{ l.name }} ({{ l.code }})
+            </option>
+          </select>
+          <button
+            type="button"
+            class="border-l border-slate-200 px-2 py-1.5 text-[11px] font-medium text-slate-500 hover:bg-slate-100 hover:text-blue-700"
+            title="管理或新增自定义语种"
+            @click="languageModalOpen = true"
+          >
+            管理
+          </button>
+        </div>
+
         <button
           type="button"
           class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
@@ -1668,6 +1808,8 @@ onBeforeUnmount(() => {
         :selected-node-id="selectedNodeId"
         :notes="projectState.notes"
         :node-tasks="projectState.nodeTasks"
+        :languages="languages"
+        :active-lang="activeLang"
         @select-node="selectedNodeId = $event"
         @toggle-node-done="project.setTask"
         @toggle-node-included="project.setTask"
@@ -1687,6 +1829,8 @@ onBeforeUnmount(() => {
         :style="{ width: `${panelWidths.left}px` }"
         :nodes="nodes"
         :selected-node-id="selectedNodeId"
+        :languages="languages"
+        :active-lang="activeLang"
         @select="selectedNodeId = $event"
         @create-node="handleCreateNode"
         @update-node="handleUpdateNode"
@@ -1749,10 +1893,16 @@ onBeforeUnmount(() => {
           :render-preview="renderPreview"
           :rebind-target-binding-id="rebindTargetBindingId"
           :loading="loading"
-          :editor-active="activeView === 'editor' && !presetModalOpen && !backupModalOpen && !confirmState.open && !queueOpen && !treeModalOpen && !tocImportModalOpen"
+          :editor-active="activeView === 'editor' && !presetModalOpen && !backupModalOpen && !confirmState.open && !queueOpen && !treeModalOpen && !tocImportModalOpen && !languageModalOpen"
+          :languages="languages"
+          :active-lang="activeLang"
+          :reference-fragment="referenceFragment"
           @capture-clipboard="handleCaptureClipboard"
           @copy-raw="handleCopyRaw"
           @delete-fragment="handleDeleteFragment"
+          @select-lang="handleSelectLang"
+          @manage-languages="languageModalOpen = true"
+          @copy-from-default-lang="handleCopyFromDefaultLang"
           @create-binding="handleCreateBinding"
           @complete-rebind="handleCompleteRebind"
           @cancel-rebind="handleCancelRebind"
@@ -1832,7 +1982,10 @@ onBeforeUnmount(() => {
       :presets="presets"
       :active-preset-id="activePresetId"
       :overrides="overrides"
+      :languages="languages"
+      :active-lang="activeLang"
       @change-preset="activePresetId = $event"
+      @change-lang="handleSelectLang"
       @open-preset-manager="presetModalOpen = true"
       @update-override="handleUpdateOverride"
       @save-override-to-preset="handleSaveOverrideToPreset"
@@ -1855,6 +2008,7 @@ onBeforeUnmount(() => {
       :current-index="queueIndex"
       :preset-name="activePresetName"
       :copying="copying"
+      :active-lang-name="activeLangName"
       @close="queueOpen = false"
       @select-index="queueIndex = $event; if (copyQueue[$event]) selectedNodeId = copyQueue[$event].nodeId"
       @copy-current="copyQueueCurrent(false)"
@@ -1893,10 +2047,22 @@ onBeforeUnmount(() => {
       :target="api.target"
       :state="continuousCaptureState"
       :existing-nodes="nodes"
+      :languages="languages"
+      :active-lang="activeLang"
       @close="captureWorkbenchOpen = false"
       @state-changed="continuousCaptureState = $event"
       @committed="handleCaptureCommitted"
       @notify="notify($event.text, $event.kind)"
+    />
+
+    <LanguageManagerModal
+      :open="languageModalOpen"
+      :languages="languages"
+      :active-lang="activeLang"
+      @close="languageModalOpen = false"
+      @upsert="handleUpsertLanguage"
+      @delete="handleDeleteLanguage"
+      @select="handleSelectLang($event); languageModalOpen = false"
     />
 
     <TocImportModal

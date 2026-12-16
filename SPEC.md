@@ -77,9 +77,13 @@ All errors serialize as `AppError { code: String, message: String }`.
    `{ path, bytesLen, dbBytesLen }`
 4. `import_backup_zip(zipPath: String) -> BackupResult`
 
-### Nodes & Chapter Tags
-5. `list_nodes() -> Vec<NodeSummary>`
-   `{ id, parentId, kind ("normal"|"parallel"), sortOrder, title, conditionNote, tags, hasFragment, bindingCount, staleBindingCount, plainPreview, createdAt, updatedAt }`
+### Nodes, Languages & Chapter Tags
+- `list_languages(target) -> Vec<LanguageDto>` (6 built-in presets: `zh`, `en`, `fr`, `ru`, `es`, `pt` + user custom languages with fragment counts)
+- `upsert_language(target, input: UpsertLanguageInput) -> Vec<LanguageDto>`
+- `delete_language(target, code: String) -> Vec<LanguageDto>` (blocks deleting default `zh` or any language with existing fragments)
+- `copy_fragment_to_lang(target, nodeId: i64, fromLang: String, toLang: String) -> FragmentDetail`
+5. `list_nodes(lang?: String) -> Vec<NodeSummary>`
+   `{ id, parentId, kind ("normal"|"parallel"), sortOrder, title, conditionNote, tags, hasFragment, availableLangs, bindingCount, staleBindingCount, plainPreview, createdAt, updatedAt }` (all fragment/render/copy/export/assembly/continuous-capture commands accept optional `lang` defaulting to `"zh"`; assembly preview/export also accept `fallbackToDefaultLang?: bool` and report `missingLangNodeIds` / `fallbackNodeIds`)
 6. `create_node(input: CreateNodeInput) -> NodeSummary`
    `{ parentId?, kind?, title, conditionNote?, tags? }`
    - `read_clipboard_text() -> String` (reads Win32 `CF_UNICODETEXT` without WebView permission prompts)
@@ -166,7 +170,7 @@ All errors serialize as `AppError { code: String, message: String }`.
   - `get_capture_item_preview(id: String) -> CaptureItemPreviewDto`
   - `commit_capture_session(input: CommitCaptureSessionInput) -> CommitCaptureResult`
 
-## 5. Acceptance Criteria & Automated Test Coverage (88 Rust Tests)
+## 5. Acceptance Criteria & Automated Test Coverage (95 Rust Tests)
 All verified via `cargo test --offline --manifest-path src-tauri/Cargo.toml`:
 1. **Byte-preservation, tables & WPS quirks**: `\binN` raw/NUL bytes preserved bit-for-bit; `\uc1` delimiter & leading spaces preserved; `\ansicpg0`, unsigned `\uN`, surrogate pairs, rotated WPS labels, explicit insets, structured table layout spans, and EMF/picture extraction verified.
 2. **Non-cascading, conflict & isolation**: `A100 -> A200` + `A200 -> A300` non-cascading; overlapping spans always blocked; `Body` / `TableCell` / `ShapeText` isolation, global rule decoupling & exclusions, and excluded ancestor skipping verified.

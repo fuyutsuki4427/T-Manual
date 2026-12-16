@@ -14,7 +14,8 @@ export function usePreassemblyEditor(
   selected: Ref<number | null>,
   preset: Ref<number | null>,
   overrides: Record<string, string>,
-  notify: (text: string, kind: 'error' | 'success') => void
+  notify: (text: string, kind: 'error' | 'success') => void,
+  activeLang?: Ref<string>
 ) {
   const state = ref<PreassemblyWorkspaceState | null>(null);
   const cards = ref<InstanceType<typeof PreassemblyNoteCards> | null>(null);
@@ -45,7 +46,7 @@ export function usePreassemblyEditor(
 
   async function load() {
     if (!id) return;
-    const workspace = await preassemblyApi.getWorkspaceState(id);
+    const workspace = await preassemblyApi.getWorkspaceState(id, activeLang?.value ?? null);
     preset.value = workspace.summary.activePresetId;
     await nextTick();
     Object.assign(overrides, workspace.overrides);
@@ -80,7 +81,7 @@ export function usePreassemblyEditor(
 
   function refreshTasks() {
     if (state.value) enqueue(async () => {
-      state.value = await preassemblyApi.getWorkspaceState(id);
+      state.value = await preassemblyApi.getWorkspaceState(id, activeLang?.value ?? null);
     });
   }
 

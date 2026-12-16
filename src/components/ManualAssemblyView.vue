@@ -35,6 +35,7 @@ import type {
   DraftPreassemblyNoteInput,
   FragmentDetail,
   FragmentImageDto,
+  LanguageDto,
   ManualAssemblyPreviewResult,
   NodeSummary,
   PresetDto,
@@ -62,11 +63,14 @@ const props = defineProps<{
   presets: PresetDto[];
   activePresetId: number | null;
   overrides: Record<string, string>;
+  languages?: LanguageDto[];
+  activeLang?: string;
 }>();
 
 const emit = defineEmits<{
   (e: 'restore-draft-settings', presetId: number | null, overrides: Record<string, string>): void;
   (e: 'change-preset', presetId: number | null): void;
+  (e: 'change-lang', lang: string): void;
   (e: 'open-preset-manager'): void;
   (e: 'update-override', variableId: number, value: string): void;
   (e: 'save-override-to-preset', variableId: number, value: string): void;
@@ -289,14 +293,14 @@ function persistSelectionSnapshot() {
 
 const validSavedCount = computed(() => {
   if (!savedSelection.value) return 0;
-  const validFragmentIds = new Set(props.nodes.filter((n) => n.hasFragment).map((n) => n.id));
+  const validFragmentIds = new Set(props.nodes.filter((n) => nodeHasEffectiveFragment(n)).map((n) => n.id));
   return savedSelection.value.checkedNodeIds.filter((id) => validFragmentIds.has(id)).length;
 });
 
 function restoreLastSelection() {
   const snap = savedSelection.value;
   if (!snap) return;
-  const validFragmentIds = new Set(props.nodes.filter((n) => n.hasFragment).map((n) => n.id));
+  const validFragmentIds = new Set(props.nodes.filter((n) => nodeHasEffectiveFragment(n)).map((n) => n.id));
   const validParentIds = new Set(props.nodes.map((n) => n.id));
 
   checkedIds.clear();
@@ -326,7 +330,7 @@ const nodeById = computed(() => {
 const treeRoots = computed<TreeNode[]>(() => {
   const map = new Map<number, TreeNode>();
   const sorted = [...props.nodes].sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
-  for (const n of sorted) map.set(n.id, { ...n, children: [] });
+  for (const n of sorted) map.set(n.id, { ...n, hasFragment: nodeHasEffectiveFragment(n), children: [] });
   const roots: TreeNode[] = [];
   for (const n of sorted) {
     const item = map.get(n.id)!;
@@ -892,6 +896,48 @@ const singleSubView = ref<'html' | 'text' | 'images'>('html');
 const flowSubView = ref<'html' | 'text'>('html');
 const previewNodeId = ref<number | null>(null);
 
+const fallbackToDefaultLang = ref(false);
+const effectiveAssemblyLang = computed(() => props.activeLang ?? 'zh');
+const activeLangName = computed(
+  () => props.languages?.find((l) => l.code === effectiveAssemblyLang.value)?.name ?? effectiveAssemblyLang.value,
+);
+const isNonDefaultLang = computed(() => effectiveAssemblyLang.value !== 'zh');
+
+function nodeHasEffectiveFragment(node: Pick<NodeSummary, 'hasFragment' | 'availableLangs'> | undefined): boolean {
+  if (!node) return false;
+  if (node.hasFragment) return true;
+  return fallbackToDefaultLang.value && isNonDefaultLang.value && (node.availableLangs?.includes('zh') ?? false);
+}
+
+function effectiveLangForNode(nodeId: number): string {
+  const summary = nodeById.value.get(nodeId);
+  if (summary && !summary.hasFragment && fallbackToDefaultLang.value && isNonDefaultLang.value) {
+    return 'zh';
+  }
+  return effectiveAssemblyLang.value;
+}
+
+const missingTargetLangNodes = computed(() =>
+  props.nodes.filter((n) => (n.availableLangs?.length ?? 0) > 0 && !n.hasFragment),
+);
+
+function clearLanguageCaches() {
+  for (const key of Object.keys(fragmentCache)) delete fragmentCache[Number(key)];
+  for (const key of Object.keys(imageCache)) delete imageCache[Number(key)];
+  for (const key of Object.keys(imageErrorMap)) delete imageErrorMap[Number(key)];
+  loadingFragments.clear();
+  loadingImages.clear();
+}
+
+watch([effectiveAssemblyLang, fallbackToDefaultLang], () => {
+  if (!isNonDefaultLang.value && fallbackToDefaultLang.value) {
+    fallbackToDefaultLang.value = false;
+    return;
+  }
+  clearLanguageCaches();
+  scheduleRefreshPreviews();
+});
+
 // Fragment HTML/detail & images cache (avoids re-fetching on every variable keystroke)
 const fragmentCache = reactive<Record<number, FragmentDetail | null>>({});
 const loadingFragments = reactive(new Set<number>());
@@ -905,14 +951,14 @@ const focusedImages = computed<FragmentImageDto[]>(() =>
 
 async function ensureFocusedImagesLoaded(nodeId: number) {
   if (nodeId in imageCache || loadingImages.has(nodeId)) return;
-  if (!nodeById.value.get(nodeId)?.hasFragment) {
+  if (!nodeHasEffectiveFragment(nodeById.value.get(nodeId))) {
     imageCache[nodeId] = [];
     return;
   }
   loadingImages.add(nodeId);
   imageErrorMap[nodeId] = null;
   try {
-    imageCache[nodeId] = await api.listFragmentImages(nodeId);
+    imageCache[nodeId] = await api.listFragmentImages(nodeId, effectiveLangForNode(nodeId));
   } catch (err) {
     imageErrorMap[nodeId] = formatError(err);
   } finally {
@@ -976,13 +1022,13 @@ function toggleFocusedSelection() {
 async function ensureFragmentCached(nodeId: number) {
   if (nodeId in fragmentCache || loadingFragments.has(nodeId)) return;
   const summary = nodeById.value.get(nodeId);
-  if (!summary?.hasFragment) {
+  if (!nodeHasEffectiveFragment(summary)) {
     fragmentCache[nodeId] = null;
     return;
   }
   loadingFragments.add(nodeId);
   try {
-    fragmentCache[nodeId] = await api.getFragment(nodeId);
+    fragmentCache[nodeId] = await api.getFragment(nodeId, effectiveLangForNode(nodeId));
   } catch {
     fragmentCache[nodeId] = null;
   } finally {
@@ -992,7 +1038,7 @@ async function ensureFragmentCached(nodeId: number) {
 
 async function ensureFragmentsBatch(nodeIds: number[]) {
   const missing = nodeIds.filter(
-    (id) => !(id in fragmentCache) && !loadingFragments.has(id) && nodeById.value.get(id)?.hasFragment
+    (id) => !(id in fragmentCache) && !loadingFragments.has(id) && nodeHasEffectiveFragment(nodeById.value.get(id))
   );
   if (missing.length === 0) return;
   const concurrency = 4;
@@ -1015,7 +1061,7 @@ let focusedPreviewSeq = 0;
 async function refreshFocusedPreview() {
   const nodeId = previewNodeId.value;
   const seq = ++focusedPreviewSeq;
-  if (nodeId === null || !nodeById.value.get(nodeId)?.hasFragment) {
+  if (nodeId === null || !nodeHasEffectiveFragment(nodeById.value.get(nodeId))) {
     focusedRenderPreview.value = null;
     return;
   }
@@ -1023,7 +1069,12 @@ async function refreshFocusedPreview() {
   try {
     const [, preview] = await Promise.all([
       ensureFragmentCached(nodeId),
-      api.previewRenderedFragment(nodeId, props.activePresetId, getOverridesPayload()),
+      api.previewRenderedFragment(
+        nodeId,
+        props.activePresetId,
+        getOverridesPayload(),
+        effectiveLangForNode(nodeId)
+      ),
     ]);
     if (seq !== focusedPreviewSeq) return;
     focusedRenderPreview.value = preview;
@@ -1050,7 +1101,13 @@ async function refreshAssemblyPreview() {
   }
   loadingAssemblyPreview.value = true;
   try {
-    const res = await api.previewManualAssembly(ids, props.activePresetId, getOverridesPayload());
+    const res = await api.previewManualAssembly(
+      ids,
+      props.activePresetId,
+      getOverridesPayload(),
+      effectiveAssemblyLang.value,
+      fallbackToDefaultLang.value
+    );
     if (seq !== assemblyPreviewSeq) return;
     assemblyPreview.value = res;
     if (previewMode.value === 'flow' && flowSubView.value === 'html') {
@@ -1368,7 +1425,8 @@ async function handleExportAssembledWord() {
   }
 
   const presetLabel = activePreset.value?.name?.trim();
-  const defaultName = presetLabel ? `说明书组装-${presetLabel}` : '说明书组装成品';
+  const langSuffix = isNonDefaultLang.value ? `-${effectiveAssemblyLang.value.toUpperCase()}` : '';
+  const defaultName = presetLabel ? `说明书组装-${presetLabel}${langSuffix}` : `说明书组装成品${langSuffix}`;
 
   try {
     const targetPath = await api.pickAssemblyWordSavePath(defaultName);
@@ -1381,7 +1439,9 @@ async function handleExportAssembledWord() {
       props.activePresetId,
       getOverridesPayload(),
       targetPath,
-      allowUnresolvedExport.value
+      allowUnresolvedExport.value,
+      effectiveAssemblyLang.value,
+      fallbackToDefaultLang.value
     );
     const fileName = res.path.split(/[\\/]/).pop() || res.path;
     const shapeInfo =
@@ -1493,6 +1553,45 @@ onBeforeUnmount(() => {
             <PackagePlus class="h-3.5 w-3.5 shrink-0" />
             发起预组
           </button>
+        </div>
+
+        <!-- Target Language Selector -->
+        <div
+          v-if="(languages?.length ?? 0) > 0"
+          class="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50/70 p-2 text-xs"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="shrink-0 font-medium text-slate-600">组装语种：</span>
+            <select
+              :value="effectiveAssemblyLang"
+              class="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800 focus:border-blue-500 focus:outline-none"
+              @change="emit('change-lang', ($event.target as HTMLSelectElement).value)"
+            >
+              <option v-for="l in languages" :key="l.code" :value="l.code">
+                {{ l.name }} ({{ l.code }}) · {{ l.fragmentCount }} 章
+              </option>
+            </select>
+          </div>
+          <label
+            v-if="isNonDefaultLang"
+            class="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-600 select-none"
+          >
+            <input
+              v-model="fallbackToDefaultLang"
+              type="checkbox"
+              class="h-3.5 w-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+            />
+            <span>缺「{{ activeLangName }}」时自动回退使用中文原稿</span>
+          </label>
+          <div
+            v-if="isNonDefaultLang && missingTargetLangNodes.length > 0"
+            class="text-[11px] text-amber-700"
+          >
+            有 {{ missingTargetLangNodes.length }} 章暂缺「{{ activeLangName }}」
+            <template v-if="fallbackToDefaultLang && (assemblyPreview?.fallbackNodeIds?.length ?? 0) > 0">
+              （已选章节中 {{ assemblyPreview!.fallbackNodeIds.length }} 章将回退中文）
+            </template>
+          </div>
         </div>
 
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1737,6 +1836,45 @@ onBeforeUnmount(() => {
     <main class="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-slate-50/80">
       <!-- Top Preview Mode Bar -->
       <div class="border-b border-slate-200 bg-white px-4 py-2.5 space-y-2.5">
+        <!-- Target Language Selector -->
+        <div
+          v-if="(languages?.length ?? 0) > 0"
+          class="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50/70 p-2 text-xs"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="shrink-0 font-medium text-slate-600">组装语种：</span>
+            <select
+              :value="effectiveAssemblyLang"
+              class="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800 focus:border-blue-500 focus:outline-none"
+              @change="emit('change-lang', ($event.target as HTMLSelectElement).value)"
+            >
+              <option v-for="l in languages" :key="l.code" :value="l.code">
+                {{ l.name }} ({{ l.code }}) · {{ l.fragmentCount }} 章
+              </option>
+            </select>
+          </div>
+          <label
+            v-if="isNonDefaultLang"
+            class="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-600 select-none"
+          >
+            <input
+              v-model="fallbackToDefaultLang"
+              type="checkbox"
+              class="h-3.5 w-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+            />
+            <span>缺「{{ activeLangName }}」时自动回退使用中文原稿</span>
+          </label>
+          <div
+            v-if="isNonDefaultLang && missingTargetLangNodes.length > 0"
+            class="text-[11px] text-amber-700"
+          >
+            有 {{ missingTargetLangNodes.length }} 章暂缺「{{ activeLangName }}」
+            <template v-if="fallbackToDefaultLang && (assemblyPreview?.fallbackNodeIds?.length ?? 0) > 0">
+              （已选章节中 {{ assemblyPreview!.fallbackNodeIds.length }} 章将回退中文）
+            </template>
+          </div>
+        </div>
+
         <div class="flex flex-wrap items-center justify-between gap-2">
           <!-- Primary Mode Tabs: Single Chapter Compare vs Full Assembled Flow -->
           <div class="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-xs">
@@ -1826,7 +1964,46 @@ onBeforeUnmount(() => {
           v-if="previewMode === 'single' && focusedNode"
           class="space-y-2 border-t border-slate-100 pt-2"
         >
-          <div class="flex flex-wrap items-center justify-between gap-2">
+          <!-- Target Language Selector -->
+        <div
+          v-if="(languages?.length ?? 0) > 0"
+          class="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50/70 p-2 text-xs"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="shrink-0 font-medium text-slate-600">组装语种：</span>
+            <select
+              :value="effectiveAssemblyLang"
+              class="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800 focus:border-blue-500 focus:outline-none"
+              @change="emit('change-lang', ($event.target as HTMLSelectElement).value)"
+            >
+              <option v-for="l in languages" :key="l.code" :value="l.code">
+                {{ l.name }} ({{ l.code }}) · {{ l.fragmentCount }} 章
+              </option>
+            </select>
+          </div>
+          <label
+            v-if="isNonDefaultLang"
+            class="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-600 select-none"
+          >
+            <input
+              v-model="fallbackToDefaultLang"
+              type="checkbox"
+              class="h-3.5 w-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+            />
+            <span>缺「{{ activeLangName }}」时自动回退使用中文原稿</span>
+          </label>
+          <div
+            v-if="isNonDefaultLang && missingTargetLangNodes.length > 0"
+            class="text-[11px] text-amber-700"
+          >
+            有 {{ missingTargetLangNodes.length }} 章暂缺「{{ activeLangName }}」
+            <template v-if="fallbackToDefaultLang && (assemblyPreview?.fallbackNodeIds?.length ?? 0) > 0">
+              （已选章节中 {{ assemblyPreview!.fallbackNodeIds.length }} 章将回退中文）
+            </template>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
               <span
                 v-if="focusedNode.kind === 'parallel'"

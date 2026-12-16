@@ -534,3 +534,70 @@ fn draft_and_invalid_mutations_leave_persistent_data_consistent() {
         Ok(())
     }).unwrap();
 }
+
+#[test]
+fn multilingual_package_round_trip_preserves_custom_languages_and_fragments() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("master.db")).unwrap();
+    let node = chapter(&db, None, "Translated", NodeKind::Normal);
+    db.upsert_language(UpsertLanguageInput {
+        code: "de".into(), name: "Deutsch".into(), short_label: Some("DE".into()), sort_order: Some(2),
+    }).unwrap();
+    let contents: [(&str, &[u8]); 3] = [
+        ("zh", br"{\rtf1 Default}"),
+        ("en", br"{\rtf1 English}"),
+        ("de", br"{\rtf1 Deutsch}"),
+    ];
+    let ids: Vec<_> = contents.iter().map(|(lang, raw)| {
+        db.save_fragment_for_lang(node, Some(lang), raw, None, vec![], vec![]).unwrap().fragment.id
+    }).collect();
+    let state = AppState::from_master(db);
+    let path = dir.path().join("multilingual.tmpre");
+    state.export_preassembly_from_master(export_input(&path, vec![node])).unwrap();
+    let inspection = state.inspect_preassembly_package(&path).unwrap();
+    assert_eq!((inspection.node_count, inspection.fragment_count), (1, 3));
+    let workspace = state.import_preassembly_package(&path, false).unwrap();
+    state.with_workspace(&workspace.workspace_id, |db| {
+        let view = db.preassembly_state_for_lang(false, Some("de"))?;
+        assert_eq!(view.nodes[0].available_langs, ["zh", "en", "de"]);
+        assert_eq!(view.nodes[0].plain_preview, "Deutsch");
+        let german = db.list_languages()?.into_iter().find(|l| l.code == "de").unwrap();
+        assert_eq!((german.name.as_str(), german.short_label.as_str(), german.sort_order, german.fragment_count),
+            ("Deutsch", "DE", 2, 1));
+        for ((lang, raw), id) in contents.into_iter().zip(ids) {
+            assert_eq!(db.get_fragment_for_lang(node, Some(lang))?.unwrap().id, id);
+            assert_eq!(db.raw_fragment_for_lang(node, Some(lang))?, raw);
+        }
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn legacy_package_without_language_fields_imports_default_fragments() {
+    let f = Fixture::new();
+    let mut entries = zip_entries(&f.path);
+    let bytes = &mut entries.iter_mut().find(|(name, _)| name == "preassembly.json").unwrap().1;
+    let mut document: Value = serde_json::from_slice(bytes).unwrap();
+    document.as_object_mut().unwrap().remove("languages").unwrap();
+    for fragment in document["fragments"].as_array_mut().unwrap() {
+        fragment.as_object_mut().unwrap().remove("lang").unwrap();
+    }
+    *bytes = serde_json::to_vec(&document).unwrap();
+    let size = bytes.len();
+    let hash = sha256(bytes);
+    let bytes = &mut entries.iter_mut().find(|(name, _)| name == "manifest.json").unwrap().1;
+    let mut manifest: Value = serde_json::from_slice(bytes).unwrap();
+    let entry = manifest["entries"].as_array_mut().unwrap().iter_mut()
+        .find(|entry| entry["path"] == "preassembly.json").unwrap();
+    entry["size"] = json!(size);
+    entry["sha256"] = json!(hash);
+    *bytes = serde_json::to_vec(&manifest).unwrap();
+    write_zip(&f.path.with_file_name("legacy.tmpre"), &entries);
+    let workspace = f.state.import_preassembly_package(&f.path.with_file_name("legacy.tmpre"), false).unwrap();
+    f.state.with_workspace(&workspace.workspace_id, |db| {
+        assert_eq!(db.get_fragment(f.first)?.unwrap().lang, "zh");
+        assert_eq!(db.raw_fragment(f.first)?, RTF);
+        assert_eq!(db.list_languages()?.len(), 6);
+        Ok(())
+    }).unwrap();
+}

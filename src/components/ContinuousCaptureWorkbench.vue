@@ -28,6 +28,7 @@ import type {
   CaptureDraftItemDto,
   CommitCaptureResult,
   ContinuousCaptureStateDto,
+  LanguageDto,
   NodeSummary,
   UpdateCaptureItemInput,
   WorkspaceTarget,
@@ -40,6 +41,8 @@ const props = defineProps<{
   target: WorkspaceTarget;
   state: ContinuousCaptureStateDto | null;
   existingNodes: NodeSummary[];
+  languages?: LanguageDto[];
+  activeLang?: string;
 }>();
 
 const emit = defineEmits<{
@@ -55,7 +58,17 @@ const activeItemId = ref<string | null>(null);
 const selectedIds = ref<Set<string>>(new Set());
 const batchTagInput = ref('');
 const targetParentId = ref<number | null>(null);
+const commitLang = ref<string>(props.activeLang ?? 'zh');
 const confirmClear = ref(false);
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (isOpen) {
+      commitLang.value = props.activeLang ?? 'zh';
+    }
+  },
+);
 const draggingId = ref<string | null>(null);
 
 const items = computed(() => props.state?.items ?? []);
@@ -324,6 +337,7 @@ async function handleCommit() {
       targetParentId: targetParentId.value,
       itemIds,
       clearCommitted: true,
+      lang: commitLang.value,
     });
     selectedIds.value = new Set();
     emit('state-changed', result.state);
@@ -730,12 +744,25 @@ async function handleCommit() {
             <label class="font-medium text-slate-700">导入到位置：</label>
             <select
               v-model="targetParentId"
-              class="max-w-[280px] rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:outline-none"
+              class="max-w-[240px] rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:outline-none"
               :disabled="committing"
             >
               <option :value="null">根目录（作为顶级章节）</option>
               <option v-for="opt in parentNodeOptions" :key="opt.id" :value="opt.id">
                 {{ opt.label }}
+              </option>
+            </select>
+          </div>
+
+          <div v-if="(languages?.length ?? 0) > 0" class="flex items-center gap-1.5 text-xs">
+            <label class="font-medium text-slate-700">入库语种：</label>
+            <select
+              v-model="commitLang"
+              class="rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:outline-none"
+              :disabled="committing"
+            >
+              <option v-for="l in languages" :key="l.code" :value="l.code">
+                {{ l.name }} ({{ l.code }})
               </option>
             </select>
           </div>

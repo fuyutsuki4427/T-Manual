@@ -43,6 +43,7 @@ import type {
   BindingScope,
   FragmentDetail,
   FragmentImageDto,
+  LanguageDto,
   MatchHighlightDto,
   NodeSummary,
   ParallelImageDto,
@@ -63,12 +64,18 @@ const props = defineProps<{
   rebindTargetBindingId: number | null;
   loading: boolean;
   editorActive: boolean;
+  languages?: LanguageDto[];
+  activeLang?: string;
+  referenceFragment?: FragmentDetail | null;
 }>();
 
 const emit = defineEmits<{
   (e: 'capture-clipboard'): void;
   (e: 'copy-raw'): void;
   (e: 'delete-fragment'): void;
+  (e: 'select-lang', code: string): void;
+  (e: 'manage-languages'): void;
+  (e: 'copy-from-default-lang'): void;
   (e: 'create-binding', payload: {
     variableId: number | null;
     newVarKey: string;
@@ -103,6 +110,35 @@ type ReferenceMode = 'images' | 'html';
 type ReferenceHeight = 'sm' | 'md' | 'lg';
 const ACTIVE_TAB_STORAGE_KEY = 't-manual:workspace-active-tab:v1';
 const BINDING_VIEW_MODE_STORAGE_KEY = 't-manual:binding-view-mode:v1';
+
+const showLangRefPane = ref(false);
+const langRefMode = ref<'text' | 'html'>('text');
+
+const effectiveLang = computed(() => props.activeLang ?? 'zh');
+const defaultLangObj = computed(
+  () => props.languages?.find((l) => l.isDefault) ?? props.languages?.[0] ?? null,
+);
+const defaultLangCode = computed(() => defaultLangObj.value?.code ?? 'zh');
+const defaultLangName = computed(() => defaultLangObj.value?.name ?? '中文');
+const activeLangObj = computed(
+  () => props.languages?.find((l) => l.code === effectiveLang.value) ?? null,
+);
+const activeLangName = computed(() => activeLangObj.value?.name ?? effectiveLang.value);
+const isNonDefaultLang = computed(() => effectiveLang.value !== defaultLangCode.value);
+const nodeAvailableLangs = computed(() => new Set(props.node?.availableLangs ?? []));
+const hasDefaultLangFragment = computed(() => nodeAvailableLangs.value.has(defaultLangCode.value));
+const canCompareDefaultLang = computed(
+  () => isNonDefaultLang.value && Boolean(props.referenceFragment),
+);
+const referenceHtmlSrcDoc = computed(() => {
+  const html = props.referenceFragment?.previewHtml;
+  if (!html) return '';
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{margin:12px;font-family:"Microsoft YaHei",sans-serif;font-size:13px;line-height:1.5;color:#1e293b}table{border-collapse:collapse;max-width:100%}td,th{border:1px solid #cbd5e1;padding:4px 6px}img{max-width:100%;height:auto}</style></head><body>${html}</body></html>`;
+});
+
+watch(isNonDefaultLang, (nonDefault) => {
+  if (!nonDefault) showLangRefPane.value = false;
+});
 
 function loadSavedTab(): WorkspaceTab {
   try {
@@ -246,7 +282,7 @@ async function ensureChapterImagesLoaded() {
   chapterImagesError.value = null;
   const activeApi = workspaceApi.value;
   try {
-    const imgs = await activeApi.listFragmentImages(nodeId);
+    const imgs = await activeApi.listFragmentImages(nodeId, frag.lang);
     if (seq !== imageLoadSeq || activeApi.cacheKey !== workspaceApi.value.cacheKey) return;
     setBoundedChapterImageCache(contentHash, imgs);
   } catch (err) {
@@ -1018,6 +1054,69 @@ defineExpose({ scrollToSegment, clearImageCaches });
           </div>
         </div>
 
+        <!-- Multilingual Fragment Tabs & Reference Toggle -->
+        <div
+          v-if="(languages?.length ?? 0) > 0"
+          class="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2"
+        >
+          <div class="flex flex-wrap items-center gap-1">
+            <span class="mr-1 inline-flex items-center gap-1 text-[11px] font-medium text-slate-400">
+              <Globe class="h-3 w-3" />
+              语种
+            </span>
+            <button
+              v-for="lang in languages"
+              :key="lang.code"
+              type="button"
+              class="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors"
+              :class="
+                lang.code === effectiveLang
+                  ? 'border-blue-500 bg-blue-600 text-white shadow-2xs'
+                  : nodeAvailableLangs.has(lang.code)
+                    ? 'border-emerald-200 bg-emerald-50/70 text-emerald-800 hover:border-emerald-300 hover:bg-emerald-100/70'
+                    : 'border-slate-200 bg-white text-slate-500 hover:border-slate-300 hover:text-slate-800'
+              "
+              :title="
+                nodeAvailableLangs.has(lang.code)
+                  ? `${lang.name}（已录入正文）`
+                  : `${lang.name}（尚未录入，点击切换后可采集）`
+              "
+              @click="emit('select-lang', lang.code)"
+            >
+              <span>{{ lang.name }}</span>
+              <Check v-if="nodeAvailableLangs.has(lang.code)" class="h-3 w-3 shrink-0" />
+              <Plus v-else class="h-2.5 w-2.5 shrink-0 opacity-60" />
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-0.5 rounded-md border border-dashed border-slate-300 px-2 py-0.5 text-[11px] text-slate-500 hover:border-blue-400 hover:text-blue-700"
+              title="新增或管理自定义语种"
+              @click="emit('manage-languages')"
+            >
+              <Plus class="h-3 w-3" />
+              管理
+            </button>
+          </div>
+
+          <button
+            v-if="canCompareDefaultLang"
+            type="button"
+            class="inline-flex shrink-0 items-center gap-1 rounded-md border px-2.5 py-0.5 text-[11px] font-medium transition-colors"
+            :class="
+              showLangRefPane
+                ? 'border-amber-300 bg-amber-50 text-amber-800'
+                : 'border-slate-200 bg-white text-slate-600 hover:border-amber-300 hover:text-amber-700'
+            "
+            :title="`展开${defaultLangName}原稿与已标变量，便于边对照边编辑${activeLangName}`"
+            @click="showLangRefPane = !showLangRefPane"
+          >
+            <PanelTop class="h-3 w-3" />
+            对照{{ defaultLangName }}原稿
+            <ChevronUp v-if="showLangRefPane" class="h-3 w-3" />
+            <ChevronDown v-else class="h-3 w-3" />
+          </button>
+        </div>
+
         <!-- RTF Meta & View Tabs -->
         <div
           class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5"
@@ -1141,6 +1240,89 @@ defineExpose({ scrollToSegment, clearImageCaches });
         </div>
       </div>
 
+      <!-- Collapsible Default-Language Reference Comparison Pane -->
+      <div
+        v-if="showLangRefPane && canCompareDefaultLang && referenceFragment"
+        class="shrink-0 border-b border-amber-200 bg-amber-50/45 px-4 py-2.5"
+      >
+        <div class="mx-auto max-w-5xl space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div class="flex items-center gap-2">
+              <span class="rounded bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                {{ defaultLangName }}参考原稿
+              </span>
+              <div class="inline-flex rounded-md bg-white p-0.5 text-[11px] ring-1 ring-amber-200">
+                <button
+                  type="button"
+                  class="rounded px-2 py-0.5 font-medium transition-colors"
+                  :class="langRefMode === 'text' ? 'bg-amber-500 text-white' : 'text-slate-600 hover:text-slate-900'"
+                  @click="langRefMode = 'text'"
+                >
+                  正文与已标变量
+                </button>
+                <button
+                  v-if="referenceFragment.previewHtml"
+                  type="button"
+                  class="rounded px-2 py-0.5 font-medium transition-colors"
+                  :class="langRefMode === 'html' ? 'bg-amber-500 text-white' : 'text-slate-600 hover:text-slate-900'"
+                  @click="langRefMode = 'html'"
+                >
+                  排版预览
+                </button>
+              </div>
+              <span
+                v-if="referenceFragment.bindings.length > 0"
+                class="text-[11px] text-amber-800/80"
+              >
+                原稿已标 {{ referenceFragment.bindings.length }} 个变量
+              </span>
+            </div>
+            <button
+              type="button"
+              class="rounded p-1 text-amber-700 hover:bg-amber-100"
+              title="收起对照面板"
+              @click="showLangRefPane = false"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <div
+            v-if="langRefMode === 'text' || !referenceFragment.previewHtml"
+            class="max-h-44 space-y-2 overflow-y-auto rounded-lg border border-amber-200/80 bg-white p-3 text-xs"
+          >
+            <div
+              v-if="referenceFragment.bindings.length > 0"
+              class="flex flex-wrap items-center gap-1 border-b border-slate-100 pb-2"
+            >
+              <span class="text-[10px] font-medium text-slate-400">原稿变量：</span>
+              <span
+                v-for="b in referenceFragment.bindings"
+                :key="b.id"
+                class="inline-flex items-center gap-1 rounded bg-blue-50 px-1.5 py-0.5 text-[10px] text-blue-800 ring-1 ring-blue-200/70"
+                :title="`变量 ${b.variableKey} ← 原文「${b.sourceText}」`"
+              >
+                <span class="font-semibold">{{ b.variableLabel }}</span>
+                <span class="text-blue-500">({{ b.sourceText }})</span>
+              </span>
+            </div>
+            <pre class="whitespace-pre-wrap font-sans text-xs leading-relaxed text-slate-700">{{ referenceFragment.plainText }}</pre>
+          </div>
+
+          <div
+            v-else
+            class="h-48 overflow-hidden rounded-lg border border-amber-200/80 bg-white"
+          >
+            <iframe
+              sandbox=""
+              :srcdoc="referenceHtmlSrcDoc"
+              class="h-full w-full bg-white"
+              title="原稿排版参考预览"
+            />
+          </div>
+        </div>
+      </div>
+
       <!-- Rebind banner -->
       <div
         v-if="rebindTargetBindingId !== null"
@@ -1187,21 +1369,36 @@ defineExpose({ scrollToSegment, clearImageCaches });
           class="mx-auto mt-10 max-w-lg rounded-2xl border-2 border-dashed border-slate-300 bg-white p-10 text-center"
         >
           <ClipboardPaste class="mx-auto mb-3 h-10 w-10 text-blue-500" />
-          <h3 class="text-sm font-semibold text-slate-800">此章节尚未录入说明书片段</h3>
+          <h3 class="text-sm font-semibold text-slate-800">
+            此章节尚未录入「{{ activeLangName }}」说明书片段
+          </h3>
           <p class="mt-2 text-xs leading-relaxed text-slate-500">
-            在 WPS 中选中老说明书片段（含浮动表格、组合标注图片）按
+            在 WPS 中选中{{ activeLangName }}说明书片段（含浮动表格、组合标注图片）按
             <kbd class="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 font-mono text-slate-700">Ctrl+C</kbd>
             ，然后点击下方按钮即可原格式入库。
           </p>
-          <button
-            type="button"
-            class="mt-5 inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-medium text-white shadow-sm hover:bg-blue-700 disabled:opacity-50"
-            :disabled="loading"
-            @click="emit('capture-clipboard')"
-          >
-            <ClipboardPaste class="h-4 w-4" />
-            从 WPS 剪贴板粘贴入库
-          </button>
+          <div class="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              class="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-medium text-white shadow-sm hover:bg-blue-700 disabled:opacity-50"
+              :disabled="loading"
+              @click="emit('capture-clipboard')"
+            >
+              <ClipboardPaste class="h-4 w-4" />
+              从 WPS 剪贴板粘贴「{{ activeLangName }}」入库
+            </button>
+            <button
+              v-if="isNonDefaultLang && hasDefaultLangFragment"
+              type="button"
+              class="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-medium text-slate-700 shadow-2xs hover:bg-slate-50 disabled:opacity-50"
+              :disabled="loading"
+              :title="`复制${defaultLangName}原稿的 RTF 与图片作为起点（适合纯图/通用参数表章节）`"
+              @click="emit('copy-from-default-lang')"
+            >
+              <Copy class="h-3.5 w-3.5 text-slate-500" />
+              复制「{{ defaultLangName }}」模板
+            </button>
+          </div>
         </div>
 
         <!-- Tab 1: Authoritative RTF Binding View (with pinned toolbar + optional reference split pane) -->

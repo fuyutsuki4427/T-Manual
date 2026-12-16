@@ -17,6 +17,23 @@ export interface AppInfo {
 
 export type NodeKind = 'normal' | 'parallel';
 
+export interface LanguageDto {
+  code: string;
+  name: string;
+  shortLabel: string;
+  sortOrder: number;
+  isDefault: boolean;
+  isBuiltin: boolean;
+  fragmentCount: number;
+}
+
+export interface UpsertLanguageInput {
+  code: string;
+  name: string;
+  shortLabel?: string | null;
+  sortOrder?: number | null;
+}
+
 export interface NodeSummary {
   id: number;
   parentId: number | null;
@@ -26,6 +43,7 @@ export interface NodeSummary {
   conditionNote: string;
   tags: string[];
   hasFragment: boolean;
+  availableLangs: string[];
   parallelImageCount: number;
   bindingCount: number;
   localBindingCount: number;
@@ -145,6 +163,7 @@ export interface VariableBindingDto {
 export interface FragmentDetail {
   id: number;
   nodeId: number;
+  lang: string;
   contentHash: string;
   parserVersion: number;
   rtfBytesLen: number;
@@ -364,6 +383,9 @@ export interface AssemblyChapterPreviewDto {
 
 export interface ManualAssemblyPreviewResult {
   ok: boolean;
+  lang: string;
+  missingLangNodeIds: number[];
+  fallbackNodeIds: number[];
   totalChapters: number;
   totalReplacedCount: number;
   totalShapeReplacedCount: number;
@@ -375,6 +397,9 @@ export interface ManualAssemblyPreviewResult {
 
 export interface ManualAssemblyExportResult {
   ok: boolean;
+  lang?: string;
+  missingLangNodeIds?: number[];
+  fallbackNodeIds?: number[];
   path: string;
   format: 'docx' | 'doc' | 'rtf' | string;
   bytesLen: number;
@@ -466,6 +491,7 @@ export interface PreassemblyWorkspaceSummary {
 }
 
 export interface PreassemblyWorkspaceState {
+  nodes?: NodeSummary[];
   summary: PreassemblyWorkspaceSummary;
   overrides: Record<string, string>;
   notes: PreassemblyNoteDto[];
@@ -672,6 +698,7 @@ export interface CommitCaptureSessionInput {
   targetParentId?: number | null;
   itemIds?: string[] | null;
   clearCommitted?: boolean | null;
+  lang?: string | null;
 }
 
 export interface CommitCaptureResult {

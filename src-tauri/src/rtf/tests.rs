@@ -434,3 +434,23 @@ fn layout_ignores_dummy_wps_trowd_inside_cells_without_cellx() {
     assert_eq!(rows[1].cells[0].col_span, 2);
     assert_eq!(rows[2].cells.len(), 4);
 }
+
+#[test]
+fn multilingual_rtf_code_pages_and_unicode_variable_replacement_round_trip() {
+    let cases: [(&[u8], &str, &str); 4] = [
+        (br"{\rtf1\ansi\ansicpg1252 caf\'e9 cr\'e8me fa\'e7ade}", "café crème façade", "Pièce réparée"),
+        (br"{\rtf1\ansi\ansicpg1252 \'bfEspa\'f1a?}", "¿España?", "Mañana"),
+        (br"{\rtf1\ansi\ansicpg1252\uc1 a\u231?\u227?o e op\u231?\u245?es}", "ação e opções", "São João"),
+        (br"{\rtf1\ansi\ansicpg1251 \'c2\'ee\'e7\'e4\'f3\'f8\'ed\'fb\'e9 \'f4\'e8\'eb\'fc\'f2\'f0}", "Воздушный фильтр", "50 кВт"),
+    ];
+    for (raw, original, replacement) in cases {
+        let parsed = parse(raw);
+        assert!(parsed.meta.editable, "{:?}", parsed.meta.parse_warnings);
+        assert_eq!(parsed.plain_text(), original);
+        let rendered = replacer::render(raw, &parsed, "hash", &[global(1, original)],
+            &values(&[(1, replacement)]), true);
+        let (output, result) = rendered.into_copy(false).unwrap();
+        assert_eq!(result.replaced_count, 1);
+        assert_eq!(parse(&output).plain_text(), replacement);
+    }
+}

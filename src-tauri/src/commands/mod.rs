@@ -101,8 +101,36 @@ pub fn compact_database(state: State<'_, AppState>) -> Result<CompactResult> {
 }
 
 #[tauri::command]
-pub fn list_nodes(state: State<'_, AppState>, target: WorkspaceTarget) -> Result<Vec<NodeSummary>> {
-    state.with_db_read(&target, |db| db.list_nodes())
+pub fn list_nodes(state: State<'_, AppState>, target: WorkspaceTarget, lang: Option<String>) -> Result<Vec<NodeSummary>> {
+    state.with_db_read(&target, |db| db.list_nodes_for_lang(lang.as_deref()))
+}
+
+#[tauri::command]
+pub fn list_languages(state: State<'_, AppState>, target: WorkspaceTarget) -> Result<Vec<LanguageDto>> {
+    state.with_db_read(&target, |db| db.list_languages())
+}
+
+#[tauri::command]
+pub fn upsert_language(
+    state: State<'_, AppState>, target: WorkspaceTarget, input: UpsertLanguageInput,
+) -> Result<Vec<LanguageDto>> {
+    state.with_db_write(&target, |db| db.upsert_language(input))
+}
+
+#[tauri::command]
+pub fn delete_language(
+    state: State<'_, AppState>, target: WorkspaceTarget, code: String,
+) -> Result<Vec<LanguageDto>> {
+    state.with_db_write(&target, |db| db.delete_language(&code))
+}
+
+#[tauri::command]
+pub fn copy_fragment_to_lang(
+    state: State<'_, AppState>, target: WorkspaceTarget, node_id: i64, from_lang: String, to_lang: String,
+) -> Result<FragmentDetail> {
+    state.with_db_write(&target, |db| db.copy_fragment_to_lang(node_id, &from_lang, &to_lang, |hash, raw| {
+        state.fragment_pictures(&target, hash, raw)
+    }))
 }
 
 #[tauri::command]
@@ -176,13 +204,13 @@ pub fn delete_node(state: State<'_, AppState>, target: WorkspaceTarget, id: i64)
 }
 
 #[tauri::command]
-pub fn get_fragment(state: State<'_, AppState>, target: WorkspaceTarget, node_id: i64) -> Result<Option<FragmentDetail>> {
-    state.with_db_read(&target, |db| db.get_fragment_with_picture_cache(node_id, |hash, raw| state.fragment_pictures(&target, hash, raw)))
+pub fn get_fragment(state: State<'_, AppState>, target: WorkspaceTarget, node_id: i64, lang: Option<String>) -> Result<Option<FragmentDetail>> {
+    state.with_db_read(&target, |db| db.get_fragment_with_picture_cache_for_lang(node_id, lang.as_deref(), |hash, raw| state.fragment_pictures(&target, hash, raw)))
 }
 
 #[tauri::command]
-pub fn list_fragment_images(state: State<'_, AppState>, target: WorkspaceTarget, node_id: i64) -> Result<Vec<FragmentImageDto>> {
-    let fragment = state.with_db_read(&target, |db| db.fragment_rtf_for_images(node_id))?;
+pub fn list_fragment_images(state: State<'_, AppState>, target: WorkspaceTarget, node_id: i64, lang: Option<String>) -> Result<Vec<FragmentImageDto>> {
+    let fragment = state.with_db_read(&target, |db| db.fragment_rtf_for_images_for_lang(node_id, lang.as_deref()))?;
     let Some((hash, raw)) = fragment else {
         return Ok(Vec::new());
     };
@@ -344,7 +372,7 @@ pub fn copy_parallel_image_to_clipboard(
 }
 
 #[tauri::command]
-pub fn capture_fragment_from_clipboard(state: State<'_, AppState>, target: WorkspaceTarget, node_id: i64) -> Result<CaptureResult> {
+pub fn capture_fragment_from_clipboard(state: State<'_, AppState>, target: WorkspaceTarget, node_id: i64, lang: Option<String>) -> Result<CaptureResult> {
     state.with_db_read(&target, |_| Ok(()))?;
     let capture = clipboard::capture()?;
     let mut formats = vec![RTF_FORMAT.into()];
@@ -357,20 +385,20 @@ pub fn capture_fragment_from_clipboard(state: State<'_, AppState>, target: Works
         }
         preview
     });
-    state.with_db_write(&target, |db| db.save_fragment(node_id, &capture.rtf, preview, formats, warnings))
+    state.with_db_write(&target, |db| db.save_fragment_for_lang(node_id, lang.as_deref(), &capture.rtf, preview, formats, warnings))
 }
 
 #[tauri::command]
-pub fn delete_fragment(state: State<'_, AppState>, target: WorkspaceTarget, node_id: i64) -> Result<()> {
-    state.with_db_write(&target, |db| db.delete_fragment(node_id))
+pub fn delete_fragment(state: State<'_, AppState>, target: WorkspaceTarget, node_id: i64, lang: Option<String>) -> Result<()> {
+    state.with_db_write(&target, |db| db.delete_fragment_for_lang(node_id, lang.as_deref()))
 }
 
 #[tauri::command]
 pub fn preview_rendered_fragment(
-    state: State<'_, AppState>, target: WorkspaceTarget, node_id: i64, preset_id: Option<i64>, overrides: Option<VariableValues>,
+    state: State<'_, AppState>, target: WorkspaceTarget, node_id: i64, lang: Option<String>, preset_id: Option<i64>, overrides: Option<VariableValues>,
 ) -> Result<RenderPreviewResult> {
     state.with_db_read(&target, |db| {
-        Ok(db.render_fragment(node_id, preset_id, overrides, false)?.preview)
+        Ok(db.render_fragment_for_lang(node_id, lang.as_deref(), preset_id, overrides, false)?.preview)
     })
 }
 
@@ -379,10 +407,14 @@ pub fn preview_manual_assembly(
     state: State<'_, AppState>,
     target: WorkspaceTarget,
     node_ids: Vec<i64>,
+    lang: Option<String>,
+    fallback_to_default_lang: Option<bool>,
     preset_id: Option<i64>,
     overrides: Option<VariableValues>,
 ) -> Result<ManualAssemblyPreviewResult> {
-    state.with_db_read(&target, |db| db.preview_manual_assembly(&node_ids, preset_id, overrides))
+    state.with_db_read(&target, |db| db.preview_manual_assembly_for_lang(
+        &node_ids, lang.as_deref(), fallback_to_default_lang.unwrap_or(false), preset_id, overrides.as_ref(),
+    ))
 }
 
 fn publish(window: &WebviewWindow, bytes: &mut Vec<u8>) -> Result<()> {
@@ -403,11 +435,12 @@ pub fn copy_rendered_fragment_to_clipboard(
     target: WorkspaceTarget,
     window: WebviewWindow,
     node_id: i64,
+    lang: Option<String>,
     preset_id: Option<i64>,
     overrides: Option<VariableValues>,
     allow_unresolved: Option<bool>,
 ) -> Result<CopyResult> {
-    let rendered = state.with_db_read(&target, |db| db.render_fragment(node_id, preset_id, overrides, true))?;
+    let rendered = state.with_db_read(&target, |db| db.render_fragment_for_lang(node_id, lang.as_deref(), preset_id, overrides, true))?;
     let (mut bytes, mut result) = rendered.into_copy(allow_unresolved.unwrap_or(false))?;
     publish(&window, &mut bytes)?;
     result.rtf_bytes_len = bytes.len();
@@ -419,6 +452,7 @@ pub async fn export_rendered_fragment_to_word(
     state: State<'_, AppState>,
     target: WorkspaceTarget,
     node_id: i64,
+    lang: Option<String>,
     preset_id: Option<i64>,
     overrides: Option<VariableValues>,
     target_path: String,
@@ -428,7 +462,7 @@ pub async fn export_rendered_fragment_to_word(
     let output = PathBuf::from(&target_path);
     crate::word_export::ExportFormat::from_path(&output)?;
     let (mut bytes, result) = {
-        let rendered = state.with_db_read(&target, |db| db.render_fragment(node_id, preset_id, overrides, true))?;
+        let rendered = state.with_db_read(&target, |db| db.render_fragment_for_lang(node_id, lang.as_deref(), preset_id, overrides, true))?;
         rendered.into_copy(allow_unresolved.unwrap_or(false))?
     };
     crate::rtf::prepare_clipboard(&mut bytes);
@@ -457,13 +491,14 @@ pub async fn quick_open_fragment_in_word(
     state: State<'_, AppState>,
     target: WorkspaceTarget,
     node_id: i64,
+    lang: Option<String>,
     preset_id: Option<i64>,
     overrides: Option<VariableValues>,
     allow_unresolved: Option<bool>,
 ) -> Result<QuickOpenWordResult> {
     let (title, mut bytes, mut result) = state.with_db_read(&target, |db| {
         let title = db.node_title(node_id)?;
-        let rendered = db.render_fragment(node_id, preset_id, overrides, true)?;
+        let rendered = db.render_fragment_for_lang(node_id, lang.as_deref(), preset_id, overrides, true)?;
         let (bytes, result) = rendered.into_copy(allow_unresolved.unwrap_or(false))?;
         Ok((title, bytes, result))
     })?;
@@ -498,6 +533,8 @@ pub async fn export_assembled_manual_to_word(
     state: State<'_, AppState>,
     target: WorkspaceTarget,
     node_ids: Vec<i64>,
+    lang: Option<String>,
+    fallback_to_default_lang: Option<bool>,
     preset_id: Option<i64>,
     overrides: Option<VariableValues>,
     target_path: String,
@@ -509,10 +546,14 @@ pub async fn export_assembled_manual_to_word(
     let output = PathBuf::from(target_path);
     let format = ExportFormat::from_path(&output)?;
     let rendered = state.with_db_read(&target, |db| {
+        let fallback = fallback_to_default_lang.unwrap_or(false);
         if format == ExportFormat::Rtf {
-            word_export::validate_assembly_format(format, db.manual_assembly_chapter_count(&node_ids)?)?;
+            word_export::validate_assembly_format(format,
+                db.manual_assembly_chapter_count_for_lang(&node_ids, lang.as_deref(), fallback)?)?;
         }
-        db.render_manual_assembly(&node_ids, preset_id, overrides, allow_unresolved.unwrap_or(false))
+        db.render_manual_assembly_for_lang(
+            &node_ids, lang.as_deref(), fallback, preset_id, overrides.as_ref(), allow_unresolved.unwrap_or(false),
+        )
     })?;
     tauri::async_runtime::spawn_blocking(move || {
         let outcome = word_export::export_merged_rtfs(&rendered.rtf_chapters, &output)?;
@@ -522,6 +563,9 @@ pub async fn export_assembled_manual_to_word(
             format: outcome.format.to_owned(),
             bytes_len: outcome.bytes_len,
             chapter_count: rendered.chapter_count,
+            lang: rendered.lang,
+            missing_lang_node_ids: rendered.missing_lang_node_ids,
+            fallback_node_ids: rendered.fallback_node_ids,
             total_replaced_count: rendered.total_replaced_count,
             total_shape_replaced_count: rendered.total_shape_replaced_count,
             engine: outcome.engine.map(str::to_owned),
@@ -533,8 +577,8 @@ pub async fn export_assembled_manual_to_word(
 }
 
 #[tauri::command]
-pub fn copy_raw_fragment_to_clipboard(state: State<'_, AppState>, target: WorkspaceTarget, window: WebviewWindow, node_id: i64) -> Result<CopyResult> {
-    let mut raw = state.with_db_read(&target, |db| db.raw_fragment(node_id))?;
+pub fn copy_raw_fragment_to_clipboard(state: State<'_, AppState>, target: WorkspaceTarget, window: WebviewWindow, node_id: i64, lang: Option<String>) -> Result<CopyResult> {
+    let mut raw = state.with_db_read(&target, |db| db.raw_fragment_for_lang(node_id, lang.as_deref()))?;
     publish(&window, &mut raw)?;
     Ok(CopyResult {
         ok: true, rtf_bytes_len: raw.len(), replaced_count: 0, shape_replaced_count: 0,
@@ -579,9 +623,9 @@ pub fn update_binding(state: State<'_, AppState>, target: WorkspaceTarget, input
 
 #[tauri::command]
 pub fn set_fragment_global_decoupled(
-    state: State<'_, AppState>, target: WorkspaceTarget, node_id: i64, decoupled: bool,
+    state: State<'_, AppState>, target: WorkspaceTarget, node_id: i64, lang: Option<String>, decoupled: bool,
 ) -> Result<FragmentDetail> {
-    state.with_db_write(&target, |db| db.set_fragment_global_decoupled(node_id, decoupled, |hash, raw| {
+    state.with_db_write(&target, |db| db.set_fragment_global_decoupled_for_lang(node_id, lang.as_deref(), decoupled, |hash, raw| {
         state.fragment_pictures(&target, hash, raw)
     }))
 }
@@ -607,9 +651,9 @@ pub fn rebind_stale_binding(
 
 #[tauri::command]
 pub fn locate_variable_matches(
-    state: State<'_, AppState>, target: WorkspaceTarget, node_id: i64, variable_id: Option<i64>, binding_id: Option<i64>,
+    state: State<'_, AppState>, target: WorkspaceTarget, node_id: i64, lang: Option<String>, variable_id: Option<i64>, binding_id: Option<i64>,
 ) -> Result<Vec<MatchHighlightDto>> {
-    state.with_db_read(&target, |db| db.locate_variable_matches(node_id, variable_id, binding_id))
+    state.with_db_read(&target, |db| db.locate_variable_matches_for_lang(node_id, lang.as_deref(), variable_id, binding_id))
 }
 
 #[tauri::command]

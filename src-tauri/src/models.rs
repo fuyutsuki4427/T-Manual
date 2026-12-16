@@ -125,6 +125,8 @@ pub struct BatchUpdateCaptureItemsInput {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitCaptureSessionInput {
+    #[serde(default)]
+    pub lang: Option<String>,
     pub target: WorkspaceTarget,
     pub target_parent_id: Option<i64>,
     pub item_ids: Option<Vec<String>>,
@@ -212,6 +214,7 @@ pub struct PreassemblyWorkspaceSummary {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreassemblyWorkspaceState {
+    pub nodes: Vec<NodeSummary>,
     pub summary: PreassemblyWorkspaceSummary,
     pub overrides: VariableValues,
     pub notes: Vec<PreassemblyNoteDto>,
@@ -383,6 +386,7 @@ impl NodeKind {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeSummary {
+    pub available_langs: Vec<String>,
     pub id: i64,
     pub parent_id: Option<i64>,
     pub kind: NodeKind,
@@ -540,6 +544,7 @@ pub struct TableCellDto {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FragmentDetail {
+    pub lang: String,
     pub id: i64,
     pub node_id: i64,
     pub content_hash: String,
@@ -824,6 +829,9 @@ pub struct AssemblyChapterPreviewDto {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManualAssemblyPreviewResult {
+    pub lang: String,
+    pub missing_lang_node_ids: Vec<i64>,
+    pub fallback_node_ids: Vec<i64>,
     pub ok: bool,
     pub total_chapters: usize,
     pub total_replaced_count: usize,
@@ -837,6 +845,9 @@ pub struct ManualAssemblyPreviewResult {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManualAssemblyExportResult {
+    pub lang: String,
+    pub missing_lang_node_ids: Vec<i64>,
+    pub fallback_node_ids: Vec<i64>,
     pub ok: bool,
     pub path: String,
     pub format: String,
@@ -946,4 +957,25 @@ pub struct BackupResult {
     pub path: String,
     pub bytes_len: u64,
     pub db_bytes_len: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanguageDto {
+    pub code: String,
+    pub name: String,
+    pub short_label: String,
+    pub sort_order: i64,
+    pub is_default: bool,
+    pub is_builtin: bool,
+    pub fragment_count: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertLanguageInput {
+    pub code: String,
+    pub name: String,
+    pub short_label: Option<String>,
+    pub sort_order: Option<i64>,
 }

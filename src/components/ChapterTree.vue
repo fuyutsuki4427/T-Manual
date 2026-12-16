@@ -20,13 +20,15 @@ import {
   Trash2,
   X,
 } from 'lucide-vue-next';
-import type { CreateNodeInput, NodeKind, NodeSummary, TreeNode, UpdateNodeInput } from '../types/api';
+import type { CreateNodeInput, LanguageDto, NodeKind, NodeSummary, TreeNode, UpdateNodeInput } from '../types/api';
 import { normalizeTags, parseTagInput, tagBadgeStyle } from '../utils/tags';
 import TreeNodeItem from './TreeNodeItem.vue';
 
 const props = defineProps<{
   nodes: NodeSummary[];
   selectedNodeId: number | null;
+  languages?: LanguageDto[];
+  activeLang?: string;
 }>();
 
 const emit = defineEmits<{
@@ -78,7 +80,7 @@ watch([tagFilterExpanded, showNodeTags], ([expanded, show]) => {
 });
 
 const searchQuery = ref('');
-const filterMode = ref<'all' | 'with_fragment' | 'parallel' | 'global_affected' | 'decoupled' | 'stale'>('all');
+const filterMode = ref<'all' | 'with_fragment' | 'missing_lang' | 'parallel' | 'global_affected' | 'decoupled' | 'stale'>('all');
 const selectedTags = reactive(new Set<string>());
 const expandedIds = reactive(new Set<number>());
 const selectMode = ref(false);
@@ -194,6 +196,13 @@ const hasActiveFilters = computed(
 const parallelNodesCount = computed(
   () => props.nodes.filter((n) => n.kind === 'parallel').length
 );
+const activeLangShortLabel = computed(() => {
+  const code = props.activeLang ?? 'zh';
+  return props.languages?.find((l) => l.code === code)?.shortLabel ?? code.toUpperCase();
+});
+const missingActiveLangCount = computed(
+  () => props.nodes.filter((n) => (n.availableLangs?.length ?? 0) > 0 && !n.hasFragment).length
+);
 const globalAffectedNodesCount = computed(
   () => props.nodes.filter((n) => n.hasFragment && !n.globalDecoupled && n.globalAffectedCount > 0).length
 );
@@ -234,6 +243,7 @@ function matchesFilter(node: TreeNode, q: string, effectiveTags: ReadonlySet<str
   const passesMode =
     filterMode.value === 'all' ||
     (filterMode.value === 'with_fragment' && node.hasFragment) ||
+    (filterMode.value === 'missing_lang' && (node.availableLangs?.length ?? 0) > 0 && !node.hasFragment) ||
     (filterMode.value === 'parallel' && node.kind === 'parallel') ||
     (filterMode.value === 'global_affected' && node.hasFragment && !node.globalDecoupled && node.globalAffectedCount > 0) ||
     (filterMode.value === 'decoupled' && node.hasFragment && (node.globalDecoupled || node.decoupledGlobalBindingCount > 0)) ||
@@ -922,6 +932,16 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
           已有片段
         </button>
         <button
+          v-if="missingActiveLangCount > 0 || filterMode === 'missing_lang'"
+          type="button"
+          class="rounded px-2 py-0.5 transition-colors"
+          :class="filterMode === 'missing_lang' ? 'bg-amber-600 text-white' : 'bg-amber-50 text-amber-700 hover:bg-amber-100'"
+          :title="`筛选已有其他语种内容、但尚未录入「${activeLangShortLabel}」的章节`"
+          @click="filterMode = 'missing_lang'"
+        >
+          缺{{ activeLangShortLabel }} ({{ missingActiveLangCount }})
+        </button>
+        <button
           type="button"
           class="rounded px-2 py-0.5 transition-colors"
           :class="filterMode === 'parallel' ? 'bg-violet-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'"
@@ -1105,6 +1125,8 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
         :dragged-node-id="dragState.active ? dragState.sourceId : null"
         :drop-target-node-id="dropTargetNodeId"
         :drop-target-position="dropTargetPosition"
+        :languages="languages"
+        :active-lang="activeLang"
         @select="handleSelectNode"
         @toggle-expand="toggleExpand"
         @toggle-check="toggleCheck"

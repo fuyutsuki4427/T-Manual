@@ -32,9 +32,10 @@ impl ContinuousCaptureManager {
             .filter(|item| selected.as_ref().is_none_or(|ids| ids.contains(&item.id)))
             .collect();
         let preassembly = matches!(input.target, WorkspaceTarget::Preassembly { .. });
+        let lang = input.lang.as_deref();
         let clear = input.clear_committed.unwrap_or(true);
         let (written, nodes) = if items.is_empty() {
-            (Written::default(), state.with_db_read(&input.target, Database::list_nodes)?)
+            (Written::default(), state.with_db_read(&input.target, |db| db.list_nodes_for_lang(lang))?)
         } else {
             state.with_db_write(&input.target, |db| {
                 // The workspace and staging use file-backed rollback journals, so clearing
@@ -44,7 +45,7 @@ impl ContinuousCaptureManager {
                 }
                 let conn = db.connection()?;
                 let tx = if preassembly { None } else { Some(conn.unchecked_transaction()?) };
-                let written = write_items(db, store, items, input.target_parent_id)?;
+                let written = write_items(db, store, items, input.target_parent_id, lang)?;
                 if preassembly && !written.created_node_ids.is_empty() {
                     db.ensure_preassembly_node_tasks()?;
                 }
@@ -54,7 +55,7 @@ impl ContinuousCaptureManager {
                         delete.execute([id])?;
                     }
                 }
-                let nodes = db.list_nodes()?;
+                let nodes = db.list_nodes_for_lang(lang)?;
                 if let Some(tx) = tx {
                     tx.commit()?;
                 }
@@ -90,6 +91,7 @@ fn write_items(
     store: &CaptureStore,
     items: Vec<CaptureDraftItemDto>,
     target_parent_id: Option<i64>,
+    lang: Option<&str>,
 ) -> Result<Written> {
     let conn = db.connection()?;
     if let Some(id) = target_parent_id {
@@ -153,7 +155,7 @@ fn write_items(
                 }
                 preview
             });
-            result.warnings.extend(db.save_fragment(node.id, &raw, preview, formats, warnings)?.warnings);
+            result.warnings.extend(db.save_fragment_for_lang(node.id, lang, &raw, preview, formats, warnings)?.warnings);
         }
         parents.push((depth, node.id));
         created.insert(item.id.clone(), node.id);
