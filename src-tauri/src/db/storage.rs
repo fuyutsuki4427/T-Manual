@@ -34,7 +34,7 @@ fn inflate(data: &[u8], max_size: u64) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub(super) fn insert_blob(
+pub(crate) fn insert_blob(
     conn: &Connection, hash: &str, raw: &[u8], created_at: &str,
 ) -> Result<()> {
     let compressed = deflate(raw)?;
@@ -65,7 +65,7 @@ pub(super) fn decode_blob(encoding: &str, raw_size: i64, data: Vec<u8>) -> Resul
     Ok(raw)
 }
 
-pub(super) fn encode_asset(raw: Vec<u8>) -> Result<Vec<u8>> {
+pub(crate) fn encode_asset(raw: Vec<u8>) -> Result<Vec<u8>> {
     let compressed = deflate(&raw)?;
     if ASSET_DEFLATE_MAGIC.len() + compressed.len() < raw.len() {
         let mut data = Vec::with_capacity(ASSET_DEFLATE_MAGIC.len() + compressed.len());
@@ -77,7 +77,7 @@ pub(super) fn encode_asset(raw: Vec<u8>) -> Result<Vec<u8>> {
     }
 }
 
-pub(super) fn decode_asset_with_limit(data: Vec<u8>, max_size: u64) -> Result<Vec<u8>> {
+pub(crate) fn decode_asset_with_limit(data: Vec<u8>, max_size: u64) -> Result<Vec<u8>> {
     match data.strip_prefix(ASSET_DEFLATE_MAGIC) {
         Some(compressed) => inflate(compressed, max_size),
         None => {
@@ -92,7 +92,7 @@ pub(super) fn decode_asset_with_limit(data: Vec<u8>, max_size: u64) -> Result<Ve
     }
 }
 
-pub(super) fn decode_asset(data: Vec<u8>) -> Result<Vec<u8>> {
+pub(crate) fn decode_preview_asset(data: Vec<u8>) -> Result<Vec<u8>> {
     decode_asset_with_limit(data, IMAGE_LIMIT as u64)
 }
 
@@ -105,6 +105,9 @@ pub(super) fn collect_unused_blobs(conn: &Connection) -> rusqlite::Result<usize>
 }
 
 pub(super) fn incremental_vacuum(conn: &Connection) -> Result<()> {
+    if !conn.is_autocommit() {
+        return Ok(());
+    }
     // SQLite releases one page per step of this pragma.
     let mut statement = conn.prepare("PRAGMA incremental_vacuum")?;
     let mut rows = statement.query([])?;

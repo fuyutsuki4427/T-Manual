@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
   Archive,
   ArrowLeft,
@@ -10,7 +10,12 @@ import {
   SlidersHorizontal,
   XCircle,
 } from 'lucide-vue-next';
-import { api, formatError } from './services/tauri';
+import { api as masterApi, createWorkspaceApi, formatError } from './services/tauri';
+import { provideWorkspaceApi } from './composables/useWorkspaceApi';
+import { usePreassemblyEditor } from './composables/usePreassemblyEditor';
+import PreassemblyLibrary from './components/preassembly/PreassemblyLibrary.vue';
+import PreassemblyTaskTree from './components/preassembly/PreassemblyTaskTree.vue';
+import PreassemblyNoteCards from './components/preassembly/PreassemblyNoteCards.vue';
 import type {
   AppInfo,
   BindingMode,
@@ -37,6 +42,14 @@ import PresetManagerModal from './components/PresetManagerModal.vue';
 import BackupModal from './components/BackupModal.vue';
 import ConfirmModal from './components/ConfirmModal.vue';
 
+const props = defineProps<{ workspaceId?: string; suspended?: boolean }>();
+const emit = defineEmits<{ 'open-workspace': [id: string]; 'close-workspace': [] }>();
+// WorkspaceHost keys each editor by ID so late responses stay with the original database.
+const workspaceId = props.workspaceId;
+const api = workspaceId
+  ? { ...masterApi, ...createWorkspaceApi({ kind: 'preassembly', id: workspaceId }) }
+  : masterApi;
+provideWorkspaceApi(computed(() => api));
 const appInfo = ref<AppInfo | null>(null);
 const nodes = ref<NodeSummary[]>([]);
 const variables = ref<VariableDefDto[]>([]);
@@ -62,7 +75,10 @@ const exporting = ref(false);
 const quickOpening = ref(false);
 
 // Modals & Drawers
-const activeView = ref<'editor' | 'assembly'>('editor');
+const activeView = ref<'editor' | 'assembly' | 'library'>('editor');
+const assemblyRef = ref<InstanceType<typeof ManualAssemblyView> | null>(null);
+const libraryRef = ref<InstanceType<typeof PreassemblyLibrary> | null>(null);
+const taskTreeRef = ref<InstanceType<typeof PreassemblyTaskTree> | null>(null);
 const presetModalOpen = ref(false);
 const backupModalOpen = ref(false);
 const queueOpen = ref(false);
@@ -140,6 +156,46 @@ function notify(text: string, kind: 'success' | 'error' | 'info' = 'info') {
   setTimeout(() => {
     toasts.value = toasts.value.filter((t) => t.id !== id);
   }, 4200);
+}
+
+const project = usePreassemblyEditor(workspaceId ?? '', nodes, selectedNodeId, activePresetId, overrides, notify);
+const { state: projectState, cards: noteCards, saving, error: saveError, packaging, globalNote, chapterNotes, wordIds } = project;
+
+async function startPreassembly() {
+  activeView.value = 'assembly';
+  await nextTick();
+  await assemblyRef.value?.enterPreassemblyMode();
+}
+
+async function leaveProject() {
+  if (await flushEdits()) emit('close-workspace');
+}
+
+async function exportProjectWord() {
+  if (!projectState.value || exporting.value) return;
+  exporting.value = true;
+  try {
+    if (!(await project.flush())) return;
+    const path = await api.pickAssemblyWordSavePath(projectState.value.summary.title);
+    if (!path) return;
+    const result = await api.exportAssembledManualToWord(
+      wordIds.value, activePresetId.value, getOverridesPayload(), path
+    );
+    notify(`已导出 ${result.chapterCount} 章至 ${result.path}`, 'success');
+    for (const warning of result.warnings) notify(warning, 'info');
+  } catch (err) {
+    notify(formatError(err), 'error');
+  } finally {
+    exporting.value = false;
+  }
+}
+
+function restoreDraftSettings(id: number | null, values: Record<string, string>) {
+  activePresetId.value = presets.value.some(p => p.id === id) ? id : null;
+  clearOverrides();
+  for (const variable of variables.value) {
+    if (String(variable.id) in values) overrides[String(variable.id)] = values[String(variable.id)];
+  }
 }
 
 const workspaceRef = ref<InstanceType<typeof FragmentWorkspace> | null>(null);
@@ -392,6 +448,7 @@ async function refreshGlobalState() {
   nodes.value = nodeList;
   variables.value = varList;
   presets.value = presetList;
+  project.refreshTasks();
 
   if (activePresetId.value !== null && !presetList.some((p) => p.id === activePresetId.value)) {
     activePresetId.value = presetList[0]?.id ?? null;
@@ -491,7 +548,7 @@ watch(selectedNodeId, () => {
 watch(activePresetId, () => {
   clearOverrides();
   refreshRenderPreview();
-});
+}, { flush: 'sync' });
 
 // ==================== Tree Actions ====================
 
@@ -548,6 +605,7 @@ async function handleDeleteNode(id: number) {
   if (!confirmed) return;
 
   try {
+    if (workspaceId && !(await project.flush())) return;
     await api.deleteNode(id);
     if (selectedNodeId.value === id) selectedNodeId.value = null;
     await refreshGlobalState();
@@ -1233,7 +1291,9 @@ async function handleDeleteVariable(id: number) {
   });
   if (!confirmed) return;
   try {
+    if (workspaceId && !(await project.flush())) return;
     await api.deleteVariable(id);
+    delete overrides[String(id)];
     await refreshGlobalState();
     await loadSelectedFragment();
     notify('变量已删除', 'info');
@@ -1322,6 +1382,20 @@ async function handleImportZip() {
   }
 }
 
+async function flushEdits() {
+  if (packaging.value || assemblyRef.value?.exportingPreassembly || libraryRef.value?.importing) {
+    notify('正在处理预组包，请稍候再关闭。', 'info');
+    return false;
+  }
+  if (workspaceId) return project.flush();
+  return await assemblyRef.value?.flushDraft() ?? true;
+}
+defineExpose({ flushEdits });
+
+async function switchView(view: 'editor' | 'library' | 'assembly') {
+  if (await flushEdits()) activeView.value = view;
+}
+
 onMounted(async () => {
   syncWorkstationWidth();
   if (typeof ResizeObserver !== 'undefined' && workstationRef.value) {
@@ -1334,6 +1408,7 @@ onMounted(async () => {
 
   try {
     await refreshGlobalState();
+    if (workspaceId) await project.load();
     treeRef.value?.expandAll();
     if (nodes.value.length > 0 && selectedNodeId.value === null) {
       selectedNodeId.value = nodes.value[0].id;
@@ -1344,6 +1419,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  if (previewTimer) clearTimeout(previewTimer);
   stopResize(false);
   workstationResizeObserver?.disconnect();
   workstationResizeObserver = null;
@@ -1361,12 +1437,35 @@ onBeforeUnmount(() => {
         </div>
         <div class="flex min-w-0 items-baseline gap-2">
           <span class="shrink-0 text-sm font-bold tracking-tight text-slate-900">T-Manual</span>
-          <span class="truncate text-xs text-slate-400">说明书离线模板库</span>
+          <span class="truncate text-xs text-slate-500" :title="projectState?.summary.title">
+            {{ workspaceId ? projectState?.summary.title ?? '预组项目' : '说明书离线模板库' }}
+          </span>
         </div>
       </div>
 
       <div class="flex shrink-0 items-center gap-2">
+        <template v-if="workspaceId">
+          <button class="rounded-md border border-slate-200 px-3 py-1.5 text-xs hover:bg-slate-50" @click="leaveProject">
+            返回预组项目
+          </button>
+          <button v-if="saveError" class="text-xs text-rose-700" :title="saveError" @click="project.flush">保存失败，重试</button>
+          <span v-else-if="projectState" class="text-xs text-emerald-700">{{ saving ? '正在保存' : '本地自动保存' }}</span>
+          <button
+            class="rounded-md border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs text-indigo-700 disabled:opacity-50"
+            :disabled="!projectState || packaging" @click="project.exportPackage"
+          >{{ packaging ? '正在打包' : '另存预组包' }}</button>
+          <button
+            class="rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+            :disabled="!wordIds.length || exporting" @click="exportProjectWord"
+          >导出 Word · {{ wordIds.length }} 章</button>
+        </template>
         <button
+          v-else
+          class="rounded-md border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
+          @click="switchView(activeView === 'library' ? 'editor' : 'library')"
+        >{{ activeView === 'library' ? '返回模板编辑' : '预组项目' }}</button>
+        <button
+          v-if="!workspaceId"
           type="button"
           class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors"
           :class="
@@ -1374,7 +1473,7 @@ onBeforeUnmount(() => {
               ? 'border-violet-600 bg-violet-600 text-white shadow-xs hover:bg-violet-700'
               : 'border-violet-300 bg-violet-50 text-violet-700 hover:bg-violet-100'
           "
-          @click="activeView = activeView === 'assembly' ? 'editor' : 'assembly'"
+          @click="switchView(activeView === 'assembly' ? 'editor' : 'assembly')"
         >
           <ArrowLeft v-if="activeView === 'assembly'" class="h-3.5 w-3.5 shrink-0" />
           <Layers v-else class="h-3.5 w-3.5 shrink-0" />
@@ -1412,6 +1511,7 @@ onBeforeUnmount(() => {
         </button>
 
         <button
+          v-if="!workspaceId"
           type="button"
           class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
           @click="openBackupModal"
@@ -1422,9 +1522,36 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <!-- Main 3-Column Workstation (Template Editor) -->
-    <div v-show="activeView === 'editor'" ref="workstationRef" class="flex min-h-0 flex-1 overflow-hidden">
+    <PreassemblyLibrary
+      v-if="activeView === 'library' && !props.suspended"
+      ref="libraryRef"
+      @open="emit('open-workspace', $event)"
+      @create="startPreassembly"
+      @error="notify($event, 'error')"
+    />
+    <div v-show="activeView === 'editor' && (!workspaceId || projectState)" ref="workstationRef" class="flex min-h-0 flex-1 overflow-hidden">
+      <PreassemblyTaskTree
+        v-if="projectState"
+        ref="taskTreeRef"
+        :style="{ width: `${panelWidths.left}px` }"
+        :nodes="nodes"
+        :selected-node-id="selectedNodeId"
+        :notes="projectState.notes"
+        :node-tasks="projectState.nodeTasks"
+        @select-node="selectedNodeId = $event"
+        @toggle-node-done="project.setTask"
+        @toggle-node-included="project.setTask"
+        @create-node="handleCreateNode"
+        @update-node="handleUpdateNode"
+        @move-node="handleMoveNode"
+        @delete-node="handleDeleteNode($event.id)"
+        @add-gap-note="project.saveNote({ ...$event, kind: 'gap' })"
+        @update-gap-note="project.editGap"
+        @delete-gap-note="project.deleteNote"
+        @create-node-from-gap="project.insertChapter"
+      />
       <ChapterTree
+        v-else-if="!workspaceId"
         ref="treeRef"
         :style="{ width: `${panelWidths.left}px` }"
         :nodes="nodes"
@@ -1468,30 +1595,42 @@ onBeforeUnmount(() => {
         />
       </div>
 
-      <FragmentWorkspace
-        ref="workspaceRef"
-        :node="selectedNode"
-        :fragment="currentFragment"
-        :variables="variables"
-        :highlights="highlights"
-        :active-binding-id="activeBindingId"
-        :render-preview="renderPreview"
-        :rebind-target-binding-id="rebindTargetBindingId"
-        :loading="loading"
-        :editor-active="activeView === 'editor' && !presetModalOpen && !backupModalOpen && !confirmState.open && !queueOpen && !treeModalOpen"
-        @capture-clipboard="handleCaptureClipboard"
-        @copy-raw="handleCopyRaw"
-        @delete-fragment="handleDeleteFragment"
-        @create-binding="handleCreateBinding"
-        @complete-rebind="handleCompleteRebind"
-        @cancel-rebind="handleCancelRebind"
-        @select-binding="activeBindingId = $event"
-        @toggle-fragment-decoupled="handleToggleFragmentDecoupled"
-        @manage-tags="treeRef?.openTagEditor($event)"
-        @parallel-images-changed="handleParallelImagesChanged"
-        @notify="notify($event.text, $event.kind)"
-      />
-
+      <div class="flex min-w-0 flex-1 flex-col">
+        <PreassemblyNoteCards
+          v-if="projectState"
+          ref="noteCards"
+          class="max-h-[35%] overflow-y-auto"
+          :global-note="globalNote"
+          :selected-node="selectedNode"
+          :chapter-notes="chapterNotes"
+          @save-note="project.saveNote"
+          @delete-note="project.deleteNote"
+        />
+        <FragmentWorkspace
+          v-if="!props.suspended"
+          ref="workspaceRef"
+          :node="selectedNode"
+          :fragment="currentFragment"
+          :variables="variables"
+          :highlights="highlights"
+          :active-binding-id="activeBindingId"
+          :render-preview="renderPreview"
+          :rebind-target-binding-id="rebindTargetBindingId"
+          :loading="loading"
+          :editor-active="activeView === 'editor' && !presetModalOpen && !backupModalOpen && !confirmState.open && !queueOpen && !treeModalOpen"
+          @capture-clipboard="handleCaptureClipboard"
+          @copy-raw="handleCopyRaw"
+          @delete-fragment="handleDeleteFragment"
+          @create-binding="handleCreateBinding"
+          @complete-rebind="handleCompleteRebind"
+          @cancel-rebind="handleCancelRebind"
+          @select-binding="activeBindingId = $event"
+          @toggle-fragment-decoupled="handleToggleFragmentDecoupled"
+          @manage-tags="workspaceId ? taskTreeRef?.openTagEditorForNode($event) : treeRef?.openTagEditor($event)"
+          @parallel-images-changed="handleParallelImagesChanged"
+          @notify="notify($event.text, $event.kind)"
+        />
+      </div>
       <!-- Center / Right Resizable Splitter -->
       <div
         role="separator"
@@ -1554,6 +1693,8 @@ onBeforeUnmount(() => {
     <!-- Full-Width Manual Assembly Workstation -->
     <ManualAssemblyView
       v-if="activeView === 'assembly'"
+      ref="assemblyRef"
+      @restore-draft-settings="restoreDraftSettings"
       :nodes="nodes"
       :variables="variables"
       :presets="presets"

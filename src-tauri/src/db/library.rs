@@ -50,7 +50,7 @@ impl Database {
     pub fn upsert_variable(&self, input: UpsertVariableInput) -> Result<VariableDefDto> {
         ensure_named(&input.key, "Variable key")?;
         ensure_named(&input.label, "Variable label")?;
-        let tx = self.connection()?.unchecked_transaction()?;
+        let tx = mutation(self.connection()?)?;
         let timestamp = now();
         let id = if let Some(id) = input.id {
             changed(tx.execute(
@@ -74,7 +74,7 @@ impl Database {
     }
 
     pub fn update_variable_description(&self, id: i64, description: String) -> Result<VariableDefDto> {
-        let tx = self.connection()?.unchecked_transaction()?;
+        let tx = mutation(self.connection()?)?;
         changed(
             tx.execute(
                 "UPDATE variable_defs SET description = ?1, updated_at = ?2 WHERE id = ?3",
@@ -104,7 +104,7 @@ impl Database {
 
     pub fn create_preset(&self, name: String, description: Option<String>, clone_from: Option<i64>) -> Result<PresetDto> {
         ensure_named(&name, "Preset name")?;
-        let tx = self.connection()?.unchecked_transaction()?;
+        let tx = mutation(self.connection()?)?;
         if let Some(id) = clone_from {
             ensure_preset(&tx, id)?;
         }
@@ -125,7 +125,7 @@ impl Database {
 
     pub fn update_preset(&self, id: i64, name: String, description: Option<String>) -> Result<PresetDto> {
         ensure_named(&name, "Preset name")?;
-        let tx = self.connection()?.unchecked_transaction()?;
+        let tx = mutation(self.connection()?)?;
         changed(tx.execute(
             "UPDATE presets SET name = ?2, description = coalesce(?3, description), updated_at = ?4 WHERE id = ?1",
             params![id, name, description, now()])?, "Preset", id)?;
@@ -135,7 +135,7 @@ impl Database {
     }
 
     pub fn set_preset_values(&self, preset_id: i64, values: VariableValues) -> Result<PresetDto> {
-        let tx = self.connection()?.unchecked_transaction()?;
+        let tx = mutation(self.connection()?)?;
         ensure_preset(&tx, preset_id)?;
         tx.execute("DELETE FROM preset_values WHERE preset_id = ?1", [preset_id])?;
         {

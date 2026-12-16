@@ -8,7 +8,9 @@ import type {
   CopyResult,
   CreateBindingInput,
   CreateBindingResult,
+  CreateNodeFromGapNoteResult,
   CreateNodeInput,
+  ExportPreassemblyFromMasterInput,
   FragmentDetail,
   FragmentImageDto,
   ManualAssemblyExportResult,
@@ -17,16 +19,26 @@ import type {
   MoveNodeInput,
   NodeSummary,
   ParallelImageDto,
+  PmPreassemblyDraft,
+  PreassemblyExportResult,
+  PreassemblyNodeTaskMutationResult,
+  PreassemblyNoteMutationResult,
+  PreassemblyPackageInspection,
+  PreassemblyWorkspaceState,
+  PreassemblyWorkspaceSummary,
   PresetDto,
   QuickOpenWordResult,
   RenderPreviewResult,
   UpdateBindingInput,
   UpdateBindingResult,
   UpdateNodeInput,
+  UpdatePreassemblyMetaInput,
+  UpsertPreassemblyNoteInput,
   UpsertVariableInput,
   VariableBindingDto,
   VariableDefDto,
   WordExportResult,
+  WorkspaceTarget,
 } from '../types/api';
 
 export function formatError(err: unknown): string {
@@ -38,235 +50,364 @@ export function formatError(err: unknown): string {
   return String(err);
 }
 
-export const api = {
-  getAppInfo: () => invoke<AppInfo>('get_app_info'),
+export const MASTER_TARGET: WorkspaceTarget = { kind: 'master' };
 
-  // Nodes
-  listNodes: () => invoke<NodeSummary[]>('list_nodes'),
-  createNode: (input: CreateNodeInput) => invoke<NodeSummary>('create_node', { input }),
-  updateNode: (input: UpdateNodeInput) => invoke<NodeSummary>('update_node', { input }),
-  moveNode: (input: MoveNodeInput) => invoke<NodeSummary[]>('move_node', { input }),
-  duplicateNode: (id: number, includeChildren: boolean) =>
-    invoke<NodeSummary[]>('duplicate_node', { id, includeChildren }),
-  deleteNode: (id: number) => invoke<void>('delete_node', { id }),
-  renameNodeTag: (oldTag: string, newTag: string) =>
-    invoke<NodeSummary[]>('rename_node_tag', { oldTag, newTag }),
-  deleteNodeTag: (tag: string) =>
-    invoke<NodeSummary[]>('delete_node_tag', { tag }),
+export function workspaceTargetKey(target: WorkspaceTarget): string {
+  return target.kind === 'master' ? 'master' : `preassembly:${target.id}`;
+}
 
-  // Fragments & Clipboard
-  getFragment: (nodeId: number) => invoke<FragmentDetail | null>('get_fragment', { nodeId }),
-  listFragmentImages: (nodeId: number) =>
-    invoke<FragmentImageDto[]>('list_fragment_images', { nodeId }),
-  listParallelImages: (nodeId: number) =>
-    invoke<ParallelImageDto[]>('list_parallel_images', { nodeId }),
-  captureParallelImagesFromClipboard: (nodeId: number, note?: string | null) =>
-    invoke<ParallelImageDto[]>('capture_parallel_images_from_clipboard', {
-      nodeId,
-      note: note ?? null,
-    }),
-  pickParallelImageFiles: async (): Promise<string[]> => {
+function sanitizeFileName(raw: string, fallback: string): string {
+  return (
+    raw
+      .replace(/[\\/:*?"<>|]/g, '_')
+      .replace(/\s+/g, ' ')
+      .replace(/[. ]+$/g, '')
+      .trim() || fallback
+  );
+}
+
+export function createWorkspaceApi(target: WorkspaceTarget) {
+  const cacheKey = workspaceTargetKey(target);
+
+  return {
+    target,
+    cacheKey,
+
+    // Nodes
+    listNodes: () => invoke<NodeSummary[]>('list_nodes', { target }),
+    createNode: (input: CreateNodeInput) =>
+      invoke<NodeSummary>('create_node', { target, input }),
+    updateNode: (input: UpdateNodeInput) =>
+      invoke<NodeSummary>('update_node', { target, input }),
+    moveNode: (input: MoveNodeInput) =>
+      invoke<NodeSummary[]>('move_node', { target, input }),
+    duplicateNode: (id: number, includeChildren: boolean) =>
+      invoke<NodeSummary[]>('duplicate_node', { target, id, includeChildren }),
+    deleteNode: (id: number) => invoke<void>('delete_node', { target, id }),
+    renameNodeTag: (oldTag: string, newTag: string) =>
+      invoke<NodeSummary[]>('rename_node_tag', { target, oldTag, newTag }),
+    deleteNodeTag: (tag: string) =>
+      invoke<NodeSummary[]>('delete_node_tag', { target, tag }),
+
+    // Fragments & Clipboard
+    getFragment: (nodeId: number) =>
+      invoke<FragmentDetail | null>('get_fragment', { target, nodeId }),
+    listFragmentImages: (nodeId: number) =>
+      invoke<FragmentImageDto[]>('list_fragment_images', { target, nodeId }),
+    listParallelImages: (nodeId: number) =>
+      invoke<ParallelImageDto[]>('list_parallel_images', { target, nodeId }),
+    captureParallelImagesFromClipboard: (nodeId: number, note?: string | null) =>
+      invoke<ParallelImageDto[]>('capture_parallel_images_from_clipboard', {
+        target,
+        nodeId,
+        note: note ?? null,
+      }),
+    pickParallelImageFiles: async (): Promise<string[]> => {
+      const chosen = await open({
+        title: '选择要添加到本章并行图片的图片文件',
+        multiple: true,
+        filters: [
+          { name: '图片文件', extensions: ['png', 'jpg', 'jpeg', 'bmp', 'webp', 'gif'] },
+        ],
+      });
+      if (Array.isArray(chosen)) return chosen.filter((p): p is string => typeof p === 'string');
+      if (typeof chosen === 'string') return [chosen];
+      return [];
+    },
+    addParallelImagesFromFiles: (nodeId: number, paths: string[]) =>
+      invoke<ParallelImageDto[]>('add_parallel_images_from_files', {
+        target,
+        nodeId,
+        paths,
+      }),
+    addParallelImageBase64: (nodeId: number, dataBase64: string, note?: string | null) =>
+      invoke<ParallelImageDto>('add_parallel_image_base64', {
+        target,
+        nodeId,
+        dataBase64,
+        note: note ?? null,
+      }),
+    updateParallelImageNote: (imageId: number, note: string, nodeId?: number | null) =>
+      invoke<ParallelImageDto>('update_parallel_image_note', {
+        target,
+        imageId,
+        note,
+        nodeId: nodeId ?? null,
+      }),
+    deleteParallelImage: (imageId: number, nodeId?: number | null) =>
+      invoke<void>('delete_parallel_image', {
+        target,
+        imageId,
+        nodeId: nodeId ?? null,
+      }),
+    copyParallelImageToClipboard: (imageId: number) =>
+      invoke<void>('copy_parallel_image_to_clipboard', { target, imageId }),
+    captureFragmentFromClipboard: (nodeId: number) =>
+      invoke<CaptureResult>('capture_fragment_from_clipboard', { target, nodeId }),
+    deleteFragment: (nodeId: number) =>
+      invoke<void>('delete_fragment', { target, nodeId }),
+    previewRenderedFragment: (
+      nodeId: number,
+      presetId: number | null,
+      overrides: Record<string, string> | null
+    ) =>
+      invoke<RenderPreviewResult>('preview_rendered_fragment', {
+        target,
+        nodeId,
+        presetId,
+        overrides,
+      }),
+    copyRenderedFragmentToClipboard: (
+      nodeId: number,
+      presetId: number | null,
+      overrides: Record<string, string> | null,
+      allowUnresolved = false
+    ) =>
+      invoke<CopyResult>('copy_rendered_fragment_to_clipboard', {
+        target,
+        nodeId,
+        presetId,
+        overrides,
+        allowUnresolved,
+      }),
+    copyRawFragmentToClipboard: (nodeId: number) =>
+      invoke<CopyResult>('copy_raw_fragment_to_clipboard', { target, nodeId }),
+    pickWordSavePath: async (defaultBaseName: string): Promise<string | null> => {
+      const safeName = sanitizeFileName(defaultBaseName, '说明书成品');
+      const chosen = await save({
+        title: '导出成品为 Word 文档',
+        defaultPath: `${safeName}.docx`,
+        filters: [
+          { name: 'Word 文档 (*.docx)', extensions: ['docx'] },
+          { name: 'RTF 富文本文档 (*.rtf)', extensions: ['rtf'] },
+        ],
+      });
+      return typeof chosen === 'string' ? chosen : null;
+    },
+    exportRenderedFragmentToWord: (
+      nodeId: number,
+      presetId: number | null,
+      overrides: Record<string, string> | null,
+      targetPath: string,
+      allowUnresolved = false
+    ) =>
+      invoke<WordExportResult>('export_rendered_fragment_to_word', {
+        target,
+        nodeId,
+        presetId,
+        overrides,
+        targetPath,
+        allowUnresolved,
+      }),
+    quickOpenFragmentInWord: (
+      nodeId: number,
+      presetId: number | null,
+      overrides: Record<string, string> | null,
+      allowUnresolved = false
+    ) =>
+      invoke<QuickOpenWordResult>('quick_open_fragment_in_word', {
+        target,
+        nodeId,
+        presetId,
+        overrides,
+        allowUnresolved,
+      }),
+
+    // Manual Assembly
+    previewManualAssembly: (
+      nodeIds: number[],
+      presetId: number | null,
+      overrides: Record<string, string> | null
+    ) =>
+      invoke<ManualAssemblyPreviewResult>('preview_manual_assembly', {
+        target,
+        nodeIds,
+        presetId,
+        overrides,
+      }),
+    pickAssemblyWordSavePath: async (defaultBaseName: string): Promise<string | null> => {
+      const safeName = sanitizeFileName(defaultBaseName, '整份说明书成品');
+      const chosen = await save({
+        title: '导出组装后的整份说明书',
+        defaultPath: `${safeName}.docx`,
+        filters: [
+          { name: 'Word 文档 (*.docx)', extensions: ['docx'] },
+          { name: 'Word 97-2003 文档 (*.doc)', extensions: ['doc'] },
+        ],
+      });
+      return typeof chosen === 'string' ? chosen : null;
+    },
+    exportAssembledManualToWord: (
+      nodeIds: number[],
+      presetId: number | null,
+      overrides: Record<string, string> | null,
+      targetPath: string,
+      allowUnresolved = false
+    ) =>
+      invoke<ManualAssemblyExportResult>('export_assembled_manual_to_word', {
+        target,
+        nodeIds,
+        presetId,
+        overrides,
+        targetPath,
+        allowUnresolved,
+      }),
+
+    // Variables & Bindings
+    listVariables: () => invoke<VariableDefDto[]>('list_variables', { target }),
+    upsertVariable: (input: UpsertVariableInput) =>
+      invoke<VariableDefDto>('upsert_variable', { target, input }),
+    updateVariableDescription: (id: number, description: string) =>
+      invoke<VariableDefDto>('update_variable_description', { target, id, description }),
+    deleteVariable: (id: number) => invoke<void>('delete_variable', { target, id }),
+    createBinding: (input: CreateBindingInput) =>
+      invoke<CreateBindingResult>('create_binding', { target, input }),
+    updateBinding: (input: UpdateBindingInput) =>
+      invoke<UpdateBindingResult>('update_binding', { target, input }),
+    deleteBinding: (bindingId: number) =>
+      invoke<void>('delete_binding', { target, bindingId }),
+    setFragmentGlobalDecoupled: (nodeId: number, decoupled: boolean) =>
+      invoke<FragmentDetail>('set_fragment_global_decoupled', { target, nodeId, decoupled }),
+    setFragmentBindingExcluded: (fragmentId: number, bindingId: number, excluded: boolean) =>
+      invoke<void>('set_fragment_binding_excluded', {
+        target,
+        fragmentId,
+        bindingId,
+        excluded,
+      }),
+    rebindStaleBinding: (
+      bindingId: number,
+      segmentId: number,
+      charStart: number,
+      charEnd: number
+    ) =>
+      invoke<VariableBindingDto>('rebind_stale_binding', {
+        target,
+        bindingId,
+        segmentId,
+        charStart,
+        charEnd,
+      }),
+    locateVariableMatches: (
+      nodeId: number,
+      variableId?: number | null,
+      bindingId?: number | null
+    ) =>
+      invoke<MatchHighlightDto[]>('locate_variable_matches', {
+        target,
+        nodeId,
+        variableId: variableId ?? null,
+        bindingId: bindingId ?? null,
+      }),
+
+    // Presets
+    listPresets: () => invoke<PresetDto[]>('list_presets', { target }),
+    createPreset: (name: string, description?: string, cloneFromPresetId?: number | null) =>
+      invoke<PresetDto>('create_preset', {
+        target,
+        name,
+        description: description ?? null,
+        cloneFromPresetId: cloneFromPresetId ?? null,
+      }),
+    updatePreset: (id: number, name: string, description?: string) =>
+      invoke<PresetDto>('update_preset', {
+        target,
+        id,
+        name,
+        description: description ?? null,
+      }),
+    setPresetValues: (presetId: number, values: Record<string, string>) =>
+      invoke<PresetDto>('set_preset_values', { target, presetId, values }),
+    deletePreset: (id: number) => invoke<void>('delete_preset', { target, id }),
+  };
+}
+
+export type WorkspaceApi = ReturnType<typeof createWorkspaceApi>;
+
+export const masterWorkspaceApi = createWorkspaceApi(MASTER_TARGET);
+
+export const preassemblyApi = {
+  pickPreassemblySavePath: async (defaultBaseName: string): Promise<string | null> => {
+    const safeName = sanitizeFileName(defaultBaseName, '说明书预组包');
+    const chosen = await save({
+      title: '保存说明书预组文件 (.tmpre)',
+      defaultPath: `${safeName}.tmpre`,
+      filters: [{ name: 'T-Manual 说明书预组文件 (*.tmpre)', extensions: ['tmpre'] }],
+    });
+    return typeof chosen === 'string' ? chosen : null;
+  },
+  pickPreassemblyOpenPath: async (): Promise<string | null> => {
     const chosen = await open({
-      title: '选择要添加到本章并行图片的图片文件',
-      multiple: true,
-      filters: [
-        { name: '图片文件', extensions: ['png', 'jpg', 'jpeg', 'bmp', 'webp', 'gif'] },
-      ],
-    });
-    if (Array.isArray(chosen)) return chosen.filter((p): p is string => typeof p === 'string');
-    if (typeof chosen === 'string') return [chosen];
-    return [];
-  },
-  addParallelImagesFromFiles: (nodeId: number, paths: string[]) =>
-    invoke<ParallelImageDto[]>('add_parallel_images_from_files', { nodeId, paths }),
-  addParallelImageBase64: (nodeId: number, dataBase64: string, note?: string | null) =>
-    invoke<ParallelImageDto>('add_parallel_image_base64', {
-      nodeId,
-      dataBase64,
-      note: note ?? null,
-    }),
-  updateParallelImageNote: (imageId: number, note: string, nodeId?: number | null) =>
-    invoke<ParallelImageDto>('update_parallel_image_note', {
-      imageId,
-      note,
-      nodeId: nodeId ?? null,
-    }),
-  deleteParallelImage: (imageId: number, nodeId?: number | null) =>
-    invoke<void>('delete_parallel_image', { imageId, nodeId: nodeId ?? null }),
-  copyParallelImageToClipboard: (imageId: number) =>
-    invoke<void>('copy_parallel_image_to_clipboard', { imageId }),
-  captureFragmentFromClipboard: (nodeId: number) =>
-    invoke<CaptureResult>('capture_fragment_from_clipboard', { nodeId }),
-  deleteFragment: (nodeId: number) => invoke<void>('delete_fragment', { nodeId }),
-  previewRenderedFragment: (
-    nodeId: number,
-    presetId: number | null,
-    overrides: Record<string, string> | null
-  ) =>
-    invoke<RenderPreviewResult>('preview_rendered_fragment', {
-      nodeId,
-      presetId,
-      overrides,
-    }),
-  copyRenderedFragmentToClipboard: (
-    nodeId: number,
-    presetId: number | null,
-    overrides: Record<string, string> | null,
-    allowUnresolved = false
-  ) =>
-    invoke<CopyResult>('copy_rendered_fragment_to_clipboard', {
-      nodeId,
-      presetId,
-      overrides,
-      allowUnresolved,
-    }),
-  copyRawFragmentToClipboard: (nodeId: number) =>
-    invoke<CopyResult>('copy_raw_fragment_to_clipboard', { nodeId }),
-  pickWordSavePath: async (defaultBaseName: string): Promise<string | null> => {
-    const safeName =
-      defaultBaseName
-        .replace(/[\\/:*?"<>|]/g, '_')
-        .replace(/\s+/g, ' ')
-        .replace(/[. ]+$/g, '')
-        .trim() || '说明书成品';
-    const chosen = await save({
-      title: '导出成品为 Word 文档',
-      defaultPath: `${safeName}.docx`,
-      filters: [
-        { name: 'Word 文档 (*.docx)', extensions: ['docx'] },
-        { name: 'RTF 富文本文档 (*.rtf)', extensions: ['rtf'] },
-      ],
+      title: '接收 / 打开说明书预组文件 (.tmpre)',
+      multiple: false,
+      filters: [{ name: 'T-Manual 说明书预组文件 (*.tmpre)', extensions: ['tmpre'] }],
     });
     return typeof chosen === 'string' ? chosen : null;
   },
-  exportRenderedFragmentToWord: (
+  savePmDraft: (draft: PmPreassemblyDraft) =>
+    invoke<void>('save_pm_preassembly_draft', { draft }),
+  loadPmDraft: () => invoke<PmPreassemblyDraft | null>('load_pm_preassembly_draft'),
+  clearPmDraft: () => invoke<void>('clear_pm_preassembly_draft'),
+  exportFromMaster: (input: ExportPreassemblyFromMasterInput) =>
+    invoke<PreassemblyExportResult>('export_preassembly_from_master', { input }),
+  inspectPackage: (filePath: string) =>
+    invoke<PreassemblyPackageInspection>('inspect_preassembly_package', { filePath }),
+  importPackage: (filePath: string, forceNewCopy = false) =>
+    invoke<PreassemblyWorkspaceSummary>('import_preassembly_package', {
+      filePath,
+      forceNewCopy,
+    }),
+  listWorkspaces: () =>
+    invoke<PreassemblyWorkspaceSummary[]>('list_preassembly_workspaces'),
+  getWorkspaceState: (workspaceId: string) =>
+    invoke<PreassemblyWorkspaceState>('get_preassembly_workspace_state', { workspaceId }),
+  updateMeta: (workspaceId: string, input: UpdatePreassemblyMetaInput) =>
+    invoke<PreassemblyWorkspaceSummary>('update_preassembly_meta', { workspaceId, input }),
+  setOverrides: (workspaceId: string, overrides: Record<string, string>) =>
+    invoke<PreassemblyWorkspaceSummary>('set_preassembly_overrides', {
+      workspaceId,
+      overrides,
+    }),
+  upsertNote: (workspaceId: string, input: UpsertPreassemblyNoteInput) =>
+    invoke<PreassemblyNoteMutationResult>('upsert_preassembly_note', {
+      workspaceId,
+      input,
+    }),
+  deleteNote: (workspaceId: string, noteId: string) =>
+    invoke<PreassemblyWorkspaceSummary>('delete_preassembly_note', {
+      workspaceId,
+      noteId,
+    }),
+  createNodeFromGapNote: (workspaceId: string, noteId: string, title: string) =>
+    invoke<CreateNodeFromGapNoteResult>('create_node_from_gap_note', {
+      workspaceId,
+      noteId,
+      title,
+    }),
+  setNodeTask: (
+    workspaceId: string,
     nodeId: number,
-    presetId: number | null,
-    overrides: Record<string, string> | null,
-    targetPath: string,
-    allowUnresolved = false
+    included?: boolean | null,
+    status?: 'pending' | 'done' | null
   ) =>
-    invoke<WordExportResult>('export_rendered_fragment_to_word', {
+    invoke<PreassemblyNodeTaskMutationResult>('set_preassembly_node_task', {
+      workspaceId,
       nodeId,
-      presetId,
-      overrides,
-      targetPath,
-      allowUnresolved,
+      included: included ?? null,
+      status: status ?? null,
     }),
-  quickOpenFragmentInWord: (
-    nodeId: number,
-    presetId: number | null,
-    overrides: Record<string, string> | null,
-    allowUnresolved = false
-  ) =>
-    invoke<QuickOpenWordResult>('quick_open_fragment_in_word', {
-      nodeId,
-      presetId,
-      overrides,
-      allowUnresolved,
+  exportWorkspace: (workspaceId: string, targetPath?: string | null) =>
+    invoke<PreassemblyExportResult>('export_preassembly_workspace', {
+      workspaceId,
+      targetPath: targetPath ?? null,
     }),
+  deleteWorkspace: (workspaceId: string) =>
+    invoke<void>('delete_preassembly_workspace', { workspaceId }),
+};
 
-  // Manual Assembly
-  previewManualAssembly: (
-    nodeIds: number[],
-    presetId: number | null,
-    overrides: Record<string, string> | null
-  ) =>
-    invoke<ManualAssemblyPreviewResult>('preview_manual_assembly', {
-      nodeIds,
-      presetId,
-      overrides,
-    }),
-  pickAssemblyWordSavePath: async (defaultBaseName: string): Promise<string | null> => {
-    const safeName =
-      defaultBaseName
-        .replace(/[\\/:*?"<>|]/g, '_')
-        .replace(/\s+/g, ' ')
-        .replace(/[. ]+$/g, '')
-        .trim() || '整份说明书成品';
-    const chosen = await save({
-      title: '导出组装后的整份说明书',
-      defaultPath: `${safeName}.docx`,
-      filters: [
-        { name: 'Word 文档 (*.docx)', extensions: ['docx'] },
-        { name: 'Word 97-2003 文档 (*.doc)', extensions: ['doc'] },
-      ],
-    });
-    return typeof chosen === 'string' ? chosen : null;
-  },
-  exportAssembledManualToWord: (
-    nodeIds: number[],
-    presetId: number | null,
-    overrides: Record<string, string> | null,
-    targetPath: string,
-    allowUnresolved = false
-  ) =>
-    invoke<ManualAssemblyExportResult>('export_assembled_manual_to_word', {
-      nodeIds,
-      presetId,
-      overrides,
-      targetPath,
-      allowUnresolved,
-    }),
-
-  // Variables & Bindings
-  listVariables: () => invoke<VariableDefDto[]>('list_variables'),
-  upsertVariable: (input: UpsertVariableInput) =>
-    invoke<VariableDefDto>('upsert_variable', { input }),
-  updateVariableDescription: (id: number, description: string) =>
-    invoke<VariableDefDto>('update_variable_description', { id, description }),
-  deleteVariable: (id: number) => invoke<void>('delete_variable', { id }),
-  createBinding: (input: CreateBindingInput) =>
-    invoke<CreateBindingResult>('create_binding', { input }),
-  updateBinding: (input: UpdateBindingInput) =>
-    invoke<UpdateBindingResult>('update_binding', { input }),
-  deleteBinding: (bindingId: number) => invoke<void>('delete_binding', { bindingId }),
-  setFragmentGlobalDecoupled: (nodeId: number, decoupled: boolean) =>
-    invoke<FragmentDetail>('set_fragment_global_decoupled', { nodeId, decoupled }),
-  setFragmentBindingExcluded: (fragmentId: number, bindingId: number, excluded: boolean) =>
-    invoke<void>('set_fragment_binding_excluded', { fragmentId, bindingId, excluded }),
-  rebindStaleBinding: (
-    bindingId: number,
-    segmentId: number,
-    charStart: number,
-    charEnd: number
-  ) =>
-    invoke<VariableBindingDto>('rebind_stale_binding', {
-      bindingId,
-      segmentId,
-      charStart,
-      charEnd,
-    }),
-  locateVariableMatches: (
-    nodeId: number,
-    variableId?: number | null,
-    bindingId?: number | null
-  ) =>
-    invoke<MatchHighlightDto[]>('locate_variable_matches', {
-      nodeId,
-      variableId: variableId ?? null,
-      bindingId: bindingId ?? null,
-    }),
-
-  // Presets
-  listPresets: () => invoke<PresetDto[]>('list_presets'),
-  createPreset: (name: string, description?: string, cloneFromPresetId?: number | null) =>
-    invoke<PresetDto>('create_preset', {
-      name,
-      description: description ?? null,
-      cloneFromPresetId: cloneFromPresetId ?? null,
-    }),
-  updatePreset: (id: number, name: string, description?: string) =>
-    invoke<PresetDto>('update_preset', {
-      id,
-      name,
-      description: description ?? null,
-    }),
-  setPresetValues: (presetId: number, values: Record<string, string>) =>
-    invoke<PresetDto>('set_preset_values', { presetId, values }),
-  deletePreset: (id: number) => invoke<void>('delete_preset', { id }),
-
-  // Backup / Restore
+export const api = {
+  ...masterWorkspaceApi,
+  getAppInfo: () => invoke<AppInfo>('get_app_info'),
   pickBackupSavePath: async (): Promise<string | null> => {
     const today = new Date().toISOString().slice(0, 10);
     const chosen = await save({

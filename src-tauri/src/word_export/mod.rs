@@ -332,7 +332,7 @@ fn quick_open_nonce() -> u32 {
     ((nanos ^ (nanos >> 32)) as u32) ^ (std::process::id().wrapping_mul(0x9e37_79b9))
 }
 
-pub fn quick_open_rtf(rtf: &[u8], title_hint: &str) -> Result<QuickOpenOutcome> {
+pub fn quick_open_rtf(rtf: &[u8], title_hint: &str, workspace_prefix: &str) -> Result<QuickOpenOutcome> {
     let _guard = QUICK_OPEN_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -346,7 +346,7 @@ pub fn quick_open_rtf(rtf: &[u8], title_hint: &str) -> Result<QuickOpenOutcome> 
     let pid = std::process::id();
     let seq = QUICK_OPEN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let nonce = quick_open_nonce();
-    let base_name = format!("{safe_title} [tm{pid}-{seq}-{nonce:08x}]");
+    let base_name = format!("{workspace_prefix}_{safe_title} [tm{pid}-{seq}-{nonce:08x}]");
     let docx_path = dir.join(format!("{base_name}.docx"));
 
     let mut extra_warnings = Vec::new();

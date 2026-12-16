@@ -18,7 +18,8 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-vue-next';
-import { api, formatError } from '../services/tauri';
+import { formatError } from '../services/tauri';
+import { useWorkspaceApi } from '../composables/useWorkspaceApi';
 import type { ParallelImageDto } from '../types/api';
 
 const IMAGE_FILE_RE = /\.(png|jpe?g|bmp|webp|gif)$/i;
@@ -45,6 +46,7 @@ const emit = defineEmits<{
   (e: 'notify', payload: { text: string; kind: 'success' | 'error' | 'info' }): void;
 }>();
 
+const workspaceApi = useWorkspaceApi();
 const busy = ref(false);
 const dragOver = ref(false);
 const copiedId = ref<number | null>(null);
@@ -114,7 +116,7 @@ async function handlePasteFromClipboard() {
   const targetNodeId = props.nodeId;
   busy.value = true;
   try {
-    const added = await api.captureParallelImagesFromClipboard(targetNodeId);
+    const added = await workspaceApi.value.captureParallelImagesFromClipboard(targetNodeId);
     if (added.length > 0) {
       emit('images-added', { nodeId: targetNodeId, images: added });
       emit('notify', {
@@ -142,7 +144,7 @@ async function importLocalPaths(paths: string[]) {
   const targetNodeId = props.nodeId;
   busy.value = true;
   try {
-    const added = await api.addParallelImagesFromFiles(targetNodeId, imagePaths);
+    const added = await workspaceApi.value.addParallelImagesFromFiles(targetNodeId, imagePaths);
     if (added.length > 0) {
       emit('images-added', { nodeId: targetNodeId, images: added });
       emit('notify', {
@@ -164,10 +166,10 @@ async function handleImportFiles() {
   if (busy.value) return;
   const targetNodeId = props.nodeId;
   try {
-    const paths = await api.pickParallelImageFiles();
+    const paths = await workspaceApi.value.pickParallelImageFiles();
     if (paths.length === 0) return;
     busy.value = true;
-    const added = await api.addParallelImagesFromFiles(targetNodeId, paths);
+    const added = await workspaceApi.value.addParallelImagesFromFiles(targetNodeId, paths);
     if (added.length > 0) {
       emit('images-added', { nodeId: targetNodeId, images: added });
       emit('notify', {
@@ -211,7 +213,7 @@ async function ingestBrowserImageFiles(files: File[]) {
   try {
     for (const file of imageFiles) {
       const base64 = await fileToBase64(file);
-      const item = await api.addParallelImageBase64(targetNodeId, base64);
+      const item = await workspaceApi.value.addParallelImageBase64(targetNodeId, base64);
       created.push(item);
     }
     if (created.length > 0) {
@@ -255,7 +257,7 @@ async function onWindowPaste(e: ClipboardEvent) {
   const targetNodeId = props.nodeId;
   try {
     busy.value = true;
-    const added = await api.captureParallelImagesFromClipboard(targetNodeId);
+    const added = await workspaceApi.value.captureParallelImagesFromClipboard(targetNodeId);
     if (added.length > 0) {
       emit('images-added', { nodeId: targetNodeId, images: added });
       emit('notify', {
@@ -282,7 +284,7 @@ async function onWindowPaste(e: ClipboardEvent) {
 
 async function handleCopyImage(img: ParallelImageDto) {
   try {
-    await api.copyParallelImageToClipboard(img.id);
+    await workspaceApi.value.copyParallelImageToClipboard(img.id);
     copiedId.value = img.id;
     if (copiedTimer) clearTimeout(copiedTimer);
     copiedTimer = setTimeout(() => {
@@ -342,7 +344,7 @@ function saveNote(img: ParallelImageDto) {
 async function handleDeleteImage(img: ParallelImageDto) {
   const targetNodeId = img.nodeId;
   try {
-    await api.deleteParallelImage(img.id, targetNodeId);
+    await workspaceApi.value.deleteParallelImage(img.id, targetNodeId);
     dirtyNoteIds.delete(img.id);
     emit('image-deleted', { nodeId: targetNodeId, imageId: img.id });
     emit('notify', { text: '已删除该并行备用图片', kind: 'info' });

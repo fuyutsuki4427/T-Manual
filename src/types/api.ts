@@ -411,3 +411,164 @@ export interface ParallelImageDto {
   createdAt: string;
   updatedAt: string;
 }
+
+export type WorkspaceTarget =
+  | { kind: 'master' }
+  | { kind: 'preassembly'; id: string };
+
+export type PreassemblyNoteKind = 'global' | 'chapter' | 'gap';
+export type PreassemblyNoteStatus = 'pending' | 'done';
+export type PreassemblyAnchorPreference = 'before' | 'after';
+
+export interface PreassemblyNoteDto {
+  id: string;
+  kind: PreassemblyNoteKind;
+  nodeId: number | null;
+  parentId: number | null;
+  afterNodeId: number | null;
+  beforeNodeId: number | null;
+  anchorPreference: PreassemblyAnchorPreference;
+  sortOrder: number;
+  body: string;
+  status: PreassemblyNoteStatus;
+  reply: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PreassemblyNodeTaskDto {
+  nodeId: number;
+  included: boolean;
+  status: PreassemblyNoteStatus;
+  completedAt: string | null;
+  updatedAt: string;
+}
+
+export interface PreassemblyWorkspaceSummary {
+  workspaceId: string;
+  projectId: string;
+  packageId: string;
+  revision: number;
+  title: string;
+  sourceFilePath: string | null;
+  activePresetId: number | null;
+  localRevision: number;
+  lastPackagedRevision: number;
+  hasUnpackagedChanges: boolean;
+  totalNodeCount: number;
+  fragmentNodeCount: number;
+  doneNodeCount: number;
+  pendingNoteCount: number;
+  totalNoteCount: number;
+  createdAt: string;
+  updatedAt: string;
+  lastOpenedAt: string;
+}
+
+export interface PreassemblyWorkspaceState {
+  summary: PreassemblyWorkspaceSummary;
+  overrides: Record<string, string>;
+  notes: PreassemblyNoteDto[];
+  nodeTasks: PreassemblyNodeTaskDto[];
+}
+
+export interface DraftPreassemblyNoteInput {
+  id?: string | null;
+  kind: PreassemblyNoteKind;
+  nodeId?: number | null;
+  parentId?: number | null;
+  afterNodeId?: number | null;
+  beforeNodeId?: number | null;
+  anchorPreference?: PreassemblyAnchorPreference;
+  sortOrder?: number;
+  body: string;
+}
+
+export interface PmPreassemblyDraft {
+  title: string;
+  selectedNodeIds: number[];
+  activePresetId: number | null;
+  overrides: Record<string, string>;
+  notes: DraftPreassemblyNoteInput[];
+  updatedAt: string;
+}
+
+export interface ExportPreassemblyFromMasterInput {
+  title: string;
+  selectedNodeIds: number[];
+  activePresetId: number | null;
+  overrides: Record<string, string>;
+  notes: DraftPreassemblyNoteInput[];
+  targetPath: string;
+}
+
+export interface PreassemblyExportResult {
+  path: string;
+  projectId: string;
+  packageId: string;
+  revision: number;
+  bytesLen: number;
+  nodeCount: number;
+  fragmentCount: number;
+  noteCount: number;
+  variableCount: number;
+  presetCount: number;
+  summary?: PreassemblyWorkspaceSummary | null;
+}
+
+export interface PreassemblyPackageInspection {
+  path: string;
+  formatVersion: number;
+  projectId: string;
+  packageId: string;
+  revision: number;
+  title: string;
+  createdAt: string;
+  producerVersion: string;
+  nodeCount: number;
+  fragmentCount: number;
+  parallelNodeCount: number;
+  variableCount: number;
+  presetCount: number;
+  noteCount: number;
+  existingByPackage: PreassemblyWorkspaceSummary | null;
+  existingByProject: PreassemblyWorkspaceSummary[];
+}
+
+export interface UpsertPreassemblyNoteInput {
+  id?: string | null;
+  kind: PreassemblyNoteKind;
+  nodeId?: number | null;
+  parentId?: number | null;
+  afterNodeId?: number | null;
+  beforeNodeId?: number | null;
+  anchorPreference?: PreassemblyAnchorPreference;
+  sortOrder?: number;
+  body: string;
+  status?: PreassemblyNoteStatus;
+  reply?: string;
+}
+
+export interface PreassemblyNoteMutationResult {
+  note: PreassemblyNoteDto;
+  summary: PreassemblyWorkspaceSummary;
+}
+
+export interface CreateNodeFromGapNoteResult {
+  node: NodeSummary;
+  nodes: NodeSummary[];
+  notes: PreassemblyNoteDto[];
+  nodeTasks: PreassemblyNodeTaskDto[];
+  summary: PreassemblyWorkspaceSummary;
+}
+
+export interface PreassemblyNodeTaskMutationResult {
+  task: PreassemblyNodeTaskDto;
+  summary: PreassemblyWorkspaceSummary;
+}
+
+export interface UpdatePreassemblyMetaInput {
+  title?: string | null;
+  activePresetId?: number | null;
+  updateActivePreset?: boolean;
+}

@@ -3,7 +3,8 @@ mod fragments;
 mod library;
 mod nodes;
 pub(crate) mod parallel_images;
-mod storage;
+pub(crate) mod preassembly;
+pub(crate) mod storage;
 
 use crate::error::{AppError, Result};
 use crate::models::{AppInfo, CompactResult};
@@ -135,7 +136,7 @@ impl Database {
         Ok(Self { conn: Some(conn), path: path.to_owned() })
     }
 
-    fn connection(&self) -> Result<&Connection> {
+    pub(crate) fn connection(&self) -> Result<&Connection> {
         self.conn.as_ref().ok_or_else(|| AppError::new("DATABASE_ERROR", "The database connection is unavailable"))
     }
 
@@ -200,11 +201,11 @@ fn parent_dir(path: &Path) -> &Path {
     path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-fn collect<T>(
+pub(crate) fn collect<T>(
     conn: &Connection,
     sql: &str,
     params: impl Params,
@@ -235,7 +236,7 @@ fn ensure_named(value: &str, field: &str) -> Result<()> {
     }
 }
 
-fn json_column<T: serde::de::DeserializeOwned>(row: &Row<'_>, column: usize) -> rusqlite::Result<T> {
+pub(crate) fn json_column<T: serde::de::DeserializeOwned>(row: &Row<'_>, column: usize) -> rusqlite::Result<T> {
     let value: String = row.get(column)?;
     serde_json::from_str(&value).map_err(|error| rusqlite::Error::FromSqlConversionFailure(
         column, rusqlite::types::Type::Text, Box::new(error),
@@ -248,6 +249,58 @@ fn collect_unused_assets(conn: &Connection) -> rusqlite::Result<usize> {
             (SELECT 1 FROM fragment_assets WHERE asset_hash = preview_assets.content_hash)",
         [],
     )
+}
+
+// Workspace commands wrap existing mutations and the revision update in one
+// transaction. The individual operations keep their rollback boundaries.
+struct Mutation<'a> {
+    conn: &'a Connection,
+    commit_sql: &'static str,
+    rollback_sql: &'static str,
+    committed: bool,
+}
+
+impl<'a> Mutation<'a> {
+    fn new(conn: &'a Connection, behavior: rusqlite::TransactionBehavior) -> rusqlite::Result<Self> {
+        let (begin, commit_sql, rollback_sql) = if conn.is_autocommit() {
+            let begin = match behavior {
+                rusqlite::TransactionBehavior::Immediate => "BEGIN IMMEDIATE",
+                _ => "BEGIN DEFERRED",
+            };
+            (begin, "COMMIT", "ROLLBACK")
+        } else {
+            ("SAVEPOINT tmanual_mutation", "RELEASE tmanual_mutation",
+             "ROLLBACK TO tmanual_mutation; RELEASE tmanual_mutation")
+        };
+        conn.execute_batch(begin)?;
+        Ok(Self { conn, commit_sql, rollback_sql, committed: false })
+    }
+
+    fn commit(mut self) -> rusqlite::Result<()> {
+        self.conn.execute_batch(self.commit_sql)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for Mutation<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.conn
+    }
+}
+
+impl Drop for Mutation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch(self.rollback_sql);
+        }
+    }
+}
+
+fn mutation(conn: &Connection) -> rusqlite::Result<Mutation<'_>> {
+    Mutation::new(conn, rusqlite::TransactionBehavior::Deferred)
 }
 
 #[cfg(test)]

@@ -85,7 +85,7 @@ fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeSummary> {
     })
 }
 
-fn node(conn: &Connection, id: i64) -> Result<NodeSummary> {
+pub(super) fn node(conn: &Connection, id: i64) -> Result<NodeSummary> {
     require_row(conn.query_row(
         &format!("{NODE_SELECT} WHERE n.id = ?2"), [PARSER_VERSION, id], node_row,
     ), "Node", id)
@@ -95,12 +95,12 @@ pub(super) fn ensure_node(conn: &Connection, id: i64) -> Result<()> {
     require_row(conn.query_row("SELECT 1 FROM nodes WHERE id = ?1", [id], |_| Ok(())), "Node", id)
 }
 
-fn siblings(conn: &Connection, parent: Option<i64>) -> rusqlite::Result<Vec<i64>> {
+pub(super) fn siblings(conn: &Connection, parent: Option<i64>) -> rusqlite::Result<Vec<i64>> {
     collect(conn, "SELECT id FROM nodes WHERE parent_id IS ?1 ORDER BY sort_order, id",
         [parent], |row| row.get(0))
 }
 
-fn order_siblings(conn: &Connection, siblings: &[i64], timestamp: &str) -> rusqlite::Result<()> {
+pub(super) fn order_siblings(conn: &Connection, siblings: &[i64], timestamp: &str) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare(
         "UPDATE nodes SET sort_order = ?1, updated_at = ?2 WHERE id = ?3 AND sort_order <> ?1",
     )?;
@@ -120,7 +120,7 @@ fn change_node_tags(
     conn: &Connection,
     change: impl Fn(Vec<String>) -> Option<Vec<String>>,
 ) -> Result<Vec<NodeSummary>> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = mutation(conn)?;
     let rows = collect(&tx, "SELECT id, tags_json FROM nodes", [], |row| {
         Ok((row.get::<_, i64>(0)?, json_column::<Vec<String>>(row, 1)?))
     })?;
@@ -210,7 +210,7 @@ impl Database {
         if input.parent_id.is_none() && kind == NodeKind::Parallel {
             return Err(AppError::invalid(PARALLEL_ROOT_ERROR));
         }
-        let tx = self.connection()?.unchecked_transaction()?;
+        let tx = mutation(self.connection()?)?;
         if let Some(parent) = input.parent_id {
             ensure_node(&tx, parent)?;
         }
@@ -232,7 +232,7 @@ impl Database {
         if let Some(title) = &input.title {
             ensure_named(title, "Title")?;
         }
-        let tx = self.connection()?.unchecked_transaction()?;
+        let tx = mutation(self.connection()?)?;
         if input.kind == Some(NodeKind::Parallel) {
             let parent_id: Option<i64> = require_row(tx.query_row(
                 "SELECT parent_id FROM nodes WHERE id = ?1", [input.id], |row| row.get(0),
@@ -284,7 +284,7 @@ impl Database {
     pub fn move_node(&self, input: MoveNodeInput) -> Result<Vec<NodeSummary>> {
         let index = usize::try_from(input.new_sort_order)
             .map_err(|_| AppError::invalid("Sort order must be a nonnegative sibling index"))?;
-        let tx = self.connection()?.unchecked_transaction()?;
+        let tx = mutation(self.connection()?)?;
         let old_parent = node(&tx, input.id)?.parent_id;
         if let Some(parent) = input.new_parent_id {
             ensure_node(&tx, parent)?;
@@ -318,7 +318,7 @@ impl Database {
     }
 
     pub fn duplicate_node(&self, id: i64, include_children: bool) -> Result<Vec<NodeSummary>> {
-        let tx = self.connection()?.unchecked_transaction()?;
+        let tx = mutation(self.connection()?)?;
         let parent = node(&tx, id)?.parent_id;
         let mut peers = siblings(&tx, parent)?;
         let timestamp = now();
@@ -341,7 +341,7 @@ impl Database {
 
     pub fn delete_node(&self, id: i64) -> Result<()> {
         let conn = self.connection()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = mutation(conn)?;
         let parent = node(&tx, id)?.parent_id;
         let descendants = collect(&tx,
             "WITH RECURSIVE subtree(id, depth) AS (

@@ -12,6 +12,7 @@ import {
   Folder,
   FolderOpen,
   GitBranch,
+  MessageSquareText,
   MinusSquare,
   Square,
 } from 'lucide-vue-next';
@@ -29,6 +30,8 @@ const props = defineProps<{
   multiSelectParents: Set<number>;
   previewNodeId: number | null;
   highlightedNodeIds?: Set<number> | null;
+  allowEmptySelection?: boolean;
+  chapterNoteCounts?: Record<number, number>;
 }>();
 
 const emit = defineEmits<{
@@ -71,18 +74,18 @@ const segments = computed<DisplaySegment[]>(() => {
   return out;
 });
 
-function collectNormalFragmentIds(node: TreeNode, out: number[] = []): number[] {
-  if (node.hasFragment) out.push(node.id);
+function collectNormalSelectableIds(node: TreeNode, out: number[] = []): number[] {
+  if (props.allowEmptySelection || node.hasFragment) out.push(node.id);
   for (const child of node.children) {
     if (child.kind !== 'parallel') {
-      collectNormalFragmentIds(child, out);
+      collectNormalSelectableIds(child, out);
     }
   }
   return out;
 }
 
 function normalCheckState(node: TreeNode): 'checked' | 'partial' | 'unchecked' | 'disabled' {
-  const ids = collectNormalFragmentIds(node);
+  const ids = collectNormalSelectableIds(node);
   if (ids.length === 0) return 'disabled';
   let checkedCount = 0;
   for (const id of ids) {
@@ -94,9 +97,9 @@ function normalCheckState(node: TreeNode): 'checked' | 'partial' | 'unchecked' |
 }
 
 function isParallelOptionSelected(node: TreeNode): boolean {
-  if (node.hasFragment && props.checkedIds.has(node.id)) return true;
-  // Also consider a parallel container selected if any of its non-parallel fragment descendants are checked
-  const ids = collectNormalFragmentIds(node);
+  if ((props.allowEmptySelection || node.hasFragment) && props.checkedIds.has(node.id)) return true;
+  // Also consider a parallel container selected if any of its non-parallel selectable descendants are checked
+  const ids = collectNormalSelectableIds(node);
   return ids.length > 0 && ids.some((id) => props.checkedIds.has(id));
 }
 
@@ -113,7 +116,7 @@ function isMultiSelect(parentId: number): boolean {
 }
 
 function hasAnySelectableFragment(node: TreeNode): boolean {
-  if (node.hasFragment) return true;
+  if (props.allowEmptySelection || node.hasFragment) return true;
   return node.children.some((c) => hasAnySelectableFragment(c));
 }
 </script>
@@ -227,6 +230,14 @@ function hasAnySelectableFragment(node: TreeNode): boolean {
               >
                 {{ seg.node.localBindingCount }}锚
               </span>
+              <span
+                v-if="(chapterNoteCounts?.[seg.node.id] ?? 0) > 0"
+                class="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-100 px-1.5 py-0.2 text-[10px] font-semibold text-amber-800"
+                :title="`已添加 ${chapterNoteCounts?.[seg.node.id]} 条本章预组备注`"
+              >
+                <MessageSquareText class="h-2.5 w-2.5" />
+                {{ chapterNoteCounts?.[seg.node.id] }}
+              </span>
             </div>
             <div v-if="seg.node.conditionNote || seg.node.tags.length > 0" class="mt-0.5 flex flex-wrap items-center gap-1">
               <span v-if="seg.node.conditionNote" class="truncate text-[10px] text-slate-400">
@@ -264,6 +275,8 @@ function hasAnySelectableFragment(node: TreeNode): boolean {
             :multi-select-parents="multiSelectParents"
             :preview-node-id="previewNodeId"
             :highlighted-node-ids="highlightedNodeIds"
+            :allow-empty-selection="allowEmptySelection"
+            :chapter-note-counts="chapterNoteCounts"
             @toggle-normal="emit('toggle-normal', $event)"
             @toggle-parallel="emit('toggle-parallel', $event)"
             @toggle-parallel-multi="emit('toggle-parallel-multi', $event)"
@@ -424,6 +437,14 @@ function hasAnySelectableFragment(node: TreeNode): boolean {
                   >
                     {{ pNode.localBindingCount }}锚
                   </span>
+                  <span
+                    v-if="(chapterNoteCounts?.[pNode.id] ?? 0) > 0"
+                    class="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-100 px-1.5 py-0.2 text-[10px] font-semibold text-amber-800"
+                    :title="`已添加 ${chapterNoteCounts?.[pNode.id]} 条本章预组备注`"
+                  >
+                    <MessageSquareText class="h-2.5 w-2.5" />
+                    {{ chapterNoteCounts?.[pNode.id] }}
+                  </span>
                 </div>
                 <div v-if="pNode.conditionNote || pNode.tags.length > 0" class="mt-0.5 flex flex-wrap items-center gap-1">
                   <span v-if="pNode.conditionNote" class="truncate text-[10px] text-slate-400">
@@ -461,6 +482,8 @@ function hasAnySelectableFragment(node: TreeNode): boolean {
                 :multi-select-parents="multiSelectParents"
                 :preview-node-id="previewNodeId"
                 :highlighted-node-ids="highlightedNodeIds"
+                :allow-empty-selection="allowEmptySelection"
+                :chapter-note-counts="chapterNoteCounts"
                 @toggle-normal="emit('toggle-normal', $event)"
                 @toggle-parallel="emit('toggle-parallel', $event)"
                 @toggle-parallel-multi="emit('toggle-parallel-multi', $event)"

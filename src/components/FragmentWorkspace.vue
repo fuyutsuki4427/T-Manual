@@ -27,7 +27,8 @@ import {
   Unlink,
   X,
 } from 'lucide-vue-next';
-import { api, formatError } from '../services/tauri';
+import { formatError } from '../services/tauri';
+import { useWorkspaceApi } from '../composables/useWorkspaceApi';
 import {
   buildTableCellContextMap,
   computeTableStats,
@@ -154,6 +155,8 @@ const segmentRowEls = new Map<number, HTMLElement>();
 const segmentTextEls = new Map<number, HTMLElement>();
 let pendingSelectionSeg: RtfSegmentDto | null = null;
 
+const workspaceApi = useWorkspaceApi();
+
 // Bounded LRU caches (max 8 chapters each) to prevent unbounded memory growth
 const IMAGE_CACHE_MAX = 8;
 const chapterImageCache = reactive<Record<string, FragmentImageDto[]>>({});
@@ -241,16 +244,17 @@ async function ensureChapterImagesLoaded() {
   }
   loadingChapterImages.value = true;
   chapterImagesError.value = null;
+  const activeApi = workspaceApi.value;
   try {
-    const imgs = await api.listFragmentImages(nodeId);
-    if (seq !== imageLoadSeq) return;
+    const imgs = await activeApi.listFragmentImages(nodeId);
+    if (seq !== imageLoadSeq || activeApi.cacheKey !== workspaceApi.value.cacheKey) return;
     setBoundedChapterImageCache(contentHash, imgs);
   } catch (err) {
-    if (seq === imageLoadSeq) {
+    if (seq === imageLoadSeq && activeApi.cacheKey === workspaceApi.value.cacheKey) {
       chapterImagesError.value = formatError(err);
     }
   } finally {
-    if (seq === imageLoadSeq) {
+    if (seq === imageLoadSeq && activeApi.cacheKey === workspaceApi.value.cacheKey) {
       loadingChapterImages.value = false;
     }
   }
@@ -271,17 +275,18 @@ async function ensureParallelImagesLoaded(force = false, explicitNodeId?: number
   }
   loadingParallelImages.value = true;
   parallelImagesError.value = null;
+  const activeApi = workspaceApi.value;
   try {
-    const imgs = await api.listParallelImages(nodeId);
-    if (seq !== parallelImageLoadSeq) return;
+    const imgs = await activeApi.listParallelImages(nodeId);
+    if (seq !== parallelImageLoadSeq || activeApi.cacheKey !== workspaceApi.value.cacheKey) return;
     setBoundedParallelImageCache(nodeId, imgs);
     emit('parallel-images-changed', { nodeId, count: imgs.length });
   } catch (err) {
-    if (seq === parallelImageLoadSeq) {
+    if (seq === parallelImageLoadSeq && activeApi.cacheKey === workspaceApi.value.cacheKey) {
       parallelImagesError.value = formatError(err);
     }
   } finally {
-    if (seq === parallelImageLoadSeq) {
+    if (seq === parallelImageLoadSeq && activeApi.cacheKey === workspaceApi.value.cacheKey) {
       loadingParallelImages.value = false;
     }
   }
@@ -320,9 +325,13 @@ async function handleSaveParallelImageNote(payload: {
   const { nodeId, imageId, note, done } = payload;
   const seq = (parallelNoteSaveSeq.get(imageId) ?? 0) + 1;
   parallelNoteSaveSeq.set(imageId, seq);
+  const activeApi = workspaceApi.value;
   try {
-    const updated = await api.updateParallelImageNote(imageId, note, nodeId);
-    if (parallelNoteSaveSeq.get(imageId) !== seq) {
+    const updated = await activeApi.updateParallelImageNote(imageId, note, nodeId);
+    if (
+      parallelNoteSaveSeq.get(imageId) !== seq ||
+      activeApi.cacheKey !== workspaceApi.value.cacheKey
+    ) {
       return;
     }
     if (nodeId in parallelImageCache) {
@@ -344,6 +353,9 @@ async function handleSaveParallelImageNote(payload: {
 }
 
 function clearImageCaches() {
+  imageLoadSeq++;
+  parallelImageLoadSeq++;
+  parallelNoteSaveSeq.clear();
   for (const key of Object.keys(chapterImageCache)) delete chapterImageCache[key];
   chapterImageCacheOrder.length = 0;
   for (const key of Object.keys(parallelImageCache)) delete parallelImageCache[Number(key)];
@@ -354,6 +366,13 @@ function clearImageCaches() {
     void ensureParallelImagesLoaded(true);
   }
 }
+
+watch(
+  () => workspaceApi.value.cacheKey,
+  () => {
+    clearImageCaches();
+  }
+);
 
 watch(
   [activeTab, showReferencePane, referenceMode, () => props.fragment?.contentHash, () => props.node?.id],

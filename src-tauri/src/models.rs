@@ -3,6 +3,204 @@ use std::collections::HashMap;
 
 pub type VariableValues = HashMap<String, String>;
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum WorkspaceTarget {
+    Master,
+    Preassembly { id: String },
+}
+
+impl WorkspaceTarget {
+    pub(crate) fn cache_key(&self) -> String {
+        match self {
+            Self::Master => "master".into(),
+            Self::Preassembly { id } => format!("pre_{id}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PreassemblyNoteDto {
+    pub id: String,
+    pub kind: String,
+    pub node_id: Option<i64>,
+    pub parent_id: Option<i64>,
+    pub after_node_id: Option<i64>,
+    pub before_node_id: Option<i64>,
+    pub anchor_preference: String,
+    pub sort_order: i64,
+    pub body: String,
+    pub status: String,
+    pub reply: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PreassemblyNodeTaskDto {
+    pub node_id: i64,
+    pub included: bool,
+    pub status: String,
+    pub completed_at: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreassemblyWorkspaceSummary {
+    pub workspace_id: String,
+    pub project_id: String,
+    pub package_id: String,
+    pub revision: i64,
+    pub title: String,
+    pub source_file_path: Option<String>,
+    pub active_preset_id: Option<i64>,
+    pub local_revision: i64,
+    pub last_packaged_revision: i64,
+    pub has_unpackaged_changes: bool,
+    pub total_node_count: i64,
+    pub fragment_node_count: i64,
+    pub done_node_count: i64,
+    pub pending_note_count: i64,
+    pub total_note_count: i64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub last_opened_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreassemblyWorkspaceState {
+    pub summary: PreassemblyWorkspaceSummary,
+    pub overrides: VariableValues,
+    pub notes: Vec<PreassemblyNoteDto>,
+    pub node_tasks: Vec<PreassemblyNodeTaskDto>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftPreassemblyNoteInput {
+    pub id: Option<String>,
+    pub kind: String,
+    pub node_id: Option<i64>,
+    pub parent_id: Option<i64>,
+    pub after_node_id: Option<i64>,
+    pub before_node_id: Option<i64>,
+    pub anchor_preference: Option<String>,
+    pub sort_order: Option<i64>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PmPreassemblyDraft {
+    pub title: String,
+    pub selected_node_ids: Vec<i64>,
+    pub active_preset_id: Option<i64>,
+    pub overrides: VariableValues,
+    pub notes: Vec<DraftPreassemblyNoteInput>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportPreassemblyFromMasterInput {
+    pub title: String,
+    pub selected_node_ids: Vec<i64>,
+    pub active_preset_id: Option<i64>,
+    pub overrides: VariableValues,
+    pub notes: Vec<DraftPreassemblyNoteInput>,
+    pub target_path: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreassemblyExportResult {
+    pub path: String,
+    pub project_id: String,
+    pub package_id: String,
+    pub revision: i64,
+    pub bytes_len: u64,
+    pub node_count: i64,
+    pub fragment_count: i64,
+    pub note_count: i64,
+    pub variable_count: i64,
+    pub preset_count: i64,
+    pub summary: Option<PreassemblyWorkspaceSummary>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreassemblyPackageInspection {
+    pub path: String,
+    pub format_version: u32,
+    pub project_id: String,
+    pub package_id: String,
+    pub revision: i64,
+    pub title: String,
+    pub created_at: String,
+    pub producer_version: String,
+    pub node_count: i64,
+    pub fragment_count: i64,
+    pub parallel_node_count: i64,
+    pub variable_count: i64,
+    pub preset_count: i64,
+    pub note_count: i64,
+    pub existing_by_package: Option<PreassemblyWorkspaceSummary>,
+    pub existing_by_project: Vec<PreassemblyWorkspaceSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertPreassemblyNoteInput {
+    pub id: Option<String>,
+    pub kind: String,
+    pub node_id: Option<i64>,
+    pub parent_id: Option<i64>,
+    pub after_node_id: Option<i64>,
+    pub before_node_id: Option<i64>,
+    pub anchor_preference: Option<String>,
+    pub sort_order: Option<i64>,
+    pub body: String,
+    pub status: Option<String>,
+    pub reply: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreassemblyNoteMutationResult {
+    pub note: PreassemblyNoteDto,
+    pub summary: PreassemblyWorkspaceSummary,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateNodeFromGapNoteResult {
+    pub node: NodeSummary,
+    pub nodes: Vec<NodeSummary>,
+    pub notes: Vec<PreassemblyNoteDto>,
+    pub node_tasks: Vec<PreassemblyNodeTaskDto>,
+    pub summary: PreassemblyWorkspaceSummary,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreassemblyNodeTaskMutationResult {
+    pub task: PreassemblyNodeTaskDto,
+    pub summary: PreassemblyWorkspaceSummary,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePreassemblyMetaInput {
+    pub title: Option<String>,
+    pub active_preset_id: Option<i64>,
+    #[serde(default)]
+    pub update_active_preset: bool,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppInfo {

@@ -4,6 +4,7 @@ mod db;
 mod error;
 mod html_preview;
 mod models;
+mod preassembly;
 mod rtf;
 mod word_export;
 
@@ -63,6 +64,22 @@ pub fn run() {
             commands::delete_preset,
             commands::export_backup_zip,
             commands::import_backup_zip,
+            commands::preassembly::save_pm_preassembly_draft,
+            commands::preassembly::load_pm_preassembly_draft,
+            commands::preassembly::clear_pm_preassembly_draft,
+            commands::preassembly::export_preassembly_from_master,
+            commands::preassembly::inspect_preassembly_package,
+            commands::preassembly::import_preassembly_package,
+            commands::preassembly::list_preassembly_workspaces,
+            commands::preassembly::get_preassembly_workspace_state,
+            commands::preassembly::update_preassembly_meta,
+            commands::preassembly::set_preassembly_overrides,
+            commands::preassembly::upsert_preassembly_note,
+            commands::preassembly::delete_preassembly_note,
+            commands::preassembly::create_node_from_gap_note,
+            commands::preassembly::set_preassembly_node_task,
+            commands::preassembly::export_preassembly_workspace,
+            commands::preassembly::delete_preassembly_workspace,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

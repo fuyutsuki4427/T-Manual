@@ -164,7 +164,7 @@ impl Database {
             .collect::<Result<Vec<_>>>()?;
 
         let timestamp = now();
-        let tx = self.connection()?.unchecked_transaction()?;
+        let tx = mutation(self.connection()?)?;
         super::nodes::ensure_node(&tx, node_id)?;
         let mut next_order: i64 = tx.query_row(
             "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM node_parallel_images WHERE node_id = ?1",
@@ -235,7 +235,7 @@ impl Database {
         note: &str,
         expected_node_id: Option<i64>,
     ) -> Result<ParallelImageDto> {
-        let tx = self.connection()?.unchecked_transaction()?;
+        let tx = mutation(self.connection()?)?;
         let timestamp = now();
         let updated_rows = if let Some(node_id) = expected_node_id {
             tx.execute(
@@ -256,7 +256,7 @@ impl Database {
 
     pub fn delete_parallel_image(&self, id: i64, expected_node_id: Option<i64>) -> Result<()> {
         let conn = self.connection()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = mutation(conn)?;
         let node_id: i64 = require_row(
             tx.query_row(
                 "SELECT node_id FROM node_parallel_images WHERE id = ?1",

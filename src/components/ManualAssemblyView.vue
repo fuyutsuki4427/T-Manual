@@ -18,6 +18,7 @@ import {
   Layers,
   ListPlus,
   Loader2,
+  PackagePlus,
   Save,
   Search,
   SlidersHorizontal,
@@ -27,10 +28,11 @@ import {
   Trash2,
   X,
 } from 'lucide-vue-next';
-import { api, formatError } from '../services/tauri';
+import { api, formatError, preassemblyApi } from '../services/tauri';
 import type {
   AssemblyChapterPreviewDto,
   AssemblyVariableUsageDto,
+  DraftPreassemblyNoteInput,
   FragmentDetail,
   FragmentImageDto,
   ManualAssemblyPreviewResult,
@@ -43,6 +45,7 @@ import type {
 import { tagBadgeStyle } from '../utils/tags';
 import AssemblyTreeBranch from './AssemblyTreeBranch.vue';
 import FragmentImageGallery from './FragmentImageGallery.vue';
+import PreassemblySenderPanel from './preassembly/PreassemblySenderPanel.vue';
 
 const LAST_SELECTION_STORAGE_KEY = 't-manual:assembly-last-selection:v1';
 const ASSEMBLY_LAYOUT_STORAGE_KEY = 't-manual:assembly-layout-widths:v1';
@@ -62,6 +65,7 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
+  (e: 'restore-draft-settings', presetId: number | null, overrides: Record<string, string>): void;
   (e: 'change-preset', presetId: number | null): void;
   (e: 'open-preset-manager'): void;
   (e: 'update-override', variableId: number, value: string): void;
@@ -268,6 +272,7 @@ function loadSavedSelectionFromStorage(): SavedAssemblySelection | null {
 }
 
 function persistSelectionSnapshot() {
+  if (isPreassemblyMode.value) return;
   if (checkedIds.size === 0) return;
   const snapshot: SavedAssemblySelection = {
     checkedNodeIds: Array.from(checkedIds),
@@ -361,6 +366,291 @@ const orderedCheckedNodeIds = computed<number[]>(() => {
   return out;
 });
 
+// ==================== PM Pre-Assembly Sender Mode ====================
+const workMode = ref<'assembly' | 'preassembly'>('assembly');
+const isPreassemblyMode = computed(() => workMode.value === 'preassembly');
+const preassemblyTitle = ref('');
+const preassemblyGlobalNote = ref('');
+const preassemblyChapterNotes = reactive<Record<number, string>>({});
+const preassemblyGapNotes = ref<DraftPreassemblyNoteInput[]>([]);
+const preassemblyDraftSavedAt = ref<string | null>(null);
+const preassemblyDraftLoaded = ref(false);
+const readingDraft = ref(false);
+let normalSelection: number[] = [];
+let draftWrite = Promise.resolve(true);
+const exportingPreassembly = ref(false);
+let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let gapNoteSeq = 1;
+
+const orderedPreassemblySelectedNodes = computed<NodeSummary[]>(() => {
+  const out: NodeSummary[] = [];
+  function walk(list: TreeNode[]) {
+    for (const n of list) {
+      if (checkedIds.has(n.id)) {
+        const summary = nodeById.value.get(n.id);
+        if (summary) out.push(summary);
+      }
+      walk(n.children);
+    }
+  }
+  walk(treeRoots.value);
+  return out;
+});
+
+const preassemblySelectedParallelCount = computed(
+  () => orderedPreassemblySelectedNodes.value.filter((n) => n.kind === 'parallel').length
+);
+
+const preassemblyChapterNoteCounts = computed<Record<number, number>>(() => {
+  const map: Record<number, number> = {};
+  for (const [key, body] of Object.entries(preassemblyChapterNotes)) {
+    if (body.trim()) map[Number(key)] = 1;
+  }
+  return map;
+});
+
+function buildPreassemblyDraftNotes(): DraftPreassemblyNoteInput[] {
+  const notes: DraftPreassemblyNoteInput[] = [];
+  if (preassemblyGlobalNote.value.trim()) {
+    notes.push({
+      id: 'global-note',
+      kind: 'global',
+      body: preassemblyGlobalNote.value.trim(),
+    });
+  }
+  for (const [key, body] of Object.entries(preassemblyChapterNotes)) {
+    const trimmed = body.trim();
+    if (!trimmed) continue;
+    const nodeId = Number(key);
+    if (!nodeById.value.has(nodeId)) continue;
+    notes.push({
+      id: `chapter-${nodeId}`,
+      kind: 'chapter',
+      nodeId,
+      body: trimmed,
+    });
+  }
+  preassemblyGapNotes.value.forEach((gn, index) => {
+    const trimmed = gn.body.trim();
+    if (!trimmed) return;
+    notes.push({
+      id: gn.id ?? `gap-${index + 1}`,
+      kind: 'gap',
+      parentId: gn.parentId ?? null,
+      afterNodeId: gn.afterNodeId ?? null,
+      beforeNodeId: gn.beforeNodeId ?? null,
+      anchorPreference: gn.anchorPreference ?? 'before',
+      sortOrder: index,
+      body: trimmed,
+    });
+  });
+  return notes;
+}
+
+function scheduleSavePmDraft() {
+  if (!isPreassemblyMode.value || !preassemblyDraftLoaded.value) return;
+  if (draftSaveTimer) clearTimeout(draftSaveTimer);
+  draftSaveTimer = setTimeout(() => {
+    void savePmDraftNow();
+  }, 400);
+}
+
+function savePmDraftNow() {
+  if (draftSaveTimer) clearTimeout(draftSaveTimer);
+  draftSaveTimer = null;
+  if (!isPreassemblyMode.value || !preassemblyDraftLoaded.value) return draftWrite;
+  const nowIso = new Date().toISOString();
+  const draft = {
+    title: preassemblyTitle.value,
+    selectedNodeIds: orderedPreassemblySelectedNodes.value.map(n => n.id),
+    activePresetId: props.activePresetId,
+    overrides: { ...props.overrides },
+    notes: buildPreassemblyDraftNotes(),
+    updatedAt: nowIso,
+  };
+  draftWrite = draftWrite.then(async () => {
+    try {
+      await preassemblyApi.savePmDraft(draft);
+      preassemblyDraftSavedAt.value = nowIso;
+      return true;
+    } catch (err) {
+      emit('notify', { text: `预组草稿保存失败：${formatError(err)}`, kind: 'error' });
+      return false;
+    }
+  });
+  return draftWrite;
+}
+
+async function flushDraft() {
+  if (draftSaveTimer || !(await draftWrite)) return savePmDraftNow();
+  return true;
+}
+
+async function leavePreassemblyMode() {
+  if (!isPreassemblyMode.value || !(await flushDraft())) return;
+  workMode.value = 'assembly';
+  checkedIds.clear();
+  for (const id of normalSelection) checkedIds.add(id);
+  preassemblyDraftLoaded.value = false;
+}
+
+function resetDefaultPreassemblySelection() {
+  checkedIds.clear();
+  function walk(list: TreeNode[]) {
+    for (const n of list) {
+      if (n.kind === 'parallel') continue;
+      checkedIds.add(n.id);
+      walk(n.children);
+    }
+  }
+  walk(treeRoots.value);
+  const first = orderedPreassemblySelectedNodes.value[0];
+  if (first) previewNodeId.value = first.id;
+  scheduleSavePmDraft();
+}
+
+async function enterPreassemblyMode() {
+  if (readingDraft.value || isPreassemblyMode.value) return;
+  readingDraft.value = true;
+  try {
+    const draft = await preassemblyApi.loadPmDraft();
+    normalSelection = [...checkedIds];
+    workMode.value = 'preassembly';
+    preassemblyDraftLoaded.value = true;
+    if (draft) {
+      emit('restore-draft-settings', draft.activePresetId, draft.overrides);
+      preassemblyTitle.value = draft.title;
+      preassemblyGlobalNote.value = '';
+      for (const k of Object.keys(preassemblyChapterNotes)) delete preassemblyChapterNotes[Number(k)];
+      const gaps: DraftPreassemblyNoteInput[] = [];
+      for (const n of draft.notes) {
+        if (n.kind === 'global') {
+          preassemblyGlobalNote.value = n.body;
+        } else if (n.kind === 'chapter' && n.nodeId != null) {
+          preassemblyChapterNotes[n.nodeId] = n.body;
+        } else if (n.kind === 'gap') {
+          gaps.push({
+            ...n,
+            id: n.id ?? `gap-draft-${gapNoteSeq++}`,
+          });
+        }
+      }
+      preassemblyGapNotes.value = gaps;
+      preassemblyDraftSavedAt.value = draft.updatedAt || null;
+
+      const validIds = draft.selectedNodeIds.filter((id) => nodeById.value.has(id));
+      if (validIds.length > 0 || draft.selectedNodeIds.length === 0) {
+        checkedIds.clear();
+        for (const id of validIds) checkedIds.add(id);
+        previewNodeId.value = validIds[0] ?? null;
+        emit('notify', { text: `已恢复预组草稿（${validIds.length} 章）`, kind: 'info' });
+        return;
+      }
+    }
+    resetDefaultPreassemblySelection();
+  } catch (err) {
+    emit('notify', { text: `读取预组草稿失败：${formatError(err)}`, kind: 'error' });
+  } finally {
+    readingDraft.value = false;
+  }
+}
+
+watch([orderedPreassemblySelectedNodes, () => props.activePresetId, () => props.overrides],
+  scheduleSavePmDraft, { deep: true });
+
+function handleUpdateChapterNote(payload: { nodeId: number; body: string }) {
+  if (payload.body.trim()) {
+    preassemblyChapterNotes[payload.nodeId] = payload.body;
+  } else {
+    delete preassemblyChapterNotes[payload.nodeId];
+  }
+  scheduleSavePmDraft();
+}
+
+function handleAddGapNote(payload: {
+  parentId: number | null;
+  afterNodeId: number | null;
+  beforeNodeId: number | null;
+  anchorPreference: 'before' | 'after';
+  body: string;
+}) {
+  preassemblyGapNotes.value.push({
+    id: `gap-${Date.now()}-${gapNoteSeq++}`,
+    kind: 'gap',
+    parentId: payload.parentId,
+    afterNodeId: payload.afterNodeId,
+    beforeNodeId: payload.beforeNodeId,
+    anchorPreference: payload.anchorPreference,
+    sortOrder: preassemblyGapNotes.value.length,
+    body: payload.body,
+  });
+  scheduleSavePmDraft();
+}
+
+function handleUpdateGapNote(payload: { id: string; body: string }) {
+  const item = preassemblyGapNotes.value.find((g) => g.id === payload.id);
+  if (item) {
+    item.body = payload.body;
+    scheduleSavePmDraft();
+  }
+}
+
+function handleDeleteGapNote(id: string) {
+  preassemblyGapNotes.value = preassemblyGapNotes.value.filter((g) => g.id !== id);
+  scheduleSavePmDraft();
+}
+
+async function handleClearPmDraft() {
+  preassemblyTitle.value = '';
+  preassemblyGlobalNote.value = '';
+  for (const k of Object.keys(preassemblyChapterNotes)) delete preassemblyChapterNotes[Number(k)];
+  preassemblyGapNotes.value = [];
+  preassemblyDraftSavedAt.value = null;
+  resetDefaultPreassemblySelection();
+  if (!(await savePmDraftNow())) return;
+  emit('notify', { text: '已重置预组草稿与默认选章（全选普通章、不选并行章）', kind: 'info' });
+}
+
+async function handleExportPreassemblyPackage() {
+  const selectedIds = orderedPreassemblySelectedNodes.value.map((n) => n.id);
+  if (selectedIds.length === 0) {
+    emit('notify', { text: '请先勾选至少一个章节后再生成预组文件', kind: 'error' });
+    return;
+  }
+  const titleText = preassemblyTitle.value.trim() || `${activePreset.value?.name ?? ''}说明书预组`;
+  exportingPreassembly.value = true;
+  try {
+    const targetPath = await preassemblyApi.pickPreassemblySavePath(titleText);
+    if (!targetPath) return;
+    const res = await preassemblyApi.exportFromMaster({
+      title: titleText,
+      selectedNodeIds: selectedIds,
+      activePresetId: props.activePresetId,
+      overrides: { ...props.overrides },
+      notes: buildPreassemblyDraftNotes(),
+      targetPath,
+    });
+    await savePmDraftNow();
+    emit('notify', {
+      text: `已生成预组文件（${res.nodeCount} 章，${res.noteCount} 条备注，${(res.bytesLen / 1024).toFixed(1)} KB）：${res.path}`,
+      kind: 'success',
+    });
+  } catch (err) {
+    emit('notify', {
+      text: `生成预组文件失败：${formatError(err)}`,
+      kind: 'error',
+    });
+  } finally {
+    exportingPreassembly.value = false;
+  }
+}
+
+defineExpose({
+  enterPreassemblyMode,
+  exportingPreassembly,
+  flushDraft,
+});
+
 interface ParallelGroupInfo {
   parentId: number;
   parentTitle: string;
@@ -369,7 +659,7 @@ interface ParallelGroupInfo {
 }
 
 function collectSubtreeFragmentIds(node: TreeNode, includeParallel = false, out: number[] = []): number[] {
-  if (node.hasFragment) out.push(node.id);
+  if (isPreassemblyMode.value || node.hasFragment) out.push(node.id);
   for (const c of node.children) {
     if (includeParallel || c.kind !== 'parallel') {
       collectSubtreeFragmentIds(c, includeParallel, out);
@@ -460,6 +750,7 @@ function toggleNormalNode(node: TreeNode) {
     for (const id of ids) checkedIds.add(id);
   }
   previewNodeId.value = node.id;
+  scheduleSavePmDraft();
 }
 
 function toggleParallelOption(payload: { node: TreeNode; parentId: number }) {
@@ -488,6 +779,7 @@ function toggleParallelOption(payload: { node: TreeNode; parentId: number }) {
     for (const id of targetIds) checkedIds.add(id);
   }
   previewNodeId.value = node.id;
+  scheduleSavePmDraft();
 }
 
 function toggleParallelMulti(parentId: number) {
@@ -519,7 +811,7 @@ function selectAllNormalChapters() {
   function walk(list: TreeNode[]) {
     for (const n of list) {
       if (n.kind === 'parallel') continue;
-      if (n.hasFragment) checkedIds.add(n.id);
+      if (isPreassemblyMode.value || n.hasFragment) checkedIds.add(n.id);
       walk(n.children);
     }
   }
@@ -527,6 +819,7 @@ function selectAllNormalChapters() {
   if (orderedCheckedNodeIds.value.length > 0 && previewNodeId.value === null) {
     previewNodeId.value = orderedCheckedNodeIds.value[0];
   }
+  scheduleSavePmDraft();
 }
 
 function clearAllSelections() {
@@ -538,7 +831,7 @@ function selectChaptersByTag(tag: string) {
   function walk(list: TreeNode[], ancestorHasTag: boolean) {
     for (const n of list) {
       const hasTag = ancestorHasTag || n.tags.includes(tag);
-      if (hasTag && n.hasFragment) {
+      if (hasTag && (isPreassemblyMode.value || n.hasFragment)) {
         if (n.kind === 'parallel' && n.parentId !== null && !multiSelectParents.has(n.parentId)) {
           // Respect single-select: clear sibling parallels first
           const parent = treeNodeById.value.get(n.parentId);
@@ -750,7 +1043,8 @@ let assemblyPreviewSeq = 0;
 async function refreshAssemblyPreview() {
   const ids = orderedCheckedNodeIds.value;
   const seq = ++assemblyPreviewSeq;
-  if (ids.length === 0) {
+  if (ids.length === 0 || (isPreassemblyMode.value && previewMode.value !== 'flow')) {
+    loadingAssemblyPreview.value = false;
     assemblyPreview.value = null;
     return;
   }
@@ -793,7 +1087,7 @@ watch([previewMode, singleSubView], ([mode, sub]) => {
   }
 });
 
-watch(orderedCheckedNodeIds, (ids) => {
+watch([orderedCheckedNodeIds, () => !isPreassemblyMode.value || previewMode.value === 'flow'], ([ids]) => {
   void refreshAssemblyPreview();
   if (previewMode.value === 'flow' && flowSubView.value === 'html' && ids.length > 0) {
     void ensureFragmentsBatch(ids);
@@ -1152,6 +1446,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   persistSelectionSnapshot();
+  if (draftSaveTimer) void savePmDraftNow();
   if (refreshTimer) clearTimeout(refreshTimer);
   stopResize(false);
   resizeObserver?.disconnect();
@@ -1170,14 +1465,47 @@ onBeforeUnmount(() => {
     >
       <!-- Top Controls -->
       <div class="border-b border-slate-200 p-3 space-y-2.5">
+        <!-- Mode Switcher: Regular Assembly vs PM Pre-Assembly -->
+        <div class="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1 text-xs font-semibold">
+          <button
+            type="button"
+            class="inline-flex items-center justify-center gap-1 rounded-md py-1.5 transition-colors"
+            :class="
+              !isPreassemblyMode
+                ? 'bg-white text-blue-700 shadow-2xs'
+                : 'text-slate-600 hover:text-slate-900'
+            "
+            @click="leavePreassemblyMode"
+          >
+            <Layers class="h-3.5 w-3.5 shrink-0" />
+            常规组装
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center justify-center gap-1 rounded-md py-1.5 transition-colors"
+            :class="
+              isPreassemblyMode
+                ? 'bg-indigo-600 text-white shadow-2xs'
+                : 'text-slate-600 hover:text-indigo-700'
+            "
+            @click="enterPreassemblyMode()"
+          >
+            <PackagePlus class="h-3.5 w-3.5 shrink-0" />
+            发起预组
+          </button>
+        </div>
+
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex min-w-0 items-center gap-1.5">
-            <Layers class="h-4 w-4 shrink-0 text-blue-600" />
+            <Layers class="h-4 w-4 shrink-0" :class="isPreassemblyMode ? 'text-indigo-600' : 'text-blue-600'" />
             <h2 class="truncate text-xs font-semibold uppercase tracking-wider text-slate-700">
-              组装章节选择
+              {{ isPreassemblyMode ? '预组章节选择' : '组装章节选择' }}
             </h2>
-            <span class="shrink-0 rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-semibold text-blue-700">
-              已选 {{ orderedCheckedNodeIds.length }}
+            <span
+              class="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold"
+              :class="isPreassemblyMode ? 'bg-indigo-100 text-indigo-700' : 'bg-blue-100 text-blue-700'"
+            >
+              已选 {{ isPreassemblyMode ? orderedPreassemblySelectedNodes.length : orderedCheckedNodeIds.length }}
             </span>
           </div>
         </div>
@@ -1185,6 +1513,7 @@ onBeforeUnmount(() => {
         <!-- Primary Quick Actions (Restore Last / Select All Normal / Clear) -->
         <div class="flex flex-wrap items-center gap-1.5">
           <button
+            v-if="!isPreassemblyMode"
             type="button"
             class="inline-flex items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-[11px] font-medium transition-colors"
             :class="
@@ -1263,7 +1592,7 @@ onBeforeUnmount(() => {
             :class="treeFilter === 'selected' ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'"
             @click="treeFilter = 'selected'"
           >
-            已选 ({{ orderedCheckedNodeIds.length }})
+            已选 ({{ isPreassemblyMode ? orderedPreassemblySelectedNodes.length : orderedCheckedNodeIds.length }})
           </button>
           <button
             type="button"
@@ -1362,6 +1691,8 @@ onBeforeUnmount(() => {
           :multi-select-parents="multiSelectParents"
           :preview-node-id="previewNodeId"
           :highlighted-node-ids="highlightedNodeIdSet"
+          :allow-empty-selection="isPreassemblyMode"
+          :chapter-note-counts="isPreassemblyMode ? preassemblyChapterNoteCounts : undefined"
           @toggle-normal="toggleNormalNode"
           @toggle-parallel="toggleParallelOption"
           @toggle-parallel-multi="toggleParallelMulti"
@@ -1918,11 +2249,42 @@ onBeforeUnmount(() => {
       />
     </div>
 
-    <!-- ==================== RIGHT COLUMN: Unified Variables, Pre-flight & Export ==================== -->
+    <!-- ==================== RIGHT COLUMN: Unified Variables & Export OR PM Pre-Assembly Panel ==================== -->
     <aside
       :style="{ width: `${paneWidths.right}px` }"
       class="flex h-full min-w-0 shrink-0 flex-col bg-white"
     >
+      <PreassemblySenderPanel
+        v-if="isPreassemblyMode"
+        :title="preassemblyTitle"
+        :global-note="preassemblyGlobalNote"
+        :chapter-notes="preassemblyChapterNotes"
+        :gap-notes="preassemblyGapNotes"
+        :ordered-selected-nodes="orderedPreassemblySelectedNodes"
+        :focused-node="focusedNode"
+        :unselected-parallel-group-count="unselectedParallelGroups.length"
+        :selected-parallel-count="preassemblySelectedParallelCount"
+        :presets="presets"
+        :active-preset-id="activePresetId"
+        :variables="variables"
+        :overrides="overrides"
+        :draft-saved-at="preassemblyDraftSavedAt"
+        :exporting="exportingPreassembly"
+        @update:title="preassemblyTitle = $event; scheduleSavePmDraft()"
+        @update:global-note="preassemblyGlobalNote = $event; scheduleSavePmDraft()"
+        @update-chapter-note="handleUpdateChapterNote"
+        @add-gap-note="handleAddGapNote"
+        @update-gap-note="handleUpdateGapNote"
+        @delete-gap-note="handleDeleteGapNote"
+        @focus-node="previewNodeId = $event; previewMode = 'single'"
+        @change-preset="emit('change-preset', $event); scheduleSavePmDraft()"
+        @update-override="(id, val) => { emit('update-override', id, val); scheduleSavePmDraft(); }"
+        @open-preset-manager="emit('open-preset-manager')"
+        @reset-default-selection="resetDefaultPreassemblySelection"
+        @clear-draft="handleClearPmDraft"
+        @export-package="handleExportPreassemblyPackage"
+      />
+      <template v-else>
       <!-- Preset Header -->
       <div class="border-b border-slate-200 p-3.5 space-y-2">
         <div class="flex items-center justify-between gap-2">
@@ -2187,6 +2549,7 @@ onBeforeUnmount(() => {
           导入到按序复制队列
         </button>
       </div>
+      </template>
     </aside>
 
     <!-- Resize guard overlay (prevents sandboxed preview iframe from swallowing mousemove) -->

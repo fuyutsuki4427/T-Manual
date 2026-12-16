@@ -209,8 +209,8 @@ fn refresh_fragment_matches(conn: &Connection, fragment_id: i64, parsed: &Parsed
     if parsed.meta.editable {
         let candidates = collect(conn, &format!(
             "{BINDING_SELECT} WHERE b.mode = 'global_text'
-             AND instr((SELECT plain_text FROM fragments WHERE id = ?1), b.source_text) > 0"
-        ), [fragment_id], binding_row)?;
+             AND instr(?1, b.source_text) > 0"
+        ), [parsed.plain_text()], binding_row)?;
         for binding in candidates {
             store_match(conn, fragment_id, binding.id, global_match_count(parsed, &binding))?;
         }
@@ -503,7 +503,7 @@ fn detail(
             }),
         )?;
         for asset in &mut assets {
-            asset.data = storage::decode_asset(std::mem::take(&mut asset.data))?;
+            asset.data = storage::decode_preview_asset(std::mem::take(&mut asset.data))?;
         }
         let resolved = html_preview::resolve(html, assets);
         if html_preview::has_missing_images(&resolved) {
@@ -599,6 +599,20 @@ pub struct RenderedAssembly {
 }
 
 impl Database {
+    pub(crate) fn rebuild_all_global_matches(&self) -> Result<()> {
+        let tx = mutation(self.connection()?)?;
+        tx.execute("DELETE FROM fragment_global_matches", [])?;
+        let ids = collect(&tx, "SELECT id FROM fragments
+            WHERE EXISTS (SELECT 1 FROM variable_bindings WHERE mode = 'global_text')",
+            [], |row| row.get(0))?;
+        for id in ids {
+            let fragment = fragment_by_id(&tx, id)?;
+            refresh_fragment_matches(&tx, id, &rtf::parse(&fragment.raw))?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn get_fragment(&self, node_id: i64) -> Result<Option<FragmentDetail>> {
         self.get_fragment_with_picture_cache(node_id, |_, raw| Arc::new(rtf::extract_pictures(raw)))
     }
@@ -631,7 +645,7 @@ impl Database {
         let parsed = rtf::parse(raw);
         let hash = hex::encode(Sha256::digest(raw));
         let timestamp = now();
-        let mut tx = conn.unchecked_transaction()?;
+        let tx = mutation(conn)?;
         super::nodes::ensure_node(&tx, node_id)?;
         let overwritten = tx.prepare("SELECT 1 FROM fragments WHERE node_id = ?1")?.exists([node_id])?;
         storage::insert_blob(&tx, &hash, raw, &timestamp)?;
@@ -653,7 +667,7 @@ impl Database {
         tx.execute("UPDATE nodes SET updated_at = ?2 WHERE id = ?1", params![node_id, timestamp])?;
         if let Some(preview) = preview {
             let preview_result = (|| -> Result<()> {
-                let preview_tx = tx.savepoint()?;
+                let preview_tx = mutation(&tx)?;
                 preview_tx.execute("UPDATE fragments SET preview_html = ?2 WHERE id = ?1",
                     params![fragment_id, preview.html])?;
                 for asset in preview.assets {
@@ -687,7 +701,7 @@ impl Database {
 
     pub fn delete_fragment(&self, node_id: i64) -> Result<()> {
         let conn = self.connection()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = mutation(conn)?;
         if tx.execute("DELETE FROM fragments WHERE node_id = ?1", [node_id])? != 0 {
             tx.execute("UPDATE nodes SET updated_at = ?2 WHERE id = ?1", params![node_id, now()])?;
         }
@@ -840,7 +854,7 @@ impl Database {
         if input.source_text.is_empty() {
             return Err(AppError::invalid("Source text cannot be empty"));
         }
-        let tx = rusqlite::Transaction::new_unchecked(self.connection()?, rusqlite::TransactionBehavior::Immediate)?;
+        let tx = Mutation::new(self.connection()?, rusqlite::TransactionBehavior::Immediate)?;
         let fragment = fragment_by_id(&tx, input.fragment_id)?;
         super::library::ensure_variable(&tx, input.variable_id)?;
         let parsed = rtf::parse(&fragment.raw);
@@ -893,7 +907,7 @@ impl Database {
     }
 
     pub fn update_binding(&self, input: UpdateBindingInput) -> Result<UpdateBindingResult> {
-        let tx = rusqlite::Transaction::new_unchecked(self.connection()?, rusqlite::TransactionBehavior::Immediate)?;
+        let tx = Mutation::new(self.connection()?, rusqlite::TransactionBehavior::Immediate)?;
         let mut binding = binding_by_id(&tx, input.binding_id)?;
         let previous_mode = binding.mode;
         let previous_fragment_id = binding.fragment_id;
@@ -974,7 +988,7 @@ impl Database {
         &self, node_id: i64, decoupled: bool,
         get_or_extract: impl FnOnce(&str, &[u8]) -> Arc<Vec<ExtractedPicture>>,
     ) -> Result<FragmentDetail> {
-        let tx = self.connection()?.unchecked_transaction()?;
+        let tx = mutation(self.connection()?)?;
         changed(tx.execute(
             "UPDATE fragments SET global_decoupled = ?2 WHERE node_id = ?1",
             params![node_id, decoupled],
@@ -985,7 +999,7 @@ impl Database {
     }
 
     pub fn set_fragment_binding_excluded(&self, fragment_id: i64, binding_id: i64, excluded: bool) -> Result<()> {
-        let tx = self.connection()?.unchecked_transaction()?;
+        let tx = mutation(self.connection()?)?;
         require_row(tx.query_row("SELECT 1 FROM fragments WHERE id = ?1", [fragment_id], |_| Ok(())),
             "Fragment", fragment_id)?;
         if binding_by_id(&tx, binding_id)?.mode != BindingMode::GlobalText {
@@ -1003,7 +1017,7 @@ impl Database {
     pub fn rebind_stale_binding(
         &self, id: i64, segment_id: i64, char_start: usize, char_end: usize,
     ) -> Result<VariableBindingDto> {
-        let tx = self.connection()?.unchecked_transaction()?;
+        let tx = mutation(self.connection()?)?;
         let binding = binding_by_id(&tx, id)?;
         let fragment_id = binding.fragment_id.ok_or_else(|| {
             AppError::invalid("Only stale exact occurrence bindings can be rebound")
