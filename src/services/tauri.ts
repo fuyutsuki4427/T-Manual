@@ -52,6 +52,7 @@ import type {
   VariableDefDto,
   WordExportResult,
   WorkspaceTarget,
+  WordPageLayout,
 } from '../types/api';
 
 export function formatError(err: unknown): string {
@@ -227,7 +228,8 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
       overrides: Record<string, string> | null,
       targetPath: string,
       allowUnresolved = false,
-      lang?: string | null
+      lang?: string | null,
+      pageLayout?: WordPageLayout | null
     ) =>
       invoke<WordExportResult>('export_rendered_fragment_to_word', {
         target,
@@ -237,13 +239,15 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
         overrides,
         targetPath,
         allowUnresolved,
+        pageLayout: pageLayout ?? null,
       }),
     quickOpenFragmentInWord: (
       nodeId: number,
       presetId: number | null,
       overrides: Record<string, string> | null,
       allowUnresolved = false,
-      lang?: string | null
+      lang?: string | null,
+      pageLayout?: WordPageLayout | null
     ) =>
       invoke<QuickOpenWordResult>('quick_open_fragment_in_word', {
         target,
@@ -252,6 +256,7 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
         presetId,
         overrides,
         allowUnresolved,
+        pageLayout: pageLayout ?? null,
       }),
 
     // Manual Assembly
@@ -289,7 +294,8 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
       targetPath: string,
       allowUnresolved = false,
       lang?: string | null,
-      fallbackToDefaultLang = false
+      fallbackToDefaultLang = false,
+      pageLayout?: WordPageLayout | null
     ) =>
       invoke<ManualAssemblyExportResult>('export_assembled_manual_to_word', {
         target,
@@ -300,6 +306,7 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
         overrides,
         targetPath,
         allowUnresolved,
+        pageLayout: pageLayout ?? null,
       }),
 
     // Variables & Bindings

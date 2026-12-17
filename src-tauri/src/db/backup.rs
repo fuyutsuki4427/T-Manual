@@ -78,17 +78,27 @@ fn validate(conn: &Connection) -> Result<()> {
         return Err(invalid_backup(format!("SQLite integrity check failed: {}", results.join("; "))));
     }
     let has_kind = conn.prepare("SELECT 1 FROM pragma_table_info('nodes') WHERE name = 'kind'")?.exists([])?;
-    let node_columns = if has_kind {
-        "id,parent_id,sort_order,title,condition_note,tags_json,created_at,updated_at,kind"
-    } else {
-        "id,parent_id,sort_order,title,condition_note,tags_json,created_at,updated_at"
-    };
-    validate_table(conn, "nodes", node_columns)?;
+    let has_layout_columns = conn.prepare(
+        "SELECT 1 FROM pragma_table_info('nodes') WHERE name = 'layout_columns'",
+    )?.exists([])?;
+    let mut node_columns = String::from("id,parent_id,sort_order,title,condition_note,tags_json,created_at,updated_at");
+    if has_kind {
+        node_columns.push_str(",kind");
+    }
+    if has_layout_columns {
+        node_columns.push_str(",layout_columns");
+    }
+    validate_table(conn, "nodes", &node_columns)?;
     if has_kind && conn.prepare(
         "SELECT 1 FROM nodes WHERE kind IS NULL OR kind COLLATE BINARY NOT IN ('normal', 'parallel')
          OR (parent_id IS NULL AND kind = 'parallel')",
     )?.exists([])? {
         return Err(invalid_backup("Invalid chapter kind"));
+    }
+    if has_layout_columns && conn.prepare(
+        "SELECT 1 FROM nodes WHERE typeof(layout_columns) <> 'integer' OR layout_columns NOT IN (1, 2)",
+    )?.exists([])? {
+        return Err(invalid_backup("Invalid chapter layout columns"));
     }
     let has_decoupled = conn.prepare(
         "SELECT 1 FROM pragma_table_info('fragments') WHERE name = 'global_decoupled'",

@@ -526,6 +526,7 @@ struct AssemblyChapter {
     node_id: i64,
     title: String,
     kind: NodeKind,
+    layout_columns: i64,
     condition_note: String,
     tags: Vec<String>,
     has_preview_html: bool,
@@ -541,7 +542,8 @@ struct AssemblySelection {
 fn assembly_chapters(conn: &Connection, node_ids: &[i64], lang: &str, fallback: bool) -> Result<AssemblySelection> {
     let mut select = conn.prepare_cached(
         "SELECT n.title, n.kind, n.condition_note, n.tags_json, f.id, d.id,
-                CASE WHEN f.id IS NOT NULL THEN f.preview_html ELSE d.preview_html END IS NOT NULL
+                CASE WHEN f.id IS NOT NULL THEN f.preview_html ELSE d.preview_html END IS NOT NULL,
+                n.layout_columns
          FROM nodes n
          LEFT JOIN fragments f ON f.node_id = n.id AND f.lang = ?2
          LEFT JOIN fragments d ON d.node_id = n.id AND d.lang = ?3 AND f.id IS NULL
@@ -566,7 +568,7 @@ fn assembly_chapters(conn: &Connection, node_ids: &[i64], lang: &str, fallback: 
             };
             Ok(Some((AssemblyChapter {
                 fragment_id, node_id, title: row.get(0)?, kind, condition_note: row.get(2)?,
-                tags: json_column(row, 3)?, has_preview_html: row.get(6)?,
+                tags: json_column(row, 3)?, has_preview_html: row.get(6)?, layout_columns: row.get(7)?,
             }, target_id.is_none())))
         }).optional()?.flatten();
         match row {
@@ -609,12 +611,18 @@ fn assembly_variables(
     Ok((values, variables))
 }
 
+#[derive(Debug, PartialEq)]
+pub struct RenderedAssemblyChapter {
+    pub rtf: Vec<u8>,
+    pub layout_columns: u8,
+}
+
 #[derive(Debug)]
 pub struct RenderedAssembly {
     pub lang: String,
     pub missing_lang_node_ids: Vec<i64>,
     pub fallback_node_ids: Vec<i64>,
-    pub rtf_chapters: Vec<Vec<u8>>,
+    pub chapters: Vec<RenderedAssemblyChapter>,
     pub chapter_count: usize,
     pub total_replaced_count: usize,
     pub total_shape_replaced_count: usize,
@@ -940,6 +948,7 @@ impl Database {
             }
             chapters.push(AssemblyChapterPreviewDto {
                 node_id: chapter.node_id, title: chapter.title, kind: chapter.kind,
+                layout_columns: chapter.layout_columns,
                 condition_note: chapter.condition_note, tags: chapter.tags,
                 has_preview_html: chapter.has_preview_html,
                 ok: preview.ok, replaced_count: preview.replaced_count,
@@ -989,7 +998,7 @@ impl Database {
             return Err(AppError::invalid("请至少选择一个已录入内容的章节进行组装"));
         }
         let (values, _) = assembly_variables(conn, preset_id, overrides)?;
-        let mut rtf_chapters = Vec::with_capacity(selection.chapters.len());
+        let mut chapters = Vec::with_capacity(selection.chapters.len());
         let mut total_replaced_count = 0;
         let mut total_shape_replaced_count = 0;
         let mut warnings = Vec::new();
@@ -1004,7 +1013,10 @@ impl Database {
             let (mut bytes, result) = rendered.into_copy(allow_unresolved)
                 .map_err(|error| AppError::new(&error.code, format!("章节「{title}」{}", error.message)))?;
             rtf::prepare_clipboard(&mut bytes);
-            rtf_chapters.push(bytes);
+            chapters.push(RenderedAssemblyChapter {
+                rtf: bytes,
+                layout_columns: validate_layout_columns(chapter.layout_columns)?,
+            });
             total_replaced_count += result.replaced_count;
             total_shape_replaced_count += result.shape_replaced_count;
             warnings.extend(result.warnings.into_iter().map(|warning| format!("「{title}」{warning}")));
@@ -1012,7 +1024,7 @@ impl Database {
         Ok(RenderedAssembly {
             lang, missing_lang_node_ids: selection.missing_lang_node_ids,
             fallback_node_ids: selection.fallback_node_ids,
-            chapter_count: rtf_chapters.len(), rtf_chapters, total_replaced_count,
+            chapter_count: chapters.len(), chapters, total_replaced_count,
             total_shape_replaced_count, warnings,
         })
     }

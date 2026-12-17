@@ -34,11 +34,30 @@ export interface UpsertLanguageInput {
   sortOrder?: number | null;
 }
 
+export type LayoutColumns = 1 | 2;
+export type WordPaperSize = 'a4' | 'a5' | 'b5' | 'letter';
+export type WordPageOrientation = 'portrait' | 'landscape';
+export type WordSectionBreakMode = 'continuous' | 'next_page';
+
+export interface WordPageLayout {
+  paperSize: WordPaperSize;
+  orientation: WordPageOrientation;
+  marginTopCm: number;
+  marginBottomCm: number;
+  marginLeftCm: number;
+  marginRightCm: number;
+  gutterCm: number;
+  columnSpacingCm: number;
+  columnLineBetween: boolean;
+  sectionBreakMode: WordSectionBreakMode;
+}
+
 export interface NodeSummary {
   id: number;
   parentId: number | null;
   sortOrder: number;
   kind: NodeKind;
+  layoutColumns: LayoutColumns;
   title: string;
   conditionNote: string;
   tags: string[];
@@ -65,6 +84,7 @@ export interface TreeNode extends NodeSummary {
 export interface CreateNodeInput {
   parentId?: number | null;
   kind?: NodeKind;
+  layoutColumns?: LayoutColumns;
   title: string;
   conditionNote?: string;
   tags?: string[];
@@ -73,6 +93,7 @@ export interface CreateNodeInput {
 export interface UpdateNodeInput {
   id: number;
   kind?: NodeKind;
+  layoutColumns?: LayoutColumns;
   title?: string;
   conditionNote?: string;
   tags?: string[];
@@ -369,6 +390,7 @@ export interface AssemblyChapterPreviewDto {
   nodeId: number;
   title: string;
   kind: NodeKind;
+  layoutColumns: LayoutColumns;
   conditionNote: string;
   tags: string[];
   hasPreviewHtml: boolean;

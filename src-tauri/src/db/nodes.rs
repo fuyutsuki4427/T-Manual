@@ -1,6 +1,6 @@
 use super::*;
 use super::languages::{normalize_lang, DEFAULT_LANG};
-use crate::models::{BatchCreateNodesInput, BatchCreateNodesResult, CreateNodeInput, MoveNodeInput, NodeKind, NodeSummary, UpdateNodeInput};
+use crate::models::{validate_layout_columns, BatchCreateNodesInput, BatchCreateNodesResult, CreateNodeInput, MoveNodeInput, NodeKind, NodeSummary, UpdateNodeInput};
 use crate::rtf::PARSER_VERSION;
 use rusqlite::params;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
@@ -13,6 +13,12 @@ pub(super) fn migrate_nodes(conn: &Connection) -> Result<()> {
         tx.execute_batch(
             "ALTER TABLE nodes ADD COLUMN kind TEXT NOT NULL DEFAULT 'normal'
              CHECK(kind IN ('normal','parallel'))",
+        )?;
+    }
+    if !tx.prepare("SELECT 1 FROM pragma_table_info('nodes') WHERE name = 'layout_columns'")?.exists([])? {
+        tx.execute_batch(
+            "ALTER TABLE nodes ADD COLUMN layout_columns INTEGER NOT NULL DEFAULT 1
+             CHECK (layout_columns IN (1, 2))",
         )?;
     }
     tx.commit()?;
@@ -59,7 +65,8 @@ SELECT n.id, n.parent_id, n.sort_order, n.title, n.condition_note, n.tags_json,
        coalesce((SELECT sum(m.match_count) FROM fragment_global_matches m WHERE m.fragment_id = f.id), 0),
        (SELECT count(*) FROM fragment_global_exclusions e JOIN fragment_global_matches m
           ON m.fragment_id = e.fragment_id AND m.binding_id = e.binding_id
-        WHERE e.fragment_id = f.id AND m.match_count > 0)
+        WHERE e.fragment_id = f.id AND m.match_count > 0),
+       n.layout_columns
 FROM nodes n LEFT JOIN fragments f ON f.node_id = n.id AND f.lang = ?2";
 
 fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeSummary> {
@@ -82,7 +89,7 @@ fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeSummary> {
         global_decoupled: row.get(14)?, global_affected_count: row.get(16)?,
         global_potential_count: row.get(17)?, decoupled_global_binding_count: row.get(18)?,
         stale_binding_count: row.get(8)?, plain_preview: row.get(9)?,
-        created_at: row.get(10)?, updated_at: row.get(11)?, kind,
+        created_at: row.get(10)?, updated_at: row.get(11)?, kind, layout_columns: row.get(19)?,
     })
 }
 
@@ -167,8 +174,8 @@ fn change_node_tags(
 
 fn duplicate_one(conn: &Connection, source: i64, parent: Option<i64>, timestamp: &str) -> Result<i64> {
     conn.execute(
-        "INSERT INTO nodes(parent_id, sort_order, title, condition_note, tags_json, created_at, updated_at, kind)
-            SELECT ?2, sort_order, title, condition_note, tags_json, ?3, ?3, kind FROM nodes WHERE id = ?1",
+        "INSERT INTO nodes(parent_id, sort_order, title, condition_note, tags_json, created_at, updated_at, kind, layout_columns)
+            SELECT ?2, sort_order, title, condition_note, tags_json, ?3, ?3, kind, layout_columns FROM nodes WHERE id = ?1",
         params![source, parent, timestamp],
     )?;
     let id = conn.last_insert_rowid();
@@ -233,12 +240,22 @@ impl Database {
         self.list_nodes_for_lang(None)
     }
 
+    pub fn node_layout_columns(&self, id: i64) -> Result<u8> {
+        let columns = require_row(
+            self.connection()?.query_row("SELECT layout_columns FROM nodes WHERE id = ?1", [id], |row| row.get(0)),
+            "Node",
+            id,
+        )?;
+        validate_layout_columns(columns)
+    }
+
     pub fn list_nodes_for_lang(&self, lang: Option<&str>) -> Result<Vec<NodeSummary>> {
         list_nodes_for_lang(self.connection()?, &normalize_lang(lang))
     }
 
     pub fn create_node(&self, input: CreateNodeInput) -> Result<NodeSummary> {
         ensure_named(&input.title, "Title")?;
+        let layout_columns = validate_layout_columns(input.layout_columns.unwrap_or(1))?;
         let kind = input.kind.unwrap_or_default();
         if input.parent_id.is_none() && kind == NodeKind::Parallel {
             return Err(AppError::invalid(PARALLEL_ROOT_ERROR));
@@ -251,10 +268,10 @@ impl Database {
         let siblings = siblings(&tx, input.parent_id)?;
         order_siblings(&tx, &siblings, &timestamp)?;
         tx.execute(
-            "INSERT INTO nodes(parent_id, sort_order, title, condition_note, tags_json, created_at, updated_at, kind)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+            "INSERT INTO nodes(parent_id, sort_order, title, condition_note, tags_json, created_at, updated_at, kind, layout_columns)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)",
             params![input.parent_id, siblings.len() as i64, input.title, input.condition_note.unwrap_or_default(),
-                serde_json::to_string(&normalize_tags(input.tags.unwrap_or_default()))?, timestamp, kind.as_str()],
+                serde_json::to_string(&normalize_tags(input.tags.unwrap_or_default()))?, timestamp, kind.as_str(), layout_columns],
         )?;
         let summary = node(&tx, tx.last_insert_rowid())?;
         tx.commit()?;
@@ -324,6 +341,7 @@ impl Database {
         if let Some(title) = &input.title {
             ensure_named(title, "Title")?;
         }
+        let layout_columns = input.layout_columns.map(validate_layout_columns).transpose()?;
         let tx = mutation(self.connection()?)?;
         if input.kind == Some(NodeKind::Parallel) {
             let parent_id: Option<i64> = require_row(tx.query_row(
@@ -335,10 +353,11 @@ impl Database {
         }
         changed(tx.execute(
             "UPDATE nodes SET title = coalesce(?2, title), condition_note = coalesce(?3, condition_note),
-                    tags_json = coalesce(?4, tags_json), kind = coalesce(?5, kind), updated_at = ?6 WHERE id = ?1",
+                    tags_json = coalesce(?4, tags_json), kind = coalesce(?5, kind), updated_at = ?6,
+                    layout_columns = coalesce(?7, layout_columns) WHERE id = ?1",
             params![input.id, input.title, input.condition_note,
                 input.tags.map(|tags| serde_json::to_string(&normalize_tags(tags))).transpose()?,
-                input.kind.map(NodeKind::as_str), now()],
+                input.kind.map(NodeKind::as_str), now(), layout_columns],
         )?, "Node", input.id)?;
         let summary = node(&tx, input.id)?;
         tx.commit()?;

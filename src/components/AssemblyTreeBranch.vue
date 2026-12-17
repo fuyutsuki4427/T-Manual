@@ -203,6 +203,13 @@ function hasAnySelectableFragment(node: TreeNode): boolean {
                 {{ seg.node.title }}
               </span>
               <span
+                v-if="seg.node.layoutColumns === 2"
+                class="shrink-0 rounded bg-indigo-50 px-1 py-0.2 text-[10px] font-semibold text-indigo-700 ring-1 ring-indigo-200/80"
+                title="该章节已预设 Word 两栏排版"
+              >
+                两栏
+              </span>
+              <span
                 v-if="seg.node.hasFragment && seg.node.globalDecoupled"
                 class="shrink-0 rounded bg-orange-100 px-1 py-0.2 text-[10px] font-medium text-orange-800"
                 title="已整体解耦全文变量"
@@ -408,6 +415,13 @@ function hasAnySelectableFragment(node: TreeNode): boolean {
                     :class="isParallelOptionSelected(pNode) ? 'font-semibold text-violet-950' : ''"
                   >
                     {{ pNode.title }}
+                  </span>
+                  <span
+                    v-if="pNode.layoutColumns === 2"
+                    class="shrink-0 rounded bg-indigo-50 px-1 py-0.2 text-[10px] font-semibold text-indigo-700 ring-1 ring-indigo-200/80"
+                    title="该章节已预设 Word 两栏排版"
+                  >
+                    两栏
                   </span>
                   <span
                     v-if="pNode.hasFragment && pNode.globalDecoupled"

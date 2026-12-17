@@ -42,10 +42,16 @@ import type {
   UpdateBindingInput,
   UpdateNodeInput,
   UpsertLanguageInput,
+  LayoutColumns,
   UpsertVariableInput,
   VariableBindingDto,
   VariableDefDto,
 } from './types/api';
+import {
+  sanitizeWordPageLayout,
+  useWordPageLayout,
+  validateWordPageLayout,
+} from './utils/wordLayout';
 import ChapterTree from './components/ChapterTree.vue';
 import FragmentWorkspace from './components/FragmentWorkspace.vue';
 import VariablePanel from './components/VariablePanel.vue';
@@ -67,6 +73,7 @@ const api = workspaceId
   : masterApi;
 provideWorkspaceApi(computed(() => api));
 const appInfo = ref<AppInfo | null>(null);
+const { wordPageLayout } = useWordPageLayout();
 const nodes = ref<NodeSummary[]>([]);
 const variables = ref<VariableDefDto[]>([]);
 const presets = ref<PresetDto[]>([]);
@@ -222,13 +229,25 @@ async function leaveProject() {
 
 async function exportProjectWord() {
   if (!projectState.value || exporting.value) return;
+  const layoutError = validateWordPageLayout(wordPageLayout.value);
+  if (layoutError) {
+    notify(`页面格式设置无效：${layoutError}`, 'error');
+    return;
+  }
   exporting.value = true;
   try {
     if (!(await project.flush())) return;
     const path = await api.pickAssemblyWordSavePath(projectState.value.summary.title);
     if (!path) return;
     const result = await api.exportAssembledManualToWord(
-      wordIds.value, activePresetId.value, getOverridesPayload(), path, false, activeLang.value
+      wordIds.value,
+      activePresetId.value,
+      getOverridesPayload(),
+      path,
+      false,
+      activeLang.value,
+      false,
+      sanitizeWordPageLayout(wordPageLayout.value)
     );
     notify(`已导出 ${result.chapterCount} 章至 ${result.path}`, 'success');
     for (const warning of result.warnings) notify(warning, 'info');
@@ -688,6 +707,26 @@ async function handleUpdateNode(input: UpdateNodeInput) {
     notify('章节信息已更新', 'success');
   } catch (err) {
     notify(`更新失败：${formatError(err)}`, 'error');
+  }
+}
+
+async function handleUpdateNodeColumns(payload: { nodeId: number; layoutColumns: LayoutColumns }) {
+  try {
+    const updated = await api.updateNode({
+      id: payload.nodeId,
+      layoutColumns: payload.layoutColumns,
+    });
+    nodes.value = nodes.value.map((n) =>
+      n.id === updated.id
+        ? { ...n, layoutColumns: updated.layoutColumns, updatedAt: updated.updatedAt }
+        : n
+    );
+    notify(
+      `已将章节「${updated.title}」设为${updated.layoutColumns === 2 ? '两栏' : '单栏'}排版`,
+      'success'
+    );
+  } catch (err) {
+    notify(`更新章节分栏失败：${formatError(err)}`, 'error');
   }
 }
 
@@ -1178,6 +1217,12 @@ async function handleExportWord() {
   const defaultBaseName =
     activePresetId.value !== null ? `${nodeTitle}-${activePresetName.value}` : nodeTitle;
 
+  const layoutError = validateWordPageLayout(wordPageLayout.value);
+  if (layoutError) {
+    notify(`页面格式设置无效：${layoutError}`, 'error');
+    return;
+  }
+
   try {
     const targetPath = await api.pickWordSavePath(defaultBaseName);
     if (!targetPath) return;
@@ -1189,7 +1234,8 @@ async function handleExportWord() {
       getOverridesPayload(),
       targetPath,
       allowUnresolved,
-      activeLang.value
+      activeLang.value,
+      sanitizeWordPageLayout(wordPageLayout.value)
     );
     const fileName = res.path.split(/[\\/]/).pop() || res.path;
     const shapeInfo = res.shapeReplacedCount > 0 ? `，含 ${res.shapeReplacedCount} 处组合图标注` : '';
@@ -1225,6 +1271,12 @@ async function handleQuickOpenWord() {
     allowUnresolved = true;
   }
 
+  const layoutError = validateWordPageLayout(wordPageLayout.value);
+  if (layoutError) {
+    notify(`页面格式设置无效：${layoutError}`, 'error');
+    return;
+  }
+
   const targetNodeId = selectedNodeId.value;
   const nodeTitle = selectedNode.value?.title?.trim() || '当前章节';
   try {
@@ -1234,7 +1286,8 @@ async function handleQuickOpenWord() {
       activePresetId.value,
       getOverridesPayload(),
       allowUnresolved,
-      activeLang.value
+      activeLang.value,
+      sanitizeWordPageLayout(wordPageLayout.value)
     );
     const cleanupNotes: string[] = [];
     if (res.cleanedTempCount > 0) {
@@ -1935,6 +1988,7 @@ onBeforeUnmount(() => {
           @select-binding="activeBindingId = $event"
           @toggle-fragment-decoupled="handleToggleFragmentDecoupled"
           @manage-tags="workspaceId ? taskTreeRef?.openTagEditorForNode($event) : treeRef?.openTagEditor($event)"
+          @update-node-columns="handleUpdateNodeColumns"
           @parallel-images-changed="handleParallelImagesChanged"
           @notify="notify($event.text, $event.kind)"
         />
@@ -2018,6 +2072,7 @@ onBeforeUnmount(() => {
       @update-variable-description="handleUpdateVariableDescription"
       @send-to-queue="handleReplaceCopyQueueFromAssembly"
       @jump-to-editor="handleJumpToEditor"
+      @update-node-columns="handleUpdateNodeColumns"
       @notify="notify($event.text, $event.kind)"
     />
 

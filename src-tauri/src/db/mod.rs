@@ -53,7 +53,8 @@ CREATE TABLE IF NOT EXISTS nodes(
     tags_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    kind TEXT NOT NULL DEFAULT 'normal' CHECK(kind IN ('normal','parallel'))
+    kind TEXT NOT NULL DEFAULT 'normal' CHECK(kind IN ('normal','parallel')),
+    layout_columns INTEGER NOT NULL DEFAULT 1 CHECK (layout_columns IN (1, 2))
 );
 CREATE TABLE IF NOT EXISTS preview_assets(
     content_hash TEXT PRIMARY KEY,
@@ -147,13 +148,12 @@ impl Database {
                 error.into()
             }
         })?;
-        nodes::migrate_nodes(&conn)?;
-        parallel_images::migrate_parallel_images(&conn)?;
-        languages::migrate_languages(&conn)?;
-        storage::migrate_storage(&conn)?;
-        fragments::refresh_non_editable_metadata(&conn)?;
-        fragments::migrate_global_bindings(&conn)?;
+        run_migrations(&conn)?;
         Ok(Self { conn: Some(conn), capture_staging_attached: Default::default(), path: path.to_owned() })
+    }
+
+    pub(super) fn run_migrations_on(conn: &Connection) -> Result<()> {
+        run_migrations(conn)
     }
 
     pub(crate) fn connection(&self) -> Result<&Connection> {
@@ -222,6 +222,16 @@ pub(crate) fn open_connection(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     configure(&conn)?;
     Ok(conn)
+}
+
+fn run_migrations(conn: &Connection) -> Result<()> {
+    nodes::migrate_nodes(conn)?;
+    parallel_images::migrate_parallel_images(conn)?;
+    languages::migrate_languages(conn)?;
+    storage::migrate_storage(conn)?;
+    fragments::refresh_non_editable_metadata(conn)?;
+    fragments::migrate_global_bindings(conn)?;
+    Ok(())
 }
 
 fn configure(conn: &Connection) -> rusqlite::Result<()> {

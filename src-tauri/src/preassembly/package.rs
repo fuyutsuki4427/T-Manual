@@ -88,8 +88,14 @@ struct PackNode {
     condition_note: String,
     tags: Vec<String>,
     kind: String,
+    #[serde(default = "default_layout_columns")]
+    layout_columns: i64,
     created_at: String,
     updated_at: String,
+}
+
+fn default_layout_columns() -> i64 {
+    1
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -292,11 +298,11 @@ fn snapshot(
     let conn = db.connection()?;
     let mut payloads = BTreeMap::new();
     document.nodes = collect(conn,
-        "SELECT id, parent_id, sort_order, title, condition_note, tags_json, kind, created_at, updated_at
+        "SELECT id, parent_id, sort_order, title, condition_note, tags_json, kind, created_at, updated_at, layout_columns
          FROM nodes ORDER BY id", [], |row| Ok(PackNode {
             id: row.get(0)?, parent_id: row.get(1)?, sort_order: row.get(2)?, title: row.get(3)?,
             condition_note: row.get(4)?, tags: json_column(row, 5)?, kind: row.get(6)?,
-            created_at: row.get(7)?, updated_at: row.get(8)?,
+            created_at: row.get(7)?, updated_at: row.get(8)?, layout_columns: row.get(9)?,
         }))?;
     let content_ids = if let Some(selected) = selected {
         let parents: HashMap<_, _> = document.nodes.iter().map(|node| (node.id, node.parent_id)).collect();
@@ -501,6 +507,9 @@ impl Package {
     fn validate_references(&self) -> Result<()> {
         let doc = &self.document;
         parent_first(&doc.nodes)?;
+        for node in &doc.nodes {
+            validate_layout_columns(node.layout_columns).map_err(|error| invalid(error.message))?;
+        }
         let preview_hashes: HashSet<_> = doc.preview_assets.iter().map(|asset| &asset.content_hash).collect();
         let mut language_codes = HashSet::new();
         for language in &doc.languages {
@@ -559,10 +568,10 @@ impl Package {
         let tx = db.connection()?.unchecked_transaction()?;
         for node in parent_first(&doc.nodes)? {
             tx.execute(
-                "INSERT INTO nodes(id, parent_id, sort_order, title, condition_note, tags_json, kind, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO nodes(id, parent_id, sort_order, title, condition_note, tags_json, kind, created_at, updated_at, layout_columns)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![node.id, node.parent_id, node.sort_order, node.title, node.condition_note,
-                    serde_json::to_string(&node.tags)?, node.kind, node.created_at, node.updated_at],
+                    serde_json::to_string(&node.tags)?, node.kind, node.created_at, node.updated_at, node.layout_columns],
             )?;
         }
         for language in &doc.languages {

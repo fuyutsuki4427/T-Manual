@@ -14,6 +14,7 @@ const IMAGE: &[u8] = b"\x89PNG\r\n\x1a\nfixture image data";
 
 fn chapter(db: &Database, parent_id: Option<i64>, title: &str, kind: NodeKind) -> i64 {
     db.create_node(CreateNodeInput {
+        layout_columns: None,
         parent_id, kind: Some(kind), title: title.into(),
         condition_note: Some("condition".into()), tags: Some(vec!["original".into(), "技术".into()]),
     }).unwrap().id
@@ -232,6 +233,7 @@ fn routed_mutations_are_atomic_and_do_not_touch_master() {
     f.state.with_db_write(&target, |db| {
         db.rename_node_tag("original", "isolated")?;
         db.update_node(UpdateNodeInput {
+            layout_columns: None,
             id: f.first, kind: None, title: Some("Edited title".into()), condition_note: None, tags: None,
         })?;
         db.save_fragment(f.first, br"{\rtf1 changed fragment}", None, vec![], vec![])?;
@@ -576,12 +578,26 @@ fn multilingual_package_round_trip_preserves_custom_languages_and_fragments() {
 fn legacy_package_without_language_fields_imports_default_fragments() {
     let f = Fixture::new();
     let mut entries = zip_entries(&f.path);
+    edit_package_document(&mut entries, |document| {
+        document.as_object_mut().unwrap().remove("languages").unwrap();
+        for fragment in document["fragments"].as_array_mut().unwrap() {
+            fragment.as_object_mut().unwrap().remove("lang").unwrap();
+        }
+    });
+    write_zip(&f.path.with_file_name("legacy.tmpre"), &entries);
+    let workspace = f.state.import_preassembly_package(&f.path.with_file_name("legacy.tmpre"), false).unwrap();
+    f.state.with_workspace(&workspace.workspace_id, |db| {
+        assert_eq!(db.get_fragment(f.first)?.unwrap().lang, "zh");
+        assert_eq!(db.raw_fragment(f.first)?, RTF);
+        assert_eq!(db.list_languages()?.len(), 6);
+        Ok(())
+    }).unwrap();
+}
+
+fn edit_package_document(entries: &mut [(String, Vec<u8>)], edit: impl FnOnce(&mut Value)) {
     let bytes = &mut entries.iter_mut().find(|(name, _)| name == "preassembly.json").unwrap().1;
     let mut document: Value = serde_json::from_slice(bytes).unwrap();
-    document.as_object_mut().unwrap().remove("languages").unwrap();
-    for fragment in document["fragments"].as_array_mut().unwrap() {
-        fragment.as_object_mut().unwrap().remove("lang").unwrap();
-    }
+    edit(&mut document);
     *bytes = serde_json::to_vec(&document).unwrap();
     let size = bytes.len();
     let hash = sha256(bytes);
@@ -592,12 +608,64 @@ fn legacy_package_without_language_fields_imports_default_fragments() {
     entry["size"] = json!(size);
     entry["sha256"] = json!(hash);
     *bytes = serde_json::to_vec(&manifest).unwrap();
-    write_zip(&f.path.with_file_name("legacy.tmpre"), &entries);
-    let workspace = f.state.import_preassembly_package(&f.path.with_file_name("legacy.tmpre"), false).unwrap();
+}
+
+#[test]
+fn package_round_trips_layout_columns_and_defaults_legacy_nodes() {
+    let f = Fixture::new();
+    f.state.with_db_write(&WorkspaceTarget::Master, |db| {
+        db.update_node(UpdateNodeInput {
+            id: f.first, layout_columns: Some(2), title: None, kind: None, condition_note: None, tags: None,
+        })
+    }).unwrap();
+    let path = f.path.with_file_name("columns.tmpre");
+    f.state.export_preassembly_from_master(export_input(&path, vec![f.first])).unwrap();
+    let workspace = f.state.import_preassembly_package(&path, false).unwrap();
     f.state.with_workspace(&workspace.workspace_id, |db| {
-        assert_eq!(db.get_fragment(f.first)?.unwrap().lang, "zh");
-        assert_eq!(db.raw_fragment(f.first)?, RTF);
-        assert_eq!(db.list_languages()?.len(), 6);
+        assert_eq!(db.node_layout_columns(f.root)?, 1);
+        assert_eq!(db.node_layout_columns(f.first)?, 2);
         Ok(())
     }).unwrap();
+
+    let mut entries = zip_entries(&path);
+    edit_package_document(&mut entries, |document| {
+        for node in document["nodes"].as_array_mut().unwrap() {
+            let columns = node.as_object_mut().unwrap().remove("layoutColumns").unwrap();
+            assert_eq!(columns, if node["id"] == f.first { 2 } else { 1 });
+        }
+    });
+    let legacy_path = f.path.with_file_name("legacy-columns.tmpre");
+    write_zip(&legacy_path, &entries);
+    let legacy = f.state.import_preassembly_package(&legacy_path, true).unwrap();
+    f.state.with_workspace(&legacy.workspace_id, |db| {
+        assert_eq!(db.node_layout_columns(f.first)?, 1);
+        Ok(())
+    }).unwrap();
+
+    edit_package_document(&mut entries, |document| document["nodes"][0]["layoutColumns"] = json!(3));
+    let invalid_path = f.path.with_file_name("invalid-columns.tmpre");
+    write_zip(&invalid_path, &entries);
+    let error = f.state.import_preassembly_package(&invalid_path, true).unwrap_err();
+    assert_eq!(error.message, "章节分栏仅支持单栏(1)或两栏(2)");
+}
+
+#[test]
+fn opening_existing_preassembly_workspace_migrates_missing_layout_columns() {
+    let f = Fixture::new();
+    let workspace = f.import();
+    let db_path = f._dir.path().join("preassemblies").join(&workspace.workspace_id).join("workspace.db");
+
+    // Simulate a pre-upgrade local preassembly workspace database lacking nodes.layout_columns.
+    let restarted_before = {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF; ALTER TABLE nodes DROP COLUMN layout_columns;").unwrap();
+        let master = Database::open(&f._dir.path().join("tmanual.db")).unwrap();
+        AppState::from_master(master)
+    };
+
+    let nodes = restarted_before
+        .with_workspace(&workspace.workspace_id, |db| db.list_nodes())
+        .unwrap();
+    assert!(!nodes.is_empty());
+    assert!(nodes.iter().all(|node| node.layout_columns == 1));
 }

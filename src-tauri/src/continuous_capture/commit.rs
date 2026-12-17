@@ -215,6 +215,7 @@ fn write_items_create_children(
         }
         let content = store.content(&item.id)?;
         let node = db.create_node(CreateNodeInput {
+            layout_columns: None,
             parent_id,
             kind: Some(kind),
             title: if item.title.trim().is_empty() { item.suggested_title.clone() } else { item.title.clone() },

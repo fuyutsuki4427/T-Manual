@@ -216,6 +216,13 @@ function onOpenAddMenu(e: MouseEvent) {
           </span>
           <span class="min-w-0 flex-1 truncate" :title="node.title">{{ node.title }}</span>
           <span
+            v-if="node.layoutColumns === 2"
+            class="shrink-0 rounded bg-indigo-50 px-1 py-0 text-[9px] leading-4 font-semibold text-indigo-700 ring-1 ring-indigo-200/80"
+            title="该章节已预设 Word 两栏排版"
+          >
+            两栏
+          </span>
+          <span
             v-if="missingActiveLang"
             class="shrink-0 rounded bg-amber-50 px-1 py-0 text-[9px] leading-4 font-semibold text-amber-700 ring-1 ring-amber-200"
             :title="`该章节暂无「${activeLangLabel}」内容（已有：${availableLangs.map((c) => langLabelMap.get(c) ?? c).join(' / ')}）`"

@@ -30,12 +30,14 @@ impl Drop for TestDir {
 
 fn create(db: &Database, parent_id: Option<i64>, title: &str) -> NodeSummary {
     db.create_node(CreateNodeInput {
+        layout_columns: None,
         parent_id, title: title.into(), condition_note: None, tags: None, kind: None,
     }).unwrap()
 }
 
 fn create_parallel(db: &Database, parent_id: i64, title: &str) -> NodeSummary {
     db.create_node(CreateNodeInput {
+        layout_columns: None,
         parent_id: Some(parent_id),
         title: title.into(),
         condition_note: None,
@@ -46,12 +48,64 @@ fn create_parallel(db: &Database, parent_id: i64, title: &str) -> NodeSummary {
 
 fn create_tagged(db: &Database, parent_id: Option<i64>, title: &str, tags: &[&str]) -> NodeSummary {
     db.create_node(CreateNodeInput {
+        layout_columns: None,
         parent_id,
         title: title.into(),
         condition_note: None,
         tags: Some(tags.iter().map(|tag| (*tag).to_owned()).collect()),
         kind: None,
     }).unwrap()
+}
+
+#[test]
+fn node_layout_columns_migration_defaults_legacy_nodes_and_is_idempotent() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE nodes (id INTEGER PRIMARY KEY);
+         INSERT INTO nodes (id) VALUES (1);",
+    ).unwrap();
+    let columns = || conn.query_row("SELECT layout_columns FROM nodes WHERE id = 1", [], |row| {
+        row.get::<_, i64>(0)
+    }).unwrap();
+    nodes::migrate_nodes(&conn).unwrap();
+    assert_eq!(columns(), 1);
+    assert!(conn.execute("UPDATE nodes SET layout_columns = 0 WHERE id = 1", []).is_err());
+    conn.execute("UPDATE nodes SET layout_columns = 2 WHERE id = 1", []).unwrap();
+    nodes::migrate_nodes(&conn).unwrap();
+    assert_eq!(columns(), 2);
+}
+
+#[test]
+fn node_layout_columns_validate_and_survive_updates_and_subtree_duplication() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("columns.db")).unwrap();
+    let root = create(&db, None, "Root");
+    assert_eq!(root.layout_columns, 1);
+    let create_child = |layout_columns| db.create_node(CreateNodeInput {
+        parent_id: Some(root.id), title: "Child".into(), kind: None, condition_note: None,
+        tags: None, layout_columns: Some(layout_columns),
+    });
+    let update_root = |layout_columns| db.update_node(UpdateNodeInput {
+        id: root.id, title: None, kind: None, condition_note: Some("Updated".into()),
+        tags: None, layout_columns,
+    });
+    for invalid in [0, 3] {
+        for error in [
+            create_child(invalid).unwrap_err(),
+            update_root(Some(invalid)).unwrap_err(),
+        ] {
+            assert_eq!(error.code, "INVALID_INPUT");
+            assert_eq!(error.message, "章节分栏仅支持单栏(1)或两栏(2)");
+        }
+    }
+    assert_eq!(db.node_layout_columns(root.id).unwrap(), 1);
+    assert_eq!(update_root(Some(2)).unwrap().layout_columns, 2);
+    assert_eq!(update_root(None).unwrap().layout_columns, 2);
+    assert_eq!(create_child(2).unwrap().layout_columns, 2);
+    let duplicate = db.duplicate_node(root.id, true).unwrap();
+    let cloned_root = duplicate.iter().find(|node| node.parent_id.is_none() && node.id != root.id).unwrap();
+    let cloned_child = duplicate.iter().find(|node| node.parent_id == Some(cloned_root.id)).unwrap();
+    assert_eq!((cloned_root.layout_columns, cloned_child.layout_columns), (2, 2));
 }
 
 fn chapter_by_id(chapters: &[NodeSummary], id: i64) -> &NodeSummary {
@@ -172,6 +226,7 @@ fn chapter_crud_reorders_and_rejects_cycles() {
     }).unwrap_err();
     assert_eq!(error.code, "NODE_CYCLE");
     let updated = db.update_node(UpdateNodeInput {
+        layout_columns: None,
         id: child.id, title: Some("Updated".into()), condition_note: Some("condition".into()),
         tags: Some(vec!["tag".into()]), kind: None,
     }).unwrap();
@@ -199,6 +254,7 @@ fn chapter_kind_can_change_on_children_and_rejects_parallel_roots() {
     assert_eq!(parallel.kind, NodeKind::Parallel);
 
     let rejected_create = db.create_node(CreateNodeInput {
+        layout_columns: None,
         parent_id: None,
         title: "Invalid root".into(),
         condition_note: None,
@@ -206,6 +262,7 @@ fn chapter_kind_can_change_on_children_and_rejects_parallel_roots() {
         kind: Some(NodeKind::Parallel),
     }).unwrap_err();
     let update_kind = |id, kind| db.update_node(UpdateNodeInput {
+        layout_columns: None,
         id, title: None, condition_note: None, tags: None, kind,
     });
     let rejected_update = update_kind(root.id, Some(NodeKind::Parallel)).unwrap_err();
@@ -280,6 +337,7 @@ fn create_and_update_normalize_root_and_child_tags() {
         (child.id, [" delta ", "  ", "gamma", "delta\n"], ["delta", "gamma"]),
     ] {
         let updated = db.update_node(UpdateNodeInput {
+            layout_columns: None,
             id,
             title: None,
             condition_note: None,
@@ -290,6 +348,7 @@ fn create_and_update_normalize_root_and_child_tags() {
     }
 
     db.update_node(UpdateNodeInput {
+        layout_columns: None,
         id: root.id,
         title: Some("Updated root".into()),
         condition_note: None,
@@ -454,6 +513,7 @@ fn manual_assembly_preview_aggregates_ordered_chapters_and_reports_binding_issue
     let container = create(&db, None, "Container");
     let normal = create_tagged(&db, Some(container.id), "Standard", &["standard"]);
     let parallel = db.create_node(CreateNodeInput {
+        layout_columns: None,
         parent_id: Some(container.id), title: "Alternative".into(),
         condition_note: Some("Uses alternative equipment".into()), tags: None,
         kind: Some(NodeKind::Parallel),
@@ -564,11 +624,11 @@ fn manual_assembly_render_checks_binding_errors_and_prepares_ordered_rtf_chunks(
     let result = render(true).unwrap();
     assert_eq!((result.chapter_count, result.total_replaced_count, result.total_shape_replaced_count), (2, 2, 1));
     assert!(result.warnings.iter().any(|warning| warning.starts_with("「Body」")));
-    let [shape_rtf, body_rtf] = result.rtf_chapters.as_slice() else { panic!("expected two RTF chapters") };
-    let prepared = std::str::from_utf8(shape_rtf).unwrap();
+    let [shape, body] = result.chapters.as_slice() else { panic!("expected two RTF chapters") };
+    let prepared = std::str::from_utf8(&shape.rtf).unwrap();
     assert!(prepared.contains(r"txflTextFlow}{\sv 2"));
     assert!(prepared.contains("replacement"));
-    assert_eq!(crate::rtf::parse(body_rtf).plain_text(), "replacement unchanged text");
+    assert_eq!(crate::rtf::parse(&body.rtf).plain_text(), "replacement unchanged text");
 
     let conflict = assembly_variable(&db, "conflict", "Conflict", "A");
     assembly_global_binding(&db, body_fragment.id, conflict.id, "100", BindingScope::BodyOnly);
@@ -949,7 +1009,8 @@ fn update_binding_changes_rule_mode_scope_variable_and_anchor_transactionally() 
 }
 
 fn legacy_schema() -> String {
-    format!("{}{}", SCHEMA[0], FRAGMENTS_SCHEMA
+    let schema = SCHEMA[0].replace(",\n    layout_columns INTEGER NOT NULL DEFAULT 1 CHECK (layout_columns IN (1, 2))", "");
+    format!("{schema}{}", FRAGMENTS_SCHEMA
         .replace("node_id INTEGER NOT NULL REFERENCES", "node_id INTEGER NOT NULL UNIQUE REFERENCES")
         .replace("    lang TEXT NOT NULL DEFAULT 'zh',\n", "")
         .replace(",\n    UNIQUE(node_id, lang)", ""))
@@ -1073,6 +1134,7 @@ fn legacy_database_open_and_backup_restore_migrate_and_compact_losslessly() {
         let chapters = db.list_nodes().unwrap();
         assert_eq!(chapters.len(), 2);
         assert_eq!(chapter_by_id(&chapters, 1).kind, NodeKind::Normal);
+        assert_eq!(chapter_by_id(&chapters, 1).layout_columns, 1);
         let child = chapter_by_id(&chapters, 2);
         assert_eq!(child.parent_id, Some(1));
         assert_eq!(child.kind, NodeKind::Normal);
@@ -1222,6 +1284,9 @@ fn backup_preserves_parallel_chapters_and_rejects_invalid_kinds() {
     let mut db = Database::open(&dir.path().join("tmanual.db")).unwrap();
     let root = create(&db, None, "Root");
     let parallel = create_parallel(&db, root.id, "Alternative");
+    db.update_node(UpdateNodeInput {
+        id: parallel.id, layout_columns: Some(2), title: None, kind: None, condition_note: None, tags: None,
+    }).unwrap();
     let backup_path = dir.path().join("backup.zip");
     db.export_backup_zip(&backup_path).unwrap();
     db.delete_node(parallel.id).unwrap();
@@ -1230,6 +1295,7 @@ fn backup_preserves_parallel_chapters_and_rejects_invalid_kinds() {
     let restored = chapter_by_id(&chapters, parallel.id);
     assert_eq!(restored.parent_id, Some(root.id));
     assert_eq!(restored.kind, NodeKind::Parallel);
+    assert_eq!(restored.layout_columns, 2);
 
     // Remove the CHECK so integrity_check passes and restore must validate the stored kinds.
     let schema = legacy_schema().replace(" CHECK(kind IN ('normal','parallel'))", "");
@@ -1296,7 +1362,7 @@ fn parallel_images_crud_duplicate_cascade_and_export_isolation() {
     assert_eq!(rendered_bytes, raw_rtf);
     let assembled = db.render_manual_assembly(&[chapter.id], None, None, false).unwrap();
     assert_eq!(assembled.chapter_count, 1);
-    assert_eq!(assembled.rtf_chapters, baseline_assembled.rtf_chapters);
+    assert_eq!(assembled.chapters, baseline_assembled.chapters);
 
     // Deleting fragment keeps chapter's parallel reserve images intact.
     db.delete_fragment(chapter.id).unwrap();
@@ -1648,6 +1714,9 @@ fn assembly_language_selection_reports_missing_and_used_fallbacks_in_requested_o
     let db = Database::open(&dir.path().join("assembly.db")).unwrap();
     let fallback = create(&db, None, "Default");
     let english = create(&db, None, "English");
+    db.update_node(UpdateNodeInput {
+        id: english.id, layout_columns: Some(2), title: None, kind: None, condition_note: None, tags: None,
+    }).unwrap();
     let missing = create(&db, None, "Empty");
     db.save_fragment(fallback.id, br"{\rtf1 Default content}", None, vec![], vec![]).unwrap();
     db.save_fragment(english.id, br"{\rtf1 Other content}", None, vec![], vec![]).unwrap();
@@ -1662,11 +1731,14 @@ fn assembly_language_selection_reports_missing_and_used_fallbacks_in_requested_o
     assert_eq!(preview.missing_lang_node_ids, [fallback.id, missing.id]);
     assert_eq!(preview.fallback_node_ids, [fallback.id]);
     assert_eq!(preview.chapters.iter().map(|c| c.node_id).collect::<Vec<_>>(), [fallback.id, english.id]);
+    assert_eq!(preview.chapters.iter().map(|c| c.layout_columns).collect::<Vec<_>>(), [1, 2]);
     for (enabled, expected) in [(false, vec!["English content"]), (true, vec!["Default content", "English content"])] {
         let rendered = db.render_manual_assembly_for_lang(&ids, Some("en"), enabled, None, None, false).unwrap();
         assert_eq!(rendered.lang, "en");
         assert_eq!(rendered.missing_lang_node_ids, [fallback.id, missing.id]);
         assert_eq!(rendered.fallback_node_ids, if enabled { vec![fallback.id] } else { vec![] });
-        assert_eq!(rendered.rtf_chapters.iter().map(|raw| crate::rtf::parse(raw).plain_text()).collect::<Vec<_>>(), expected);
+        assert_eq!(rendered.chapters.iter().map(|chapter| crate::rtf::parse(&chapter.rtf).plain_text()).collect::<Vec<_>>(), expected);
+        assert_eq!(rendered.chapters.iter().map(|c| c.layout_columns).collect::<Vec<_>>(),
+            if enabled { vec![1, 2] } else { vec![2] });
     }
 }

@@ -1,4 +1,5 @@
 use crate::error::{AppError, Result};
+use crate::models::{validate_layout_columns, WordPageLayout};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -76,13 +77,39 @@ fn normalize_target_path(target_path: &Path) -> Result<PathBuf> {
     Ok(cleaned)
 }
 
-pub fn export_rtf(rtf: &[u8], target_path: &Path) -> Result<WordExportOutcome> {
+#[derive(Clone, Copy)]
+pub struct ExportChapter<'a> {
+    pub rtf: &'a [u8],
+    pub layout_columns: u8,
+}
+
+pub fn export_rtf_with_layout(
+    chapter: ExportChapter<'_>,
+    target_path: &Path,
+    layout: &WordPageLayout,
+) -> Result<WordExportOutcome> {
+    export_merged_rtfs(&[chapter], target_path, layout)
+}
+
+pub fn export_merged_rtfs(
+    chapters: &[ExportChapter<'_>],
+    target_path: &Path,
+    layout: &WordPageLayout,
+) -> Result<WordExportOutcome> {
+    let [first, ..] = chapters else {
+        return Err(AppError::invalid("没有可导出的章节内容"));
+    };
     let format = ExportFormat::from_path(target_path)?;
+    validate_assembly_format(format, chapters.len())?;
+    layout.validate()?;
+    for chapter in chapters {
+        validate_layout_columns(i64::from(chapter.layout_columns))?;
+    }
     let normalized = normalize_target_path(target_path)?;
 
     match format {
         ExportFormat::Rtf => {
-            fs::write(&normalized, rtf)?;
+            fs::write(&normalized, first.rtf)?;
             let bytes_len = fs::metadata(&normalized)?.len();
             Ok(WordExportOutcome {
                 path: normalized.to_string_lossy().into_owned(),
@@ -92,7 +119,7 @@ pub fn export_rtf(rtf: &[u8], target_path: &Path) -> Result<WordExportOutcome> {
             })
         }
         ExportFormat::Docx | ExportFormat::Doc => {
-            export_via_office_com(std::iter::once(rtf), &normalized, format)
+            export_via_office_com(chapters, &normalized, format, layout)
         }
     }
 }
@@ -104,19 +131,6 @@ pub(crate) fn validate_assembly_format(format: ExportFormat, chapter_count: usiz
         ));
     }
     Ok(())
-}
-
-pub fn export_merged_rtfs(rtfs: &[Vec<u8>], target_path: &Path) -> Result<WordExportOutcome> {
-    if rtfs.is_empty() {
-        return Err(AppError::invalid("没有可导出的章节内容"));
-    }
-    let format = ExportFormat::from_path(target_path)?;
-    validate_assembly_format(format, rtfs.len())?;
-    if rtfs.len() == 1 {
-        return export_rtf(&rtfs[0], target_path);
-    }
-    let normalized = normalize_target_path(target_path)?;
-    export_via_office_com(rtfs.iter().map(Vec::as_slice), &normalized, format)
 }
 
 static QUICK_OPEN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -332,7 +346,12 @@ fn quick_open_nonce() -> u32 {
     ((nanos ^ (nanos >> 32)) as u32) ^ (std::process::id().wrapping_mul(0x9e37_79b9))
 }
 
-pub fn quick_open_rtf(rtf: &[u8], title_hint: &str, workspace_prefix: &str) -> Result<QuickOpenOutcome> {
+pub fn quick_open_rtf_with_layout(
+    chapter: ExportChapter<'_>,
+    title_hint: &str,
+    workspace_prefix: &str,
+    layout: &WordPageLayout,
+) -> Result<QuickOpenOutcome> {
     let _guard = QUICK_OPEN_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -350,12 +369,12 @@ pub fn quick_open_rtf(rtf: &[u8], title_hint: &str, workspace_prefix: &str) -> R
     let docx_path = dir.join(format!("{base_name}.docx"));
 
     let mut extra_warnings = Vec::new();
-    let outcome = match export_rtf(rtf, &docx_path) {
+    let outcome = match export_rtf_with_layout(chapter, &docx_path, layout) {
         Ok(outcome) => outcome,
         Err(err) if err.code == "WORD_EXPORT_UNAVAILABLE" => {
             let rtf_path = dir.join(format!("{base_name}.rtf"));
             extra_warnings.push("未检测到本机 WPS/Word COM 服务，已改用临时 RTF 文件调用默认程序打开".into());
-            export_rtf(rtf, &rtf_path)?
+            export_rtf_with_layout(chapter, &rtf_path, layout)?
         }
         Err(err) => return Err(err),
     };
@@ -378,19 +397,21 @@ pub fn quick_open_rtf(rtf: &[u8], title_hint: &str, workspace_prefix: &str) -> R
 }
 
 #[cfg(windows)]
-fn export_via_office_com<'a>(
-    rtfs: impl Iterator<Item = &'a [u8]>,
+fn export_via_office_com(
+    chapters: &[ExportChapter<'_>],
     target_path: &Path,
     format: ExportFormat,
+    layout: &WordPageLayout,
 ) -> Result<WordExportOutcome> {
-    windows_com::convert_rtfs_to_word(rtfs, target_path, format)
+    windows_com::convert_rtfs_to_word(chapters, target_path, format, layout)
 }
 
 #[cfg(not(windows))]
-fn export_via_office_com<'a>(
-    _rtfs: impl Iterator<Item = &'a [u8]>,
+fn export_via_office_com(
+    _chapters: &[ExportChapter<'_>],
     _target_path: &Path,
     _format: ExportFormat,
+    _layout: &WordPageLayout,
 ) -> Result<WordExportOutcome> {
     Err(AppError::new(
         "WORD_EXPORT_UNAVAILABLE",
@@ -400,8 +421,9 @@ fn export_via_office_com<'a>(
 
 #[cfg(windows)]
 mod windows_com {
-    use super::{ExportFormat, WordExportOutcome};
+    use super::{ExportChapter, ExportFormat, WordPageLayout, WordExportOutcome};
     use crate::error::{AppError, Result};
+    use crate::models::{WordPageOrientation, WordSectionBreakMode};
     use std::fs;
     use std::io::{ErrorKind, Write};
     use std::path::{Path, PathBuf};
@@ -421,6 +443,11 @@ mod windows_com {
     const WD_ALERTS_NONE: i32 = 0;
     const WD_DO_NOT_SAVE_CHANGES: i32 = 0;
     const WD_COLLAPSE_END: i32 = 0;
+    const WD_SECTION_BREAK_CONTINUOUS: i32 = 3;
+    const WD_SECTION_BREAK_NEXT_PAGE: i32 = 2;
+    const WD_ORIENT_PORTRAIT: i32 = 0;
+    const WD_ORIENT_LANDSCAPE: i32 = 1;
+    const WD_GUTTER_POS_LEFT: i32 = 0;
     const WD_FORMAT_DOCUMENT_97: i32 = 0;
     const WD_FORMAT_XML_DOCUMENT: i32 = 12;
 
@@ -701,7 +728,7 @@ mod windows_com {
             })
         }
 
-        fn open_rtf(&self, rtf_path: &Path, read_only: bool) -> Result<DocGuard> {
+        fn open_rtf(&self, rtf_path: &Path) -> Result<DocGuard> {
             let path_str = rtf_path.to_string_lossy();
             // Documents.Open(FileName, ConfirmConversions, ReadOnly, AddToRecentFiles)
             let doc_var = call_method(
@@ -710,7 +737,7 @@ mod windows_com {
                 &[
                     bstr_variant(&path_str),
                     VARIANT::from(false),
-                    VARIANT::from(read_only),
+                    VARIANT::from(false),
                     VARIANT::from(false),
                 ],
             )?;
@@ -758,16 +785,70 @@ mod windows_com {
         Ok(content)
     }
 
-    pub fn convert_rtfs_to_word<'a>(
-        rtfs: impl Iterator<Item = &'a [u8]>,
+    fn section_count(sections: &IDispatch) -> Result<usize> {
+        variant_as_i32(&get_prop(sections, "Count")?)
+            .filter(|&count| count >= 1)
+            .map(|count| count as usize)
+            .ok_or_else(|| AppError::new("WORD_EXPORT_ERROR", "无法读取 Word 文档的节数"))
+    }
+
+    fn cm_to_pt(cm: f64) -> VARIANT {
+        VARIANT::from((cm * 72.0 / 2.54) as f32)
+    }
+
+    fn apply_page_layout(
+        sections: &IDispatch,
+        section_columns: &[u8],
+        layout: &WordPageLayout,
+    ) -> Result<()> {
+        let (width, height) = layout.dimensions_cm();
+        let orientation = match layout.orientation {
+            WordPageOrientation::Portrait => WD_ORIENT_PORTRAIT,
+            WordPageOrientation::Landscape => WD_ORIENT_LANDSCAPE,
+        };
+        for (index, &target_columns) in section_columns.iter().enumerate() {
+            let section = variant_as_dispatch(
+                &call_method(sections, "Item", &[VARIANT::from((index + 1) as i32)])?,
+                "Sections.Item",
+            )?;
+            let setup = variant_as_dispatch(&get_prop(&section, "PageSetup")?, "Section.PageSetup")?;
+            put_prop(&setup, "Orientation", VARIANT::from(orientation))?;
+            put_prop(&setup, "PageWidth", cm_to_pt(width))?;
+            put_prop(&setup, "PageHeight", cm_to_pt(height))?;
+            put_prop(&setup, "TopMargin", cm_to_pt(layout.margin_top_cm))?;
+            put_prop(&setup, "BottomMargin", cm_to_pt(layout.margin_bottom_cm))?;
+            put_prop(&setup, "LeftMargin", cm_to_pt(layout.margin_left_cm))?;
+            put_prop(&setup, "RightMargin", cm_to_pt(layout.margin_right_cm))?;
+            put_prop(&setup, "Gutter", cm_to_pt(layout.gutter_cm))?;
+            put_prop(&setup, "GutterPos", VARIANT::from(WD_GUTTER_POS_LEFT))?;
+            let columns = variant_as_dispatch(&get_prop(&setup, "TextColumns")?, "PageSetup.TextColumns")?;
+            call_method(&columns, "SetCount", &[VARIANT::from(i32::from(target_columns))])?;
+            if target_columns == 2 {
+                put_prop(&columns, "EvenlySpaced", VARIANT::from(-1i32))?;
+                put_prop(&columns, "Spacing", cm_to_pt(layout.column_spacing_cm))?;
+                let line_between = if layout.column_line_between { -1i32 } else { 0i32 };
+                put_prop(&columns, "LineBetween", VARIANT::from(line_between))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn convert_rtfs_to_word(
+        chapters: &[ExportChapter<'_>],
         target_path: &Path,
         format: ExportFormat,
+        layout: &WordPageLayout,
     ) -> Result<WordExportOutcome> {
-        let temp_files = rtfs.map(TempRtfFile::create).collect::<Result<Vec<_>>>()?;
+        let temp_files = chapters.iter().map(|chapter| TempRtfFile::create(chapter.rtf))
+            .collect::<Result<Vec<_>>>()?;
         let (base, remaining) = temp_files.split_first()
             .ok_or_else(|| AppError::invalid("没有可导出的章节内容"))?;
         let _com = ComGuard::init_sta()?;
         let (app, engine) = create_word_app()?;
+        let break_type = match layout.section_break_mode {
+            WordSectionBreakMode::Continuous => WD_SECTION_BREAK_CONTINUOUS,
+            WordSectionBreakMode::NextPage => WD_SECTION_BREAK_NEXT_PAGE,
+        };
 
         let wd_format = match format {
             ExportFormat::Docx => WD_FORMAT_XML_DOCUMENT,
@@ -777,15 +858,31 @@ mod windows_com {
 
         {
             let session = AppSession::start(app)?;
-            let mut doc = session.open_rtf(base.path(), remaining.is_empty())?;
-            for temp_file in remaining {
-                let end = document_end(doc.dispatch())?;
-                call_method(&end, "InsertParagraphAfter", &[])?;
-                let end = document_end(doc.dispatch())?;
+            let mut doc = session.open_rtf(base.path())?;
+            let document = doc.dispatch();
+            let sections = variant_as_dispatch(&get_prop(document, "Sections")?, "Document.Sections")?;
+            let mut previous_columns = chapters[0].layout_columns;
+            let mut section_columns = vec![previous_columns; section_count(&sections)?];
+            for (chapter, temp_file) in chapters[1..].iter().zip(remaining) {
+                let end = document_end(document)?;
+                let changes_columns = chapter.layout_columns != previous_columns;
+                if changes_columns {
+                    call_method(&end, "InsertBreak", &[VARIANT::from(break_type)])?;
+                } else {
+                    call_method(&end, "InsertParagraphAfter", &[])?;
+                }
+                let end = document_end(document)?;
                 let path = temp_file.path().to_string_lossy();
                 call_method(&end, "InsertFile", &[bstr_variant(&path)])?;
+                let count = section_count(&sections)?;
+                if count < section_columns.len() || (changes_columns && count == section_columns.len()) {
+                    return Err(AppError::new("WORD_EXPORT_ERROR", "合并章节时 Word 文档的节数异常"));
+                }
+                section_columns.resize(count, chapter.layout_columns);
+                previous_columns = chapter.layout_columns;
             }
-            save_document(doc.dispatch(), target_path, wd_format)?;
+            apply_page_layout(&sections, &section_columns, layout)?;
+            save_document(document, target_path, wd_format)?;
             doc.close();
         }
 
@@ -842,7 +939,9 @@ mod tests {
     fn rtf_export_writes_bytes_verbatim() {
         let target = temp_target("rtf");
         let payload = br"{\rtf1\ansi\ansicpg936\deff0{\fonttbl{\f0 SimSun;}}\pard\f0 T-Manual \u27979?\u35797?\par}";
-        let outcome = export_rtf(payload, &target).expect("RTF export succeeds");
+        let chapter = ExportChapter { rtf: payload, layout_columns: 2 };
+        let outcome = export_rtf_with_layout(chapter, &target, &WordPageLayout::default())
+            .expect("RTF export succeeds");
         assert_eq!(outcome.format, "rtf");
         assert_eq!(outcome.engine, None);
         assert_eq!(outcome.bytes_len as usize, payload.len());
@@ -853,23 +952,58 @@ mod tests {
     #[test]
     fn assembly_rtf_export_requires_exactly_one_chapter() {
         let target = temp_target("rtf");
-        let first = br"{\rtf1 Chapter one}".to_vec();
-        let second = br"{\rtf1 Chapter two}".to_vec();
-        let empty = export_merged_rtfs(&[], &target).unwrap_err();
+        let first = ExportChapter { rtf: br"{\rtf1 Chapter one}", layout_columns: 1 };
+        let second = ExportChapter { rtf: br"{\rtf1 Chapter two}", layout_columns: 2 };
+        let layout = WordPageLayout::default();
+        let empty = export_merged_rtfs(&[], &target, &layout).unwrap_err();
         assert_eq!(empty.code, "INVALID_INPUT");
         assert_eq!(empty.message, "没有可导出的章节内容");
-        let multi = export_merged_rtfs(&[first.clone(), second], &target).unwrap_err();
+        let multi = export_merged_rtfs(&[first, second], &target, &layout).unwrap_err();
         assert_eq!(multi.code, "INVALID_INPUT");
         assert!(multi.message.contains(".docx 或 .doc"));
         assert!(!target.exists());
 
-        let outcome = export_merged_rtfs(std::slice::from_ref(&first), &target).unwrap();
+        let outcome = export_merged_rtfs(&[first], &target, &layout).unwrap();
         let bytes = fs::read(&target).unwrap();
         fs::remove_file(&target).unwrap();
         assert_eq!(outcome.format, "rtf");
         assert_eq!(outcome.engine, None);
-        assert_eq!(outcome.bytes_len, first.len() as u64);
-        assert_eq!(bytes, first);
+        assert_eq!(outcome.bytes_len, first.rtf.len() as u64);
+        assert_eq!(bytes, first.rtf);
+    }
+
+    #[test]
+    fn page_layout_deserializes_presets_and_validates_printable_area() {
+        use crate::models::{WordPageOrientation, WordPaperSize, WordSectionBreakMode};
+
+        let default = WordPageLayout::default();
+        assert_eq!(serde_json::from_str::<WordPageLayout>("{}").unwrap(), default);
+        let custom: WordPageLayout = serde_json::from_str(
+            r#"{"paperSize":"a5","orientation":"landscape","sectionBreakMode":"next_page"}"#,
+        ).unwrap();
+        assert_eq!(custom.paper_size, WordPaperSize::A5);
+        assert_eq!(custom.orientation, WordPageOrientation::Landscape);
+        assert_eq!(custom.section_break_mode, WordSectionBreakMode::NextPage);
+        assert_eq!(custom.dimensions_cm(), (21.0, 14.8));
+        assert_eq!(serde_json::to_value(&custom).unwrap()["sectionBreakMode"], "next_page");
+        custom.validate().unwrap();
+        default.validate().unwrap();
+        for invalid in [
+            WordPageLayout { margin_top_cm: f64::NAN, ..default.clone() },
+            WordPageLayout { margin_bottom_cm: f64::INFINITY, ..default.clone() },
+            WordPageLayout { margin_left_cm: -0.1, ..default.clone() },
+            WordPageLayout { gutter_cm: 5.1, ..default.clone() },
+            WordPageLayout { column_spacing_cm: 5.1, ..default.clone() },
+            WordPageLayout { margin_left_cm: 10.0, margin_right_cm: 9.0, ..default.clone() },
+            WordPageLayout {
+                margin_top_cm: 6.0, margin_bottom_cm: 6.0, ..custom.clone()
+            },
+            WordPageLayout {
+                margin_left_cm: 8.0, margin_right_cm: 7.0, column_spacing_cm: 5.0, ..default
+            },
+        ] {
+            assert_eq!(invalid.validate().unwrap_err().code, "INVALID_INPUT");
+        }
     }
 
     #[cfg(windows)]
@@ -889,7 +1023,8 @@ mod tests {
             br"{\rtf1\ansi\pard Second chapter after table\par}".to_vec(),
             br"{\rtf1\ansi\ansicpg936\deff0\uc1{\fonttbl{\f0 SimSun;}}\pard\f0 Third chapter \u32467?\u26463?\par}".to_vec(),
         ];
-        let outcome = match export_merged_rtfs(&chapters, &target) {
+        let chapters = chapters.each_ref().map(|rtf| ExportChapter { rtf, layout_columns: 1 });
+        let outcome = match export_merged_rtfs(&chapters, &target, &WordPageLayout::default()) {
             Ok(outcome) => outcome,
             Err(error) if error.code == "WORD_EXPORT_UNAVAILABLE" => {
                 let _ = writeln!(std::io::stderr(), "Assembly COM test skipped: {error}");
@@ -931,7 +1066,8 @@ mod tests {
             std::process::id()
         ));
         let payload = br"{\rtf1\ansi\ansicpg936\deff0{\fonttbl{\f0 SimSun;}}\pard\f0 Hello T-Manual \u27979?\u35797?\par}";
-        match export_rtf(payload, &target) {
+        let chapter = ExportChapter { rtf: payload, layout_columns: 1 };
+        match export_rtf_with_layout(chapter, &target, &WordPageLayout::default()) {
             Ok(outcome) => {
                 assert_eq!(outcome.format, "docx");
                 assert!(outcome.engine.is_some());
@@ -953,6 +1089,166 @@ mod tests {
             }
             Err(err) => panic!("Unexpected Word export error: {err}"),
         }
+    }
+
+    #[cfg(windows)]
+    fn office_document_xml(
+        export: impl FnOnce(&Path) -> Result<WordExportOutcome>,
+    ) -> Option<String> {
+        use std::io::{Read, Write};
+
+        let target = temp_target("docx");
+        let outcome = match export(&target) {
+            Ok(outcome) => outcome,
+            Err(error) if error.code == "WORD_EXPORT_UNAVAILABLE" => {
+                let _ = writeln!(std::io::stderr(), "Page layout COM test skipped: {error}");
+                return None;
+            }
+            Err(error) => panic!("Unexpected Word export error: {error}"),
+        };
+        assert!(outcome.bytes_len > 0);
+        let engine = outcome.engine.expect("Office engine used for page layout");
+        let mut xml = String::new();
+        {
+            let mut archive = zip::ZipArchive::new(fs::File::open(&target).unwrap()).unwrap();
+            archive.by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
+        }
+        fs::remove_file(&target).unwrap();
+        let _ = writeln!(std::io::stderr(), "Verified page layout export produced DOCX with {engine}");
+        Some(xml)
+    }
+
+    #[cfg(windows)]
+    fn xml_tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+        xml.match_indices(&format!("<w:{name}")).find_map(|(start, _)| {
+            let rest = &xml[start + 3 + name.len()..];
+            if rest.starts_with(|ch: char| ch.is_ascii_whitespace() || ch == '>' || ch == '/') {
+                Some(&rest[..rest.find('>')?])
+            } else {
+                None
+            }
+        })
+    }
+
+    #[cfg(windows)]
+    fn xml_attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+        tag.split_ascii_whitespace()
+            .find_map(|attribute| attribute.strip_prefix(&format!("w:{name}=\"")))?
+            .split('"')
+            .next()
+    }
+
+    #[cfg(windows)]
+    fn assert_twips(tag: &str, attr: &str, expected: i32, tolerance: u32) {
+        let actual: i32 = xml_attribute(tag, attr).unwrap_or_else(|| panic!("Missing w:{attr} in {tag}"))
+            .parse().unwrap();
+        assert!(actual.abs_diff(expected) <= tolerance, "w:{attr} was {actual}, expected {expected} ± {tolerance}");
+    }
+
+    #[cfg(windows)]
+    fn assert_docx_layout(
+        xml: &str,
+        counts: &[u8],
+        (width, height): (i32, i32),
+        margins: [i32; 4],
+        break_mode: &str,
+    ) {
+        let sections: Vec<_> = xml.split("</w:sectPr>")
+            .filter_map(|part| part.rsplit_once("<w:sectPr").map(|(_, section)| section))
+            .collect();
+        assert!(sections.len() >= counts.len(), "{xml}");
+        let mut actual_counts = Vec::new();
+        for section in sections {
+            let size = xml_tag(section, "pgSz").expect("section page size");
+            assert_twips(size, "w", width, 30);
+            assert_twips(size, "h", height, 30);
+            let page_margins = xml_tag(section, "pgMar").expect("section page margins");
+            for (name, margin) in ["top", "bottom", "left", "right"].into_iter().zip(margins) {
+                assert_twips(page_margins, name, margin, 30);
+            }
+            let columns = xml_tag(section, "cols");
+            let actual_count = columns.and_then(|tag| xml_attribute(tag, "num"))
+                .unwrap_or("1").parse::<u8>().unwrap();
+            if actual_count == 2 {
+                assert_twips(columns.unwrap(), "space", 425, 40);
+            }
+            if actual_counts.last().is_some_and(|&previous| previous != actual_count) {
+                let actual = xml_tag(section, "type").and_then(|tag| xml_attribute(tag, "val"));
+                assert_eq!(actual.unwrap_or("nextPage"), break_mode, "{section}");
+            }
+            if actual_counts.last() != Some(&actual_count) {
+                actual_counts.push(actual_count);
+            }
+        }
+        assert_eq!(actual_counts, counts, "{xml}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn docx_exports_single_and_mixed_columns_with_default_page_layout() {
+        let _office = OFFICE_TEST.lock().unwrap_or_else(|error| error.into_inner());
+        let layout = WordPageLayout::default();
+        let middle = ExportChapter {
+            rtf: br"{\rtf1\ansi\paperw8391\paperh11906\margl720\pard Two column chapter\par}",
+            layout_columns: 2,
+        };
+        let Some(single) = office_document_xml(|path| export_rtf_with_layout(middle, path, &layout)) else {
+            return;
+        };
+        assert_docx_layout(&single, &[2], (11906, 16838), [1134; 4], "continuous");
+
+        let chapters = [
+            ExportChapter {
+                rtf: concat!(
+                    r"{\rtf1\ansi\pard First chapter\par",
+                    r"{\trowd\trgaph108\cellx2400\pard\intbl Last table cell\cell\row}}",
+                ).as_bytes(),
+                layout_columns: 1,
+            },
+            middle,
+            ExportChapter { rtf: br"{\rtf1\ansi\pard Final chapter\par}", layout_columns: 1 },
+        ];
+        let merged = office_document_xml(|path| export_merged_rtfs(&chapters, path, &layout))
+            .expect("Office engine was available for single-chapter export");
+        assert_docx_layout(&merged, &[1, 2, 1], (11906, 16838), [1134; 4], "continuous");
+        let table_end = merged.find("</w:tbl>").expect("first chapter table");
+        let middle_text = merged.find("Two column chapter").expect("middle chapter text");
+        let final_text = merged.find("Final chapter").expect("final chapter text");
+        assert!(table_end < middle_text && middle_text < final_text);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn docx_exports_next_page_sections_with_custom_landscape_layout() {
+        use crate::models::{WordPageOrientation, WordPaperSize, WordSectionBreakMode};
+
+        let _office = OFFICE_TEST.lock().unwrap_or_else(|error| error.into_inner());
+        let layout = WordPageLayout {
+            paper_size: WordPaperSize::A5,
+            orientation: WordPageOrientation::Landscape,
+            margin_top_cm: 1.2,
+            margin_bottom_cm: 1.5,
+            margin_left_cm: 2.3,
+            margin_right_cm: 2.5,
+            gutter_cm: 0.5,
+            column_line_between: true,
+            section_break_mode: WordSectionBreakMode::NextPage,
+            ..WordPageLayout::default()
+        };
+        let chapters = [
+            ExportChapter { rtf: br"{\rtf1\ansi\pard Before section break\par}", layout_columns: 1 },
+            ExportChapter { rtf: br"{\rtf1\ansi\pard After section break\par}", layout_columns: 2 },
+        ];
+        let Some(xml) = office_document_xml(|path| export_merged_rtfs(&chapters, path, &layout)) else {
+            return;
+        };
+        assert_docx_layout(&xml, &[1, 2], (11906, 8391), [680, 850, 1304, 1417], "nextPage");
+        assert_eq!(xml_attribute(xml_tag(&xml, "pgSz").unwrap(), "orient"), Some("landscape"));
+        assert_twips(xml_tag(&xml, "pgMar").unwrap(), "gutter", 283, 30);
+        assert!(xml.match_indices("<w:cols").any(|(start, _)| {
+            matches!(xml_tag(&xml[start..], "cols").and_then(|tag| xml_attribute(tag, "sep")),
+                Some("1" | "true" | "on"))
+        }));
     }
 
     #[test]

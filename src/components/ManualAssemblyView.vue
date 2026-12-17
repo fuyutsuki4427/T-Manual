@@ -8,6 +8,7 @@ import {
   CheckCheck,
   CheckCircle2,
   ClipboardList,
+  Columns2,
   Compass,
   ExternalLink,
   Eye,
@@ -36,6 +37,7 @@ import type {
   FragmentDetail,
   FragmentImageDto,
   LanguageDto,
+  LayoutColumns,
   ManualAssemblyPreviewResult,
   NodeSummary,
   PresetDto,
@@ -44,8 +46,17 @@ import type {
   VariableDefDto,
 } from '../types/api';
 import { tagBadgeStyle } from '../utils/tags';
+import {
+  buildWordColumnsCss,
+  formatWordPageLayoutSummary,
+  normalizeLayoutColumns,
+  sanitizeWordPageLayout,
+  useWordPageLayout,
+  validateWordPageLayout,
+} from '../utils/wordLayout';
 import AssemblyTreeBranch from './AssemblyTreeBranch.vue';
 import FragmentImageGallery from './FragmentImageGallery.vue';
+import WordPageLayoutCard from './WordPageLayoutCard.vue';
 import PreassemblySenderPanel from './preassembly/PreassemblySenderPanel.vue';
 
 const LAST_SELECTION_STORAGE_KEY = 't-manual:assembly-last-selection:v1';
@@ -81,6 +92,7 @@ const emit = defineEmits<{
   }): void;
   (e: 'send-to-queue', nodeIds: number[]): void;
   (e: 'jump-to-editor', nodeId: number): void;
+  (e: 'update-node-columns', payload: { nodeId: number; layoutColumns: LayoutColumns }): void;
   (e: 'notify', payload: { text: string; kind: 'success' | 'error' | 'info' }): void;
 }>();
 
@@ -1188,22 +1200,49 @@ function escapeHtml(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
+const { wordPageLayout } = useWordPageLayout();
+const wordPageLayoutError = computed(() => validateWordPageLayout(wordPageLayout.value));
+const wordPageLayoutSummary = computed(() => formatWordPageLayoutSummary(wordPageLayout.value));
+
+const focusedLayoutColumns = computed<LayoutColumns>(() =>
+  normalizeLayoutColumns(focusedNode.value?.layoutColumns)
+);
+
+const checkedTwoColumnCount = computed(() =>
+  orderedCheckedNodeIds.value.filter(
+    (id) => normalizeLayoutColumns(nodeById.value.get(id)?.layoutColumns) === 2
+  ).length
+);
+
+function setFocusedLayoutColumns(cols: LayoutColumns) {
+  if (!focusedNode.value || focusedLayoutColumns.value === cols) return;
+  emit('update-node-columns', { nodeId: focusedNode.value.id, layoutColumns: cols });
+}
+
 const singleHtmlSrcDoc = computed(() => {
   const html = focusedFragment.value?.previewHtml;
   if (!html) return '';
+  const colClass = focusedLayoutColumns.value === 2 ? 'tm-columns-2' : 'tm-columns-1';
+  const layoutCss = buildWordColumnsCss(wordPageLayout.value);
   return `<!doctype html>
 <html>
 <head>
 <meta charset="utf-8" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline';" />
 <style>
-  body { font-family: "Microsoft YaHei", SimSun, sans-serif; font-size: 13px; line-height: 1.55; color: #1e293b; padding: 18px 22px; margin: 0; background: #fff; }
+  html, body { margin: 0; padding: 0; background: #edf2f7; }
+  body { font-family: "Microsoft YaHei", SimSun, sans-serif; font-size: 13px; line-height: 1.55; color: #1e293b; padding: 18px 14px 28px; }
   table { border-collapse: collapse; max-width: 100%; }
   td, th { border: 1px solid #cbd5e1; padding: 4px 8px; }
   img { max-width: 100%; height: auto; }
+  ${layoutCss}
 </style>
 </head>
-<body>${html}</body>
+<body>
+  <div class="tm-word-paper">
+    <div class="${colClass}">${html}</div>
+  </div>
+</body>
 </html>`;
 });
 
@@ -1214,18 +1253,33 @@ const flowHtmlLoadingCount = computed(() =>
 const combinedFlowHtmlDoc = computed(() => {
   const chapters = assemblyPreview.value?.chapters ?? [];
   if (chapters.length === 0) return '';
+  const layout = wordPageLayout.value;
+  const layoutCss = buildWordColumnsCss(layout);
+  const breakLabel = layout.sectionBreakMode === 'next_page' ? '下一页分节符' : '连续分节符';
 
   const tocLinks = chapters
-    .map(
-      (ch, idx) =>
-        `<a class="toc-chip" href="#asm-ch-${ch.nodeId}"><span class="toc-num">${idx + 1}</span>${escapeHtml(ch.title)}</a>`
-    )
+    .map((ch, idx) => {
+      const cols = normalizeLayoutColumns(nodeById.value.get(ch.nodeId)?.layoutColumns ?? ch.layoutColumns);
+      const colBadge = cols === 2 ? '<span class="toc-col">2栏</span>' : '';
+      return `<a class="toc-chip" href="#asm-ch-${ch.nodeId}"><span class="toc-num">${idx + 1}</span>${escapeHtml(ch.title)}${colBadge}</a>`;
+    })
     .join('');
 
+  let prevCols: LayoutColumns | null = null;
   const sections = chapters
     .map((ch, idx) => {
       const frag = fragmentCache[ch.nodeId];
+      const cols = normalizeLayoutColumns(nodeById.value.get(ch.nodeId)?.layoutColumns ?? ch.layoutColumns);
+      const sectionBreakBanner =
+        prevCols !== null && prevCols !== cols
+          ? `<div class="section-break-bar"><span>${breakLabel} · 切换为${cols === 2 ? '两栏' : '单栏'}</span></div>`
+          : '';
+      prevCols = cols;
+
       const badges: string[] = [];
+      if (cols === 2) {
+        badges.push(`<span class="badge badge-indigo">两栏</span>`);
+      }
       if (ch.kind === 'parallel') {
         badges.push(`<span class="badge badge-violet">并行子章节</span>`);
       }
@@ -1238,19 +1292,20 @@ const combinedFlowHtmlDoc = computed(() => {
         badges.push(`<span class="badge badge-amber">失效 ${ch.unresolvedBindings.length}</span>`);
       }
 
+      const colClass = cols === 2 ? 'tm-columns-2' : 'tm-columns-1';
       let bodyHtml = '';
       if (frag?.previewHtml) {
-        bodyHtml = `<div class="chapter-html">${frag.previewHtml}</div>`;
+        bodyHtml = `<div class="chapter-html ${colClass}">${frag.previewHtml}</div>`;
       } else if (loadingFragments.has(ch.nodeId)) {
         bodyHtml = `<div class="chapter-fallback">正在加载图文预览缓存...</div>`;
       } else {
         const lines = ch.segmentPreviews
           .map((sp) => `<p class="${sp.changedCount > 0 ? 'seg-changed' : ''}">${escapeHtml(sp.renderedText)}</p>`)
           .join('');
-        bodyHtml = `<div class="chapter-text-fallback">${lines || '<p class="muted">（无文本段落）</p>'}</div>`;
+        bodyHtml = `<div class="chapter-text-fallback ${colClass}">${lines || '<p class="muted">（无文本段落）</p>'}</div>`;
       }
 
-      return `<section id="asm-ch-${ch.nodeId}" class="chapter-section">
+      return `${sectionBreakBanner}<section id="asm-ch-${ch.nodeId}" class="chapter-section">
         <div class="chapter-bar">
           <div class="chapter-title"><span class="chapter-idx">#${idx + 1}</span>${escapeHtml(ch.title)}</div>
           <div class="chapter-badges">${badges.join('')}</div>
@@ -1267,19 +1322,23 @@ const combinedFlowHtmlDoc = computed(() => {
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline';" />
 <style>
   html { scroll-behavior: smooth; }
-  body { font-family: "Microsoft YaHei", SimSun, sans-serif; font-size: 13px; line-height: 1.55; color: #1e293b; margin: 0; padding: 16px 20px 40px; background: #f8fafc; }
-  .toc { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 12px; margin-bottom: 16px; background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; }
+  body { font-family: "Microsoft YaHei", SimSun, sans-serif; font-size: 13px; line-height: 1.55; color: #1e293b; margin: 0; padding: 16px 14px 40px; background: #edf2f7; }
+  .toc { max-width: 860px; margin: 0 auto 14px; display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 12px; background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; }
   .toc-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 6px; background: #f1f5f9; color: #334155; text-decoration: none; font-size: 11px; }
   .toc-chip:hover { background: #dbeafe; color: #1d4ed8; }
   .toc-num { font-family: Consolas, monospace; font-weight: 700; color: #64748b; }
-  .sheet { max-width: 860px; margin: 0 auto; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; box-shadow: 0 1px 3px rgba(15,23,42,.05); overflow: hidden; }
-  .chapter-section { padding: 18px 24px 20px; border-bottom: 1px dashed #cbd5e1; }
-  .chapter-section:last-child { border-bottom: none; }
+  .toc-col { background: #e0e7ff; color: #4338ca; padding: 0 4px; border-radius: 4px; font-size: 9px; font-weight: 600; }
+  .chapter-section { padding: 14px 0 18px; border-bottom: 1px dashed #cbd5e1; }
+  .chapter-section:first-child { padding-top: 0; }
+  .chapter-section:last-child { border-bottom: none; padding-bottom: 0; }
+  .section-break-bar { display: flex; align-items: center; gap: 8px; margin: 14px 0 6px; color: #4338ca; font-size: 10px; font-weight: 600; }
+  .section-break-bar::before, .section-break-bar::after { content: ""; flex: 1; border-top: 1px dashed #818cf8; }
   .chapter-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; margin-bottom: 12px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 11px; }
   .chapter-title { font-weight: 600; color: #0f172a; display: flex; align-items: center; gap: 6px; }
   .chapter-idx { font-family: Consolas, monospace; color: #2563eb; background: #eff6ff; padding: 1px 6px; border-radius: 4px; }
   .chapter-badges { display: flex; flex-wrap: wrap; gap: 4px; }
   .badge { padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 600; }
+  .badge-indigo { background: #e0e7ff; color: #3730a3; }
   .badge-violet { background: #ede9fe; color: #6d28d9; }
   .badge-emerald { background: #d1fae5; color: #047857; }
   .badge-rose { background: #ffe4e6; color: #be123c; }
@@ -1291,11 +1350,12 @@ const combinedFlowHtmlDoc = computed(() => {
   .chapter-text-fallback p { margin: 4px 0; white-space: pre-wrap; }
   .seg-changed { background: #ecfdf5; color: #065f46; padding: 2px 6px; border-radius: 4px; }
   .muted { color: #94a3b8; }
+  ${layoutCss}
 </style>
 </head>
 <body>
   <nav class="toc">${tocLinks}</nav>
-  <article class="sheet">${sections}</article>
+  <article class="tm-word-paper">${sections}</article>
 </body>
 </html>`;
 });
@@ -1424,6 +1484,11 @@ async function handleExportAssembledWord() {
     return;
   }
 
+  if (wordPageLayoutError.value) {
+    emit('notify', { text: `页面格式设置无效：${wordPageLayoutError.value}`, kind: 'error' });
+    return;
+  }
+
   const presetLabel = activePreset.value?.name?.trim();
   const langSuffix = isNonDefaultLang.value ? `-${effectiveAssemblyLang.value.toUpperCase()}` : '';
   const defaultName = presetLabel ? `说明书组装-${presetLabel}${langSuffix}` : `说明书组装成品${langSuffix}`;
@@ -1441,7 +1506,8 @@ async function handleExportAssembledWord() {
       targetPath,
       allowUnresolvedExport.value,
       effectiveAssemblyLang.value,
-      fallbackToDefaultLang.value
+      fallbackToDefaultLang.value,
+      sanitizeWordPageLayout(wordPageLayout.value)
     );
     const fileName = res.path.split(/[\\/]/).pop() || res.path;
     const shapeInfo =
@@ -2110,6 +2176,42 @@ onBeforeUnmount(() => {
 
         <!-- Single: Visual HTML Sub-view -->
         <div v-else-if="singleSubView === 'html'" class="flex min-h-0 flex-1 flex-col gap-2.5">
+          <!-- Page Layout & Per-Chapter Column Bar -->
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[11px] text-slate-600">
+            <span class="truncate" :title="wordPageLayoutSummary">
+              版面预览：<strong>{{ wordPageLayoutSummary }}</strong>
+              <span v-if="focusedLayoutColumns === 2" class="ml-1 text-indigo-700">（两栏流式近似预览）</span>
+            </span>
+            <div class="inline-flex shrink-0 items-center gap-1 rounded-md bg-slate-100 p-0.5">
+              <span class="px-1.5 text-[10px] font-medium text-slate-500">本章分栏</span>
+              <button
+                type="button"
+                class="rounded px-2 py-0.5 text-[11px] font-medium transition-colors"
+                :class="
+                  focusedLayoutColumns === 1
+                    ? 'bg-white text-blue-700 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                "
+                @click="setFocusedLayoutColumns(1)"
+              >
+                单栏
+              </button>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition-colors"
+                :class="
+                  focusedLayoutColumns === 2
+                    ? 'bg-indigo-600 text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                "
+                @click="setFocusedLayoutColumns(2)"
+              >
+                <Columns2 class="h-3 w-3" />
+                两栏
+              </button>
+            </div>
+          </div>
+
           <!-- Live Variable Replacement Banner above HTML preview -->
           <div
             v-if="focusedRenderPreview && focusedRenderPreview.replacedCount > 0"
@@ -2269,7 +2371,11 @@ onBeforeUnmount(() => {
         <div v-else-if="flowSubView === 'html'" class="flex min-h-0 flex-1 flex-col gap-2">
           <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-100 bg-blue-50/70 px-3 py-1.5 text-[11px] text-blue-800">
             <span>
-              已将 <strong>{{ orderedCheckedNodeIds.length }}</strong> 个选中章节按实际导出顺序拼合为连贯视觉流（点上方目录标签可快速跳转；流式分段衔接，不强插分页符）。
+              已按 <strong>{{ wordPageLayoutSummary }}</strong> 拼合 <strong>{{ orderedCheckedNodeIds.length }}</strong> 章
+              <template v-if="checkedTwoColumnCount > 0">
+                （含 <strong class="text-indigo-700">{{ checkedTwoColumnCount }}</strong> 章两栏近似预览，精确分页以 WPS/Word 导出为准）
+              </template>
+              <template v-else>（点上方目录标签可快速跳转）</template>
             </span>
             <span v-if="flowHtmlLoadingCount > 0" class="inline-flex shrink-0 items-center gap-1 text-blue-600">
               <Loader2 class="h-3 w-3 animate-spin" />
@@ -2499,6 +2605,12 @@ onBeforeUnmount(() => {
 
       <!-- Variables & Health Check Body -->
       <div class="flex-1 overflow-x-hidden overflow-y-auto p-3.5 space-y-3">
+        <!-- Word Page Setup Preset Card -->
+        <WordPageLayoutCard
+          :two-column-chapter-count="checkedTwoColumnCount"
+          :total-chapter-count="orderedCheckedNodeIds.length"
+        />
+
         <!-- Empty State -->
         <div
           v-if="orderedCheckedNodeIds.length === 0"
@@ -2684,12 +2796,11 @@ onBeforeUnmount(() => {
       <!-- Sticky Export Footer -->
       <div class="border-t border-slate-200 bg-slate-50 p-3.5 space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] text-slate-500">
-          <span>
-            分段流式衔接 ·
-            <template v-if="(assemblyPreview?.totalShapeReplacedCount ?? 0) > 0">
-              含 <strong class="text-indigo-700">{{ assemblyPreview!.totalShapeReplacedCount }}</strong> 处组合图标注
+          <span class="truncate" :title="wordPageLayoutSummary">
+            {{ wordPageLayoutSummary }}
+            <template v-if="checkedTwoColumnCount > 0">
+              · <strong class="text-indigo-700">{{ checkedTwoColumnCount }}章两栏</strong>
             </template>
-            <template v-else>保留正文原标题与排版</template>
           </span>
           <span class="shrink-0 whitespace-nowrap font-mono text-emerald-700">WPS/Word 融合</span>
         </div>
@@ -2701,6 +2812,7 @@ onBeforeUnmount(() => {
             orderedCheckedNodeIds.length === 0 ||
             conflictChapters.length > 0 ||
             (unresolvedChapters.length > 0 && !allowUnresolvedExport) ||
+            Boolean(wordPageLayoutError) ||
             exportingManual
           "
           @click="handleExportAssembledWord"

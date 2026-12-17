@@ -137,6 +137,7 @@ impl Database {
             return Err(AppError::new("WORKSPACE_NOT_FOUND", "Workspace identity does not match its directory"));
         }
         configure(&conn)?;
+        Self::run_migrations_on(&conn)?;
         Ok(Self { conn: Some(conn), capture_staging_attached: Default::default(), path: path.to_owned() })
     }
 
@@ -350,6 +351,7 @@ impl Database {
                 .or_else(|| siblings.iter().position(|id| Some(*id) == gap.after_node_id).map(|index| index + 1))
                 .unwrap_or(siblings.len());
             let node = db.create_node(CreateNodeInput {
+                layout_columns: None,
                 parent_id: parent, kind: Some(NodeKind::Normal), title, condition_note: None, tags: None,
             })?;
             siblings.insert(index, node.id);

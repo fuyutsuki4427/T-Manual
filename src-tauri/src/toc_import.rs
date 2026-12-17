@@ -608,6 +608,35 @@ mod tests {
     }
 
     #[test]
+    fn parses_four_levels_of_manual_headings_with_clean_spacing() {
+        let result = parse(concat!(
+            "二、动力模块......12\n",
+            "三、离合器模块……18\n",
+            "十五、电气系统......120\n",
+            "15.1\t 电气系统概述 ...... 121\n",
+            "15.1.1　整车线束搭铁点……122\n",
+            "15.1.2 电气系统-电器元件（按功能顺序）......123\n",
+            "15.1.1.1   ***搭铁点 ...... 124\n",
+            "15.2 原理图和接插件......125",
+        ));
+        assert_eq!(depths(&result), [0, 0, 0, 1, 2, 2, 3, 1]);
+        assert_eq!(titles(&result), [
+            "二、动力模块",
+            "三、离合器模块",
+            "十五、电气系统",
+            "15.1 电气系统概述",
+            "15.1.1 整车线束搭铁点",
+            "15.1.2 电气系统-电器元件（按功能顺序）",
+            "15.1.1.1 ***搭铁点",
+            "15.2 原理图和接插件",
+        ]);
+        assert_eq!(pages(&result), [
+            Some("12"), Some("18"), Some("120"), Some("121"),
+            Some("122"), Some("123"), Some("124"), Some("125"),
+        ]);
+    }
+
+    #[test]
     fn parses_lovol_manual_and_removes_repeated_running_headers() {
         let result = parse(concat!(
             "\u{FEFF}目 录：\r\n",

@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Columns2,
   CornerDownRight,
   Eye,
   EyeOff,
@@ -20,7 +21,16 @@ import {
   Trash2,
   X,
 } from 'lucide-vue-next';
-import type { CreateNodeInput, LanguageDto, NodeKind, NodeSummary, TreeNode, UpdateNodeInput } from '../types/api';
+import type {
+  CreateNodeInput,
+  LanguageDto,
+  LayoutColumns,
+  NodeKind,
+  NodeSummary,
+  TreeNode,
+  UpdateNodeInput,
+} from '../types/api';
+import { normalizeLayoutColumns } from '../utils/wordLayout';
 import { normalizeTags, parseTagInput, tagBadgeStyle } from '../utils/tags';
 import TreeNodeItem from './TreeNodeItem.vue';
 
@@ -119,6 +129,7 @@ const modalForm = reactive({
   id: 0,
   parentId: null as number | null,
   kind: 'normal' as NodeKind,
+  layoutColumns: 1 as LayoutColumns,
   title: '',
   conditionNote: '',
   tags: [] as string[],
@@ -709,6 +720,7 @@ function openCreateModal(parentId: number | null, kind: NodeKind = 'normal') {
   modalForm.id = 0;
   modalForm.parentId = parentId;
   modalForm.kind = parentId === null ? 'normal' : kind;
+  modalForm.layoutColumns = 1;
   modalForm.title = '';
   modalForm.conditionNote = '';
   modalForm.tags = [];
@@ -722,6 +734,7 @@ function openEditModal(node: TreeNode) {
   modalForm.id = node.id;
   modalForm.parentId = node.parentId;
   modalForm.kind = node.parentId === null ? 'normal' : node.kind;
+  modalForm.layoutColumns = normalizeLayoutColumns(node.layoutColumns);
   modalForm.title = node.title;
   modalForm.conditionNote = node.conditionNote;
   modalForm.tags = normalizeTags(node.tags);
@@ -735,12 +748,14 @@ function submitModal() {
   addModalTagDraft();
   const tags = normalizeTags(modalForm.tags);
   const kind: NodeKind = modalForm.parentId === null ? 'normal' : modalForm.kind;
+  const layoutColumns: LayoutColumns = normalizeLayoutColumns(modalForm.layoutColumns);
 
   if (modalMode.value === 'create') {
     if (modalForm.parentId !== null) expandedIds.add(modalForm.parentId);
     emit('create-node', {
       parentId: modalForm.parentId,
       kind,
+      layoutColumns,
       title,
       conditionNote: modalForm.conditionNote.trim(),
       tags,
@@ -749,6 +764,7 @@ function submitModal() {
     emit('update-node', {
       id: modalForm.id,
       kind,
+      layoutColumns,
       title,
       conditionNote: modalForm.conditionNote.trim(),
       tags,
@@ -1293,6 +1309,46 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
               "
               class="w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
             />
+          </div>
+
+          <div>
+            <label class="mb-1.5 block text-xs font-medium text-slate-700">Word 导出分栏</label>
+            <div class="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                class="flex items-start gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors"
+                :class="
+                  modalForm.layoutColumns === 1
+                    ? 'border-blue-500 bg-blue-50/70 ring-1 ring-blue-200'
+                    : 'border-slate-200 bg-white hover:bg-slate-50'
+                "
+                @click="modalForm.layoutColumns = 1"
+              >
+                <div class="min-w-0">
+                  <div class="text-xs font-semibold text-slate-900">单栏（默认）</div>
+                  <div class="text-[10px] text-slate-500">通栏常规排版</div>
+                </div>
+              </button>
+              <button
+                type="button"
+                class="flex items-start gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors"
+                :class="
+                  modalForm.layoutColumns === 2
+                    ? 'border-indigo-500 bg-indigo-50/80 ring-1 ring-indigo-200'
+                    : 'border-slate-200 bg-white hover:bg-slate-50'
+                "
+                @click="modalForm.layoutColumns = 2"
+              >
+                <Columns2
+                  class="mt-0.5 h-3.5 w-3.5 shrink-0"
+                  :class="modalForm.layoutColumns === 2 ? 'text-indigo-600' : 'text-slate-400'"
+                />
+                <div class="min-w-0">
+                  <div class="text-xs font-semibold text-indigo-950">两栏</div>
+                  <div class="text-[10px] text-slate-500">导出自动分节并设等宽两栏</div>
+                </div>
+              </button>
+            </div>
           </div>
 
           <div>

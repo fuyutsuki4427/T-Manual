@@ -1,3 +1,4 @@
+use crate::error::{AppError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -429,6 +430,7 @@ pub struct NodeSummary {
     pub id: i64,
     pub parent_id: Option<i64>,
     pub kind: NodeKind,
+    pub layout_columns: i64,
     pub sort_order: i64,
     pub title: String,
     pub condition_note: String,
@@ -453,6 +455,8 @@ pub struct NodeSummary {
 pub struct CreateNodeInput {
     pub parent_id: Option<i64>,
     pub kind: Option<NodeKind>,
+    #[serde(default)]
+    pub layout_columns: Option<i64>,
     pub title: String,
     pub condition_note: Option<String>,
     pub tags: Option<Vec<String>>,
@@ -538,6 +542,8 @@ pub struct BatchCreateNodesResult {
 pub struct UpdateNodeInput {
     pub id: i64,
     pub kind: Option<NodeKind>,
+    #[serde(default)]
+    pub layout_columns: Option<i64>,
     pub title: Option<String>,
     pub condition_note: Option<String>,
     pub tags: Option<Vec<String>>,
@@ -853,6 +859,7 @@ pub struct AssemblyChapterPreviewDto {
     pub node_id: i64,
     pub title: String,
     pub kind: NodeKind,
+    pub layout_columns: i64,
     pub condition_note: String,
     pub tags: Vec<String>,
     pub has_preview_html: bool,
@@ -863,6 +870,117 @@ pub struct AssemblyChapterPreviewDto {
     pub conflicts: Vec<ConflictIssue>,
     pub warnings: Vec<String>,
     pub segment_previews: Vec<SegmentPreviewDto>,
+}
+
+pub(crate) fn validate_layout_columns(columns: i64) -> Result<u8> {
+    match columns {
+        1 => Ok(1),
+        2 => Ok(2),
+        _ => Err(AppError::invalid("章节分栏仅支持单栏(1)或两栏(2)")),
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum WordPaperSize {
+    #[default]
+    #[serde(rename = "a4")]
+    A4,
+    #[serde(rename = "a5")]
+    A5,
+    #[serde(rename = "b5")]
+    B5,
+    Letter,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum WordPageOrientation {
+    #[default]
+    Portrait,
+    Landscape,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum WordSectionBreakMode {
+    #[default]
+    Continuous,
+    #[serde(rename = "next_page")]
+    NextPage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WordPageLayout {
+    pub paper_size: WordPaperSize,
+    pub orientation: WordPageOrientation,
+    pub margin_top_cm: f64,
+    pub margin_bottom_cm: f64,
+    pub margin_left_cm: f64,
+    pub margin_right_cm: f64,
+    pub gutter_cm: f64,
+    pub column_spacing_cm: f64,
+    pub column_line_between: bool,
+    pub section_break_mode: WordSectionBreakMode,
+}
+
+impl Default for WordPageLayout {
+    fn default() -> Self {
+        Self {
+            paper_size: WordPaperSize::default(),
+            orientation: WordPageOrientation::default(),
+            margin_top_cm: 2.0,
+            margin_bottom_cm: 2.0,
+            margin_left_cm: 2.0,
+            margin_right_cm: 2.0,
+            gutter_cm: 0.0,
+            column_spacing_cm: 0.75,
+            column_line_between: false,
+            section_break_mode: WordSectionBreakMode::default(),
+        }
+    }
+}
+
+impl WordPageLayout {
+    pub(crate) fn dimensions_cm(&self) -> (f64, f64) {
+        let (width, height) = match self.paper_size {
+            WordPaperSize::A4 => (21.0, 29.7),
+            WordPaperSize::A5 => (14.8, 21.0),
+            WordPaperSize::B5 => (18.2, 25.7),
+            WordPaperSize::Letter => (21.59, 27.94),
+        };
+        match self.orientation {
+            WordPageOrientation::Portrait => (width, height),
+            WordPageOrientation::Landscape => (height, width),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for (name, value, max) in [
+            ("上边距", self.margin_top_cm, 10.0),
+            ("下边距", self.margin_bottom_cm, 10.0),
+            ("左边距", self.margin_left_cm, 10.0),
+            ("右边距", self.margin_right_cm, 10.0),
+            ("装订线宽度", self.gutter_cm, 5.0),
+            ("栏间距", self.column_spacing_cm, 5.0),
+        ] {
+            if !(0.0..=max).contains(&value) {
+                return Err(AppError::invalid(format!("{name}必须在 0 至 {max} 厘米之间")));
+            }
+        }
+
+        let (width, height) = self.dimensions_cm();
+        let printable_width = width - self.margin_left_cm - self.margin_right_cm - self.gutter_cm;
+        let printable_height = height - self.margin_top_cm - self.margin_bottom_cm;
+        if printable_width < 3.0 || printable_height < 3.0 {
+            return Err(AppError::invalid("页面可打印宽度和高度均须至少为 3 厘米"));
+        }
+        if printable_width - self.column_spacing_cm < 2.0 {
+            return Err(AppError::invalid("两栏排版扣除栏间距后须至少有 2 厘米可用宽度"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Serialize)]

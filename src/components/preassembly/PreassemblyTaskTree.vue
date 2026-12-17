@@ -797,6 +797,14 @@ defineExpose({
               </span>
 
               <span
+                v-if="row.node.layoutColumns === 2"
+                class="shrink-0 rounded bg-indigo-50 px-1 py-0 text-[9px] leading-4 font-semibold text-indigo-700 ring-1 ring-indigo-200/80"
+                title="该章节已预设 Word 两栏排版"
+              >
+                两栏
+              </span>
+
+              <span
                 v-if="(row.node.availableLangs?.length ?? 0) > 0 && !row.node.hasFragment"
                 class="shrink-0 rounded bg-amber-50 px-1 py-0 text-[9px] leading-4 font-semibold text-amber-700 ring-1 ring-amber-200"
                 :title="`该章节暂缺「${activeLangShort}」正文`"

@@ -457,18 +457,24 @@ pub async fn export_rendered_fragment_to_word(
     overrides: Option<VariableValues>,
     target_path: String,
     allow_unresolved: Option<bool>,
+    page_layout: Option<WordPageLayout>,
 ) -> Result<WordExportResult> {
     state.with_db_read(&target, |_| Ok(()))?;
+    let layout = page_layout.unwrap_or_default();
+    layout.validate()?;
     let output = PathBuf::from(&target_path);
     crate::word_export::ExportFormat::from_path(&output)?;
-    let (mut bytes, result) = {
-        let rendered = state.with_db_read(&target, |db| db.render_fragment_for_lang(node_id, lang.as_deref(), preset_id, overrides, true))?;
-        rendered.into_copy(allow_unresolved.unwrap_or(false))?
-    };
+    let (layout_columns, mut bytes, result) = state.with_db_read(&target, |db| {
+        let columns = db.node_layout_columns(node_id)?;
+        let rendered = db.render_fragment_for_lang(node_id, lang.as_deref(), preset_id, overrides, true)?;
+        let (bytes, result) = rendered.into_copy(allow_unresolved.unwrap_or(false))?;
+        Ok((columns, bytes, result))
+    })?;
     crate::rtf::prepare_clipboard(&mut bytes);
     let rtf_bytes_len = bytes.len();
     let outcome = tauri::async_runtime::spawn_blocking(move || {
-        crate::word_export::export_rtf(&bytes, &output)
+        let chapter = crate::word_export::ExportChapter { rtf: &bytes, layout_columns };
+        crate::word_export::export_rtf_with_layout(chapter, &output, &layout)
     })
     .await
     .map_err(|error| AppError::new("WORD_EXPORT_ERROR", format!("后台导出任务异常中止: {error}")))??;
@@ -495,18 +501,23 @@ pub async fn quick_open_fragment_in_word(
     preset_id: Option<i64>,
     overrides: Option<VariableValues>,
     allow_unresolved: Option<bool>,
+    page_layout: Option<WordPageLayout>,
 ) -> Result<QuickOpenWordResult> {
-    let (title, mut bytes, mut result) = state.with_db_read(&target, |db| {
+    let layout = page_layout.unwrap_or_default();
+    layout.validate()?;
+    let (title, layout_columns, mut bytes, mut result) = state.with_db_read(&target, |db| {
         let title = db.node_title(node_id)?;
+        let columns = db.node_layout_columns(node_id)?;
         let rendered = db.render_fragment_for_lang(node_id, lang.as_deref(), preset_id, overrides, true)?;
         let (bytes, result) = rendered.into_copy(allow_unresolved.unwrap_or(false))?;
-        Ok((title, bytes, result))
+        Ok((title, columns, bytes, result))
     })?;
     crate::rtf::prepare_clipboard(&mut bytes);
     let rtf_bytes_len = bytes.len();
     let prefix = target.cache_key();
     let outcome = tauri::async_runtime::spawn_blocking(move || {
-        crate::word_export::quick_open_rtf(&bytes, &title, &prefix)
+        let chapter = crate::word_export::ExportChapter { rtf: &bytes, layout_columns };
+        crate::word_export::quick_open_rtf_with_layout(chapter, &title, &prefix, &layout)
     })
     .await
     .map_err(|error| AppError::new("WORD_OPEN_ERROR", format!("后台快速打开任务异常中止: {error}")))??;
@@ -539,10 +550,13 @@ pub async fn export_assembled_manual_to_word(
     overrides: Option<VariableValues>,
     target_path: String,
     allow_unresolved: Option<bool>,
+    page_layout: Option<WordPageLayout>,
 ) -> Result<ManualAssemblyExportResult> {
     state.with_db_read(&target, |_| Ok(()))?;
     use crate::word_export::{self, ExportFormat};
 
+    let layout = page_layout.unwrap_or_default();
+    layout.validate()?;
     let output = PathBuf::from(target_path);
     let format = ExportFormat::from_path(&output)?;
     let rendered = state.with_db_read(&target, |db| {
@@ -556,7 +570,11 @@ pub async fn export_assembled_manual_to_word(
         )
     })?;
     tauri::async_runtime::spawn_blocking(move || {
-        let outcome = word_export::export_merged_rtfs(&rendered.rtf_chapters, &output)?;
+        let chapters: Vec<_> = rendered.chapters.iter().map(|chapter| word_export::ExportChapter {
+            rtf: &chapter.rtf,
+            layout_columns: chapter.layout_columns,
+        }).collect();
+        let outcome = word_export::export_merged_rtfs(&chapters, &output, &layout)?;
         Ok(ManualAssemblyExportResult {
             ok: true,
             path: outcome.path,

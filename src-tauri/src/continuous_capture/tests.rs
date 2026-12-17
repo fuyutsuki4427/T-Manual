@@ -27,6 +27,7 @@ fn image() -> NewDraft {
 
 fn new_node(db: &Database, title: &str) -> i64 {
     db.create_node(CreateNodeInput {
+        layout_columns: None,
         parent_id: None,
         kind: None,
         title: title.into(),

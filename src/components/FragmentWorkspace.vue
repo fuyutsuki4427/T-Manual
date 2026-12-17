@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardPaste,
+  Columns2,
   Copy,
   Eye,
   FileCode2,
@@ -36,6 +37,12 @@ import {
   type TableBlockStats,
 } from '../utils/tableLayout';
 import { tagBadgeStyle } from '../utils/tags';
+import {
+  buildWordColumnsCss,
+  formatWordPageLayoutSummary,
+  normalizeLayoutColumns,
+  useWordPageLayout,
+} from '../utils/wordLayout';
 import FragmentImageGallery from './FragmentImageGallery.vue';
 import ParallelImageGallery from './ParallelImageGallery.vue';
 import type {
@@ -44,6 +51,7 @@ import type {
   FragmentDetail,
   FragmentImageDto,
   LanguageDto,
+  LayoutColumns,
   MatchHighlightDto,
   NodeSummary,
   ParallelImageDto,
@@ -100,6 +108,7 @@ const emit = defineEmits<{
   (e: 'select-binding', bindingId: number): void;
   (e: 'toggle-fragment-decoupled', decoupled: boolean): void;
   (e: 'manage-tags', nodeId: number): void;
+  (e: 'update-node-columns', payload: { nodeId: number; layoutColumns: LayoutColumns }): void;
   (e: 'parallel-images-changed', payload: { nodeId: number; count: number }): void;
   (e: 'notify', payload: { text: string; kind: 'success' | 'error' | 'info' }): void;
 }>();
@@ -659,22 +668,42 @@ const previewMap = computed(() => {
   return m;
 });
 
+const { wordPageLayout } = useWordPageLayout();
+const nodeLayoutColumns = computed<LayoutColumns>(() =>
+  normalizeLayoutColumns(props.node?.layoutColumns)
+);
+const pageLayoutSummary = computed(() => formatWordPageLayoutSummary(wordPageLayout.value));
+
+function setNodeLayoutColumns(cols: LayoutColumns) {
+  if (!props.node || nodeLayoutColumns.value === cols) return;
+  emit('update-node-columns', { nodeId: props.node.id, layoutColumns: cols });
+}
+
 // Sandboxed HTML document with strict CSP (no scripts, only inline styles + data: images)
 const safeHtmlSrcDoc = computed(() => {
   if (!props.fragment?.previewHtml) return '';
+  const cols = nodeLayoutColumns.value;
+  const colClass = cols === 2 ? 'tm-columns-2' : 'tm-columns-1';
+  const layoutCss = buildWordColumnsCss(wordPageLayout.value);
   return `<!doctype html>
 <html>
 <head>
 <meta charset="utf-8" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline';" />
 <style>
-  body { font-family: "Microsoft YaHei", SimSun, sans-serif; font-size: 13px; line-height: 1.5; color: #1e293b; padding: 16px; margin: 0; background: #fff; }
+  html, body { margin: 0; padding: 0; background: #edf2f7; }
+  body { font-family: "Microsoft YaHei", SimSun, sans-serif; font-size: 13px; line-height: 1.55; color: #1e293b; padding: 18px 14px 28px; }
   table { border-collapse: collapse; max-width: 100%; }
   td, th { border: 1px solid #cbd5e1; padding: 4px 8px; }
   img { max-width: 100%; height: auto; }
+  ${layoutCss}
 </style>
 </head>
-<body>${props.fragment.previewHtml}</body>
+<body>
+  <div class="tm-word-paper">
+    <div class="${colClass}">${props.fragment.previewHtml}</div>
+  </div>
+</body>
 </html>`;
 });
 
@@ -1019,6 +1048,36 @@ defineExpose({ scrollToSegment, clearImageCaches });
                 <Plus class="h-2.5 w-2.5" />
                 {{ node.tags.length > 0 ? '标签' : '添加标签' }}
               </button>
+              <div
+                class="inline-flex items-center gap-0.5 rounded-md bg-slate-100 p-0.5 text-[11px]"
+                title="预设该章节在导出 Word 时的分栏数"
+              >
+                <button
+                  type="button"
+                  class="rounded px-1.5 py-0.5 font-medium transition-colors"
+                  :class="
+                    nodeLayoutColumns === 1
+                      ? 'bg-white text-slate-800 shadow-2xs'
+                      : 'text-slate-500 hover:text-slate-800'
+                  "
+                  @click="setNodeLayoutColumns(1)"
+                >
+                  单栏
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-medium transition-colors"
+                  :class="
+                    nodeLayoutColumns === 2
+                      ? 'bg-indigo-600 text-white shadow-2xs'
+                      : 'text-slate-500 hover:text-slate-800'
+                  "
+                  @click="setNodeLayoutColumns(2)"
+                >
+                  <Columns2 class="h-2.5 w-2.5" />
+                  两栏
+                </button>
+              </div>
             </div>
           </div>
 
@@ -1139,6 +1198,12 @@ defineExpose({ scrollToSegment, clearImageCaches });
             >
               <Eye class="h-3.5 w-3.5 shrink-0" />
               图文视觉预览
+              <span
+                v-if="nodeLayoutColumns === 2"
+                class="rounded bg-indigo-100 px-1 py-0 text-[9px] font-semibold text-indigo-700"
+              >
+                两栏
+              </span>
             </button>
             <button
               type="button"
@@ -2002,9 +2067,44 @@ defineExpose({ scrollToSegment, clearImageCaches });
         </template>
 
         <!-- Tab 2: Sandboxed Offline HTML Visual Preview -->
-        <div v-else-if="activeTab === 'html'" class="mx-auto flex h-full max-w-4xl flex-col gap-3">
-          <div class="rounded-lg border border-blue-100 bg-blue-50/70 px-3.5 py-2 text-xs text-blue-800">
-            此视图为离线图文预览（已剥离脚本与外链、在无权限沙箱内渲染，并自动从 RTF 原稿回填内嵌图片）；标记变量请切回「标变量视图」。
+        <div v-else-if="activeTab === 'html'" class="mx-auto flex h-full max-w-5xl flex-col gap-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-100 bg-blue-50/70 px-3.5 py-2 text-xs text-blue-800">
+            <div class="min-w-0 flex-1">
+              <span class="font-medium">离线版面预览</span>
+              <span class="mx-1.5 text-blue-300">|</span>
+              <span>{{ pageLayoutSummary }}</span>
+              <span class="ml-1.5 text-[11px] text-blue-700/80">
+                {{ nodeLayoutColumns === 2 ? '（近似流式两栏预览，最终分页断点以 WPS/Word 导出为准）' : '（当前章节预设单栏）' }}
+              </span>
+            </div>
+            <div class="inline-flex shrink-0 items-center gap-1 rounded-md bg-white/90 p-0.5 ring-1 ring-blue-200/80">
+              <span class="px-1.5 text-[11px] font-medium text-slate-500">本章 Word 分栏</span>
+              <button
+                type="button"
+                class="rounded px-2 py-0.5 text-[11px] font-medium transition-colors"
+                :class="
+                  nodeLayoutColumns === 1
+                    ? 'bg-blue-600 text-white shadow-2xs'
+                    : 'text-slate-600 hover:bg-slate-100'
+                "
+                @click="setNodeLayoutColumns(1)"
+              >
+                单栏
+              </button>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition-colors"
+                :class="
+                  nodeLayoutColumns === 2
+                    ? 'bg-indigo-600 text-white shadow-2xs'
+                    : 'text-slate-600 hover:bg-slate-100'
+                "
+                @click="setNodeLayoutColumns(2)"
+              >
+                <Columns2 class="h-3 w-3" />
+                两栏
+              </button>
+            </div>
           </div>
           <div
             v-if="!fragment.previewHtml"
