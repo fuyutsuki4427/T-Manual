@@ -99,6 +99,10 @@ fn staging_survives_reload_and_supports_edits() {
         set_depth: None,
         node_kind: Some(NodeKind::Parallel),
         target_mode: None,
+        update_bind_target: None,
+        bind_to_node_id: None,
+        bind_target_key: None,
+        bind_assignments: None,
         add_tags: Some(vec![" A ".into(), "A".into(), "B".into()]),
         remove_tags: Some(vec![" B ".into()]),
     }).unwrap();
@@ -186,8 +190,10 @@ fn commit_fixture(preassembly: bool) {
 
     let result = state.capture.commit(None, &state, CommitCaptureSessionInput {
         lang: None,
+        mode: CommitCaptureMode::CreateChildren,
         target: target.clone(),
         target_parent_id: None,
+        target_node_id: None,
         item_ids: None,
         clear_committed: Some(true),
     }).unwrap();
@@ -216,8 +222,10 @@ fn commit_fixture(preassembly: bool) {
     drop(store);
     let result = state.capture.commit(None, &state, CommitCaptureSessionInput {
         lang: Some("en".into()),
+        mode: CommitCaptureMode::CreateChildren,
         target: target.clone(),
         target_parent_id: Some(existing),
+        target_node_id: None,
         item_ids: Some(retained),
         clear_committed: Some(false),
     }).unwrap();
@@ -268,8 +276,10 @@ fn a_failed_staging_clear_rolls_back_the_workspace_write() {
     ).unwrap();
     let commit = || state.capture.commit(None, &state, CommitCaptureSessionInput {
         lang: None,
+        mode: CommitCaptureMode::CreateChildren,
         target: WorkspaceTarget::Master,
         target_parent_id: None,
+        target_node_id: None,
         item_ids: None,
         clear_committed: Some(true),
     });
@@ -304,6 +314,9 @@ fn commit_preserves_siblings_across_skipped_depth_levels() {
             update_attach_target: None,
             attach_to_item_id: None,
             attach_to_node_id: None,
+            update_bind_target: None,
+            bind_to_node_id: None,
+            bind_target_key: None,
             tags: None,
             condition_note: None,
             image_note: None,
@@ -313,8 +326,10 @@ fn commit_preserves_siblings_across_skipped_depth_levels() {
 
     let result = state.capture.commit(None, &state, CommitCaptureSessionInput {
         lang: None,
+        mode: CommitCaptureMode::CreateChildren,
         target: WorkspaceTarget::Master,
         target_parent_id: None,
+        target_node_id: None,
         item_ids: None,
         clear_committed: Some(true),
     }).unwrap();
@@ -323,4 +338,281 @@ fn commit_preserves_siblings_across_skipped_depth_levels() {
     assert_eq!(node(*top_id).parent_id, None);
     assert_eq!(node(*a_id).parent_id, Some(*top_id));
     assert_eq!(node(*b_id).parent_id, Some(*top_id));
+}
+
+#[test]
+fn bind_existing_single_item_writes_multilingual_slot_without_creating_child() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("master.db")).unwrap();
+    let symbols_id = new_node(&db, "常用标准符号");
+    db.save_fragment(symbols_id, br"{\rtf1\ansi Chinese symbols}", None, Vec::new(), Vec::new()).unwrap();
+    let state = AppState::from_master(db);
+
+    let store = CaptureStore::open(&state.capture.path).unwrap();
+    let en_item = draft("Common Standard Symbols");
+    let en_id = en_item.item.id.clone();
+    store.insert(vec![en_item]).unwrap();
+    drop(store);
+
+    let result = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        lang: Some("en".into()),
+        mode: CommitCaptureMode::BindExisting,
+        target: WorkspaceTarget::Master,
+        target_parent_id: None,
+        target_node_id: Some(symbols_id),
+        item_ids: Some(vec![en_id]),
+        clear_committed: Some(true),
+    }).unwrap();
+
+    assert!(result.created_node_ids.is_empty());
+    assert_eq!(result.updated_node_ids, vec![symbols_id]);
+    assert_eq!(result.lang, "en");
+    assert_eq!(result.nodes.len(), 1);
+    assert_eq!(result.nodes[0].title, "常用标准符号");
+    assert!(result.nodes[0].has_fragment);
+    assert_eq!(result.nodes[0].available_langs, vec!["zh", "en"]);
+    assert!(result.state.items.is_empty());
+
+    state.with_db_read(&WorkspaceTarget::Master, |db| {
+        assert_eq!(db.get_fragment_for_lang(symbols_id, Some("zh"))?.unwrap().plain_text, "Chinese symbols");
+        assert_eq!(db.get_fragment_for_lang(symbols_id, Some("en"))?.unwrap().plain_text, "Common Standard Symbols");
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn bind_existing_multi_item_batch_assignments_overwrite_and_attach_image() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("master.db")).unwrap();
+    let foreword_id = new_node(&db, "前言");
+    let symbols_id = new_node(&db, "常用标准符号");
+    db.save_fragment(foreword_id, br"{\rtf1\ansi Chinese foreword}", None, Vec::new(), Vec::new()).unwrap();
+    db.save_fragment(symbols_id, br"{\rtf1\ansi Chinese symbols}", None, Vec::new(), Vec::new()).unwrap();
+    db.save_fragment_for_lang(foreword_id, Some("en"), br"{\rtf1\ansi Old English foreword}", None, Vec::new(), Vec::new()).unwrap();
+    let state = AppState::from_master(db);
+
+    let store = CaptureStore::open(&state.capture.path).unwrap();
+    let en_foreword = draft("Foreword v2");
+    let en_symbols = draft("Common Standard Symbols");
+    let mut img = image();
+    img.item.attach_to_item_id = Some(en_symbols.item.id.clone());
+    let (id_f, id_s) = (en_foreword.item.id.clone(), en_symbols.item.id.clone());
+    store.insert(vec![en_foreword, en_symbols, img]).unwrap();
+    store.batch_update(BatchUpdateCaptureItemsInput {
+        ids: Vec::new(),
+        depth_delta: None,
+        set_depth: None,
+        node_kind: None,
+        target_mode: None,
+        update_bind_target: None,
+        bind_to_node_id: None,
+        bind_target_key: Some("master".into()),
+        bind_assignments: Some(vec![
+            CaptureBindAssignmentInput { item_id: id_f, node_id: Some(foreword_id) },
+            CaptureBindAssignmentInput { item_id: id_s, node_id: Some(symbols_id) },
+        ]),
+        add_tags: None,
+        remove_tags: None,
+    }).unwrap();
+    drop(store);
+
+    let result = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        lang: Some("en".into()),
+        mode: CommitCaptureMode::BindExisting,
+        target: WorkspaceTarget::Master,
+        target_parent_id: None,
+        target_node_id: None,
+        item_ids: None,
+        clear_committed: Some(true),
+    }).unwrap();
+
+    assert!(result.created_node_ids.is_empty());
+    assert_eq!(result.updated_node_ids, vec![foreword_id, symbols_id]);
+    assert_eq!(result.attached_image_count, 1);
+    assert_eq!(result.nodes.len(), 2);
+    assert!(result.state.items.is_empty());
+    let symbols_node = result.nodes.iter().find(|n| n.id == symbols_id).unwrap();
+    assert_eq!(symbols_node.parallel_image_count, 1);
+    state.with_db_read(&WorkspaceTarget::Master, |db| {
+        assert_eq!(db.get_fragment_for_lang(foreword_id, Some("zh"))?.unwrap().plain_text, "Chinese foreword");
+        assert_eq!(db.get_fragment_for_lang(foreword_id, Some("en"))?.unwrap().plain_text, "Foreword v2");
+        assert_eq!(db.get_fragment_for_lang(symbols_id, Some("en"))?.unwrap().plain_text, "Common Standard Symbols");
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn bind_existing_rejects_unbound_duplicate_and_missing_targets_without_clearing() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("master.db")).unwrap();
+    let node_a = new_node(&db, "第一章");
+    let state = AppState::from_master(db);
+
+    let store = CaptureStore::open(&state.capture.path).unwrap();
+    let d1 = draft("Chapter 1 A");
+    let d2 = draft("Chapter 1 B");
+    let (id1, id2) = (d1.item.id.clone(), d2.item.id.clone());
+    store.insert(vec![d1, d2]).unwrap();
+    drop(store);
+
+    // 1. Multiple items without per-item binding
+    let err = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        lang: Some("en".into()),
+        mode: CommitCaptureMode::BindExisting,
+        target: WorkspaceTarget::Master,
+        target_parent_id: None,
+        target_node_id: Some(node_a),
+        item_ids: None,
+        clear_committed: Some(true),
+    }).unwrap_err();
+    assert!(err.message.contains("指定目标章节"));
+    assert_eq!(state.capture.get_state(&state, None).unwrap().items.len(), 2);
+
+    // 2. Duplicate target node across two RTF items
+    let store = CaptureStore::open(&state.capture.path).unwrap();
+    store.batch_update(BatchUpdateCaptureItemsInput {
+        ids: vec![id1.clone(), id2.clone()],
+        depth_delta: None,
+        set_depth: None,
+        node_kind: None,
+        target_mode: None,
+        update_bind_target: Some(true),
+        bind_to_node_id: Some(node_a),
+        bind_target_key: Some("master".into()),
+        bind_assignments: None,
+        add_tags: None,
+        remove_tags: None,
+    }).unwrap();
+    drop(store);
+
+    let err = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        lang: Some("en".into()),
+        mode: CommitCaptureMode::BindExisting,
+        target: WorkspaceTarget::Master,
+        target_parent_id: None,
+        target_node_id: None,
+        item_ids: None,
+        clear_committed: Some(true),
+    }).unwrap_err();
+    assert!(err.message.contains("同一个目标章节"));
+    assert_eq!(state.capture.get_state(&state, None).unwrap().items.len(), 2);
+
+    // 3. Missing/deleted target node
+    let store = CaptureStore::open(&state.capture.path).unwrap();
+    store.update(UpdateCaptureItemInput {
+        id: id1.clone(),
+        title: None,
+        depth: None,
+        node_kind: None,
+        target_mode: None,
+        update_attach_target: None,
+        attach_to_item_id: None,
+        attach_to_node_id: None,
+        update_bind_target: Some(true),
+        bind_to_node_id: Some(999_999),
+        bind_target_key: Some("master".into()),
+        tags: None,
+        condition_note: None,
+        image_note: None,
+    }).unwrap();
+    drop(store);
+
+    let err = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        lang: Some("en".into()),
+        mode: CommitCaptureMode::BindExisting,
+        target: WorkspaceTarget::Master,
+        target_parent_id: None,
+        target_node_id: None,
+        item_ids: Some(vec![id1]),
+        clear_committed: Some(true),
+    }).unwrap_err();
+    assert!(err.message.contains("不存在或已被删除"));
+    assert_eq!(state.capture.get_state(&state, None).unwrap().items.len(), 2);
+}
+
+#[test]
+fn legacy_staging_metadata_without_bind_to_node_id_deserializes() {
+    let sample = draft("Legacy item").item;
+    let mut value = serde_json::to_value(&sample).unwrap();
+    value.as_object_mut().unwrap().remove("bindToNodeId");
+    value.as_object_mut().unwrap().remove("bindTargetKey");
+    let decoded: CaptureDraftItemDto = serde_json::from_value(value).unwrap();
+    assert_eq!(decoded.bind_to_node_id, None);
+    assert_eq!(decoded.bind_target_key, None);
+}
+
+#[test]
+fn bind_existing_ignores_cross_workspace_binding_and_preserves_unselected_explicit_image() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("master.db")).unwrap();
+    let master_node = new_node(&db, "主库章节");
+    db.save_fragment(master_node, br"{\rtf1\ansi Master zh}", None, Vec::new(), Vec::new()).unwrap();
+    let state = AppState::from_master(db);
+
+    let pre_path = dir.path().join("cross-ws.tmpre");
+    state.export_preassembly_from_master(ExportPreassemblyFromMasterInput {
+        title: "Cross WS".into(),
+        selected_node_ids: vec![master_node],
+        active_preset_id: None,
+        overrides: HashMap::new(),
+        notes: Vec::new(),
+        target_path: pre_path.to_string_lossy().into_owned(),
+    }).unwrap();
+    let summary = state.import_preassembly_package(&pre_path, false).unwrap();
+    let pre_target = WorkspaceTarget::Preassembly { id: summary.workspace_id };
+    let pre_node = state.with_db_read(&pre_target, |db| Ok(db.list_nodes()?[0].id)).unwrap();
+    assert_eq!(pre_node, master_node); // Same numeric ID in two different workspaces
+
+    let store = CaptureStore::open(&state.capture.path).unwrap();
+    let d1 = draft("English 1");
+    let d2 = draft("English 2");
+    let mut img = image();
+    img.item.attach_to_item_id = Some(d1.item.id.clone());
+    let (id1, id2, img_id) = (d1.item.id.clone(), d2.item.id.clone(), img.item.id.clone());
+    store.insert(vec![d1, d2, img]).unwrap();
+    // Bind both drafts inside Master workspace
+    store.batch_update(BatchUpdateCaptureItemsInput {
+        ids: Vec::new(),
+        depth_delta: None,
+        set_depth: None,
+        node_kind: None,
+        target_mode: None,
+        update_bind_target: None,
+        bind_to_node_id: None,
+        bind_target_key: Some("master".into()),
+        bind_assignments: Some(vec![
+            CaptureBindAssignmentInput { item_id: id1.clone(), node_id: Some(master_node) },
+            CaptureBindAssignmentInput { item_id: id2.clone(), node_id: Some(master_node) },
+        ]),
+        add_tags: None,
+        remove_tags: None,
+    }).unwrap();
+    drop(store);
+
+    // Committing into Preassembly must NOT treat Master's bind_to_node_id as bound
+    let err = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        lang: Some("en".into()),
+        mode: CommitCaptureMode::BindExisting,
+        target: pre_target.clone(),
+        target_parent_id: None,
+        target_node_id: None,
+        item_ids: Some(vec![id1.clone()]),
+        clear_committed: Some(true),
+    }).unwrap_err();
+    assert!(err.message.contains("请选择要写入的目标章节"));
+
+    // Committing ONLY the image whose explicit attach_to_item_id (d1) was not selected must NOT fall back to pre_node
+    let img_res = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        lang: Some("en".into()),
+        mode: CommitCaptureMode::BindExisting,
+        target: pre_target.clone(),
+        target_parent_id: None,
+        target_node_id: Some(pre_node),
+        item_ids: Some(vec![img_id.clone()]),
+        clear_committed: Some(true),
+    }).unwrap();
+    assert_eq!(img_res.attached_image_count, 0);
+    assert_eq!(img_res.skipped_count, 1);
+    assert!(img_res.warnings.iter().any(|w| w.contains("本次未入库")));
+    assert!(img_res.state.items.iter().any(|item| item.id == img_id));
 }

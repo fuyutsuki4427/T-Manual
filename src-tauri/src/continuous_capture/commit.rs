@@ -2,7 +2,9 @@ use super::store::{CaptureStore, DraftContent};
 use super::{ContinuousCaptureManager, UPDATED};
 use crate::clipboard::{HTML_FORMAT, RTF_FORMAT};
 use crate::commands::AppState;
-use crate::db::{nodes::ensure_node, parallel_images::NewParallelImage, Database};
+use crate::db::{
+    languages::normalize_lang, nodes::ensure_node, parallel_images::NewParallelImage, Database,
+};
 use crate::error::{AppError, Result};
 use crate::html_preview;
 use crate::models::*;
@@ -12,6 +14,7 @@ use tauri::{AppHandle, Emitter};
 #[derive(Default)]
 struct Written {
     created_node_ids: Vec<i64>,
+    updated_node_ids: Vec<i64>,
     attached_image_count: usize,
     skipped_count: usize,
     warnings: Vec<String>,
@@ -32,7 +35,8 @@ impl ContinuousCaptureManager {
             .filter(|item| selected.as_ref().is_none_or(|ids| ids.contains(&item.id)))
             .collect();
         let preassembly = matches!(input.target, WorkspaceTarget::Preassembly { .. });
-        let lang = input.lang.as_deref();
+        let committed_lang = normalize_lang(input.lang.as_deref());
+        let lang = Some(committed_lang.as_str());
         let clear = input.clear_committed.unwrap_or(true);
         let (written, nodes) = if items.is_empty() {
             (Written::default(), state.with_db_read(&input.target, |db| db.list_nodes_for_lang(lang))?)
@@ -45,8 +49,19 @@ impl ContinuousCaptureManager {
                 }
                 let conn = db.connection()?;
                 let tx = if preassembly { None } else { Some(conn.unchecked_transaction()?) };
-                let written = write_items(db, store, items, input.target_parent_id, lang)?;
-                if preassembly && !written.created_node_ids.is_empty() {
+                let written = match input.mode {
+                    CommitCaptureMode::CreateChildren => {
+                        write_items_create_children(db, store, items, input.target_parent_id, lang)?
+                    }
+                    CommitCaptureMode::BindExisting => {
+                        let fallback_target = input.target_node_id.or(input.target_parent_id);
+                        let target_key = input.target.cache_key();
+                        write_items_bind_existing(db, store, items, fallback_target, &target_key, lang)?
+                    }
+                };
+                if preassembly
+                    && (!written.created_node_ids.is_empty() || !written.updated_node_ids.is_empty())
+                {
                     db.ensure_preassembly_node_tasks()?;
                 }
                 if clear {
@@ -77,6 +92,8 @@ impl ContinuousCaptureManager {
         }
         Ok(CommitCaptureResult {
             created_node_ids: written.created_node_ids,
+            updated_node_ids: written.updated_node_ids,
+            lang: committed_lang,
             attached_image_count: written.attached_image_count,
             skipped_count: written.skipped_count,
             warnings,
@@ -86,7 +103,72 @@ impl ContinuousCaptureManager {
     }
 }
 
-fn write_items(
+fn save_rtf_content(
+    db: &Database,
+    node_id: i64,
+    lang: Option<&str>,
+    content: DraftContent,
+) -> Result<Vec<String>> {
+    let raw = content.raw_rtf.ok_or_else(|| AppError::new("DATABASE_ERROR", "采集条目缺少 RTF 数据"))?;
+    let mut formats = vec![RTF_FORMAT.into()];
+    // save_fragment_for_lang reparses the RTF and returns its parser warnings.
+    let mut warnings = Vec::new();
+    let preview = content.raw_html.as_deref().and_then(|html| {
+        formats.push(HTML_FORMAT.into());
+        let preview = html_preview::capture(html);
+        if preview.is_none() {
+            warnings.push("Clipboard HTML has invalid CF_HTML offsets or text".into());
+        }
+        preview
+    });
+    Ok(db.save_fragment_for_lang(node_id, lang, &raw, preview, formats, warnings)?.warnings)
+}
+
+fn write_attachments(
+    db: &Database,
+    store: &CaptureStore,
+    attachments: Vec<(CaptureDraftItemDto, Option<i64>)>,
+    written_by_item: &HashMap<String, i64>,
+    fallback_node_id: Option<i64>,
+    result: &mut Written,
+) -> Result<()> {
+    let conn = db.connection()?;
+    for (item, previous_node) in attachments {
+        let has_explicit_item = item.attach_to_item_id.is_some();
+        let has_explicit_node = item.attach_to_node_id.is_some();
+        let explicit_item = item.attach_to_item_id.as_ref().and_then(|id| written_by_item.get(id)).copied();
+        let mut destination = explicit_item;
+        if destination.is_none() && !has_explicit_item {
+            if let Some(id) = item.attach_to_node_id {
+                let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM nodes WHERE id = ?1)", [id], |row| row.get(0))?;
+                destination = exists.then_some(id);
+            }
+        }
+        if destination.is_none() && has_explicit_item {
+            result.skipped_count += 1;
+            result.warnings.push(format!("「{}」关联的章节条目本次未入库，图片已保留在采集列表中", item.title));
+            continue;
+        }
+        if destination.is_none() && has_explicit_node {
+            result.skipped_count += 1;
+            result.warnings.push(format!("「{}」指定的挂载章节不存在，图片已保留在采集列表中", item.title));
+            continue;
+        }
+        let destination = destination.or(previous_node).or(fallback_node_id);
+        if let Some(node_id) = destination {
+            let content = store.content(&item.id)?;
+            attach(db, &item, content, node_id)?;
+            result.attached_image_count += 1;
+            result.cleared_ids.push(item.id);
+        } else {
+            result.skipped_count += 1;
+            result.warnings.push(format!("「{}」没有可附加的章节，图片已保留在采集列表中", item.title));
+        }
+    }
+    Ok(())
+}
+
+fn write_items_create_children(
     db: &Database,
     store: &CaptureStore,
     items: Vec<CaptureDraftItemDto>,
@@ -143,19 +225,7 @@ fn write_items(
             attach(db, &item, content, node.id)?;
             result.attached_image_count += 1;
         } else {
-            let raw = content.raw_rtf.ok_or_else(|| AppError::new("DATABASE_ERROR", "采集条目缺少 RTF 数据"))?;
-            let mut formats = vec![RTF_FORMAT.into()];
-            // save_fragment reparses the RTF and returns its parser warnings.
-            let mut warnings = Vec::new();
-            let preview = content.raw_html.as_deref().and_then(|html| {
-                formats.push(HTML_FORMAT.into());
-                let preview = html_preview::capture(html);
-                if preview.is_none() {
-                    warnings.push("Clipboard HTML has invalid CF_HTML offsets or text".into());
-                }
-                preview
-            });
-            result.warnings.extend(db.save_fragment_for_lang(node.id, lang, &raw, preview, formats, warnings)?.warnings);
+            result.warnings.extend(save_rtf_content(db, node.id, lang, content)?);
         }
         parents.push((depth, node.id));
         created.insert(item.id.clone(), node.id);
@@ -163,26 +233,108 @@ fn write_items(
         result.cleared_ids.push(item.id);
     }
 
-    for (item, previous_node) in attachments {
-        let explicit_item = item.attach_to_item_id.as_ref().and_then(|id| created.get(id)).copied();
-        let mut destination = explicit_item;
-        if destination.is_none() {
-            if let Some(id) = item.attach_to_node_id {
-                let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM nodes WHERE id = ?1)", [id], |row| row.get(0))?;
-                destination = exists.then_some(id);
+    write_attachments(db, store, attachments, &created, target_parent_id, &mut result)?;
+    Ok(result)
+}
+
+fn write_items_bind_existing(
+    db: &Database,
+    store: &CaptureStore,
+    items: Vec<CaptureDraftItemDto>,
+    fallback_target_id: Option<i64>,
+    current_target_key: &str,
+    lang: Option<&str>,
+) -> Result<Written> {
+    let conn = db.connection()?;
+    if let Some(id) = fallback_target_id {
+        ensure_node(conn, id)?;
+    }
+
+    let chapter_items_count = items
+        .iter()
+        .filter(|item| item.target_mode == CaptureItemTargetMode::Chapter)
+        .count();
+
+    let mut resolved_targets: HashMap<String, i64> = HashMap::new();
+    let mut seen_rtf_targets: HashMap<i64, String> = HashMap::new();
+    for item in &items {
+        if item.target_mode != CaptureItemTargetMode::Chapter {
+            continue;
+        }
+        let scoped_bind_id = match (item.bind_to_node_id, item.bind_target_key.as_deref()) {
+            (Some(_), Some(key)) if key != current_target_key => None,
+            (Some(id), _) => Some(id),
+            (None, _) => None,
+        };
+        let dest_node_id = match scoped_bind_id {
+            Some(id) => Some(id),
+            None if chapter_items_count == 1 => fallback_target_id,
+            None => {
+                return Err(AppError::invalid(
+                    "批量写入已有章节时，请先为每条采集项指定目标章节（或仅勾选单条再导入）",
+                ));
+            }
+        };
+        let Some(dest_node_id) = dest_node_id else {
+            return Err(AppError::invalid("请选择要写入的目标章节"));
+        };
+        ensure_node(conn, dest_node_id).map_err(|_| {
+            AppError::new(
+                "NOT_FOUND",
+                format!("「{}」绑定的目标章节（ID: {}）不存在或已被删除", item.title, dest_node_id),
+            )
+        })?;
+        if item.content_kind != CaptureContentKind::PureImage {
+            if let Some(prev_title) = seen_rtf_targets.insert(dest_node_id, item.title.clone()) {
+                return Err(AppError::invalid(format!(
+                    "多条采集项（「{}」与「{}」）指向同一个目标章节，请调整目标章节后再入库",
+                    prev_title, item.title
+                )));
             }
         }
-        let destination = destination.or(previous_node).or(target_parent_id);
-        if let Some(node_id) = destination {
-            let content = store.content(&item.id)?;
-            attach(db, &item, content, node_id)?;
-            result.attached_image_count += 1;
-            result.cleared_ids.push(item.id);
-        } else {
-            result.skipped_count += 1;
-            result.warnings.push(format!("「{}」没有可附加的章节，图片已保留在采集列表中", item.title));
-        }
+        resolved_targets.insert(item.id.clone(), dest_node_id);
     }
+
+    let mut result = Written::default();
+    let mut written_by_item: HashMap<String, i64> = HashMap::new();
+    let mut last_written_node_id: Option<i64> = None;
+    let mut attachments = Vec::new();
+    for item in items {
+        match (item.target_mode, item.content_kind) {
+            (CaptureItemTargetMode::Discard, _) => {
+                result.skipped_count += 1;
+                result.cleared_ids.push(item.id);
+                continue;
+            }
+            (CaptureItemTargetMode::AttachParallelImage, CaptureContentKind::PureImage) => {
+                attachments.push((item, last_written_node_id));
+                continue;
+            }
+            (CaptureItemTargetMode::AttachParallelImage, _) => {
+                result.skipped_count += 1;
+                result.warnings.push(format!("「{}」需要作为章节提交，已保留在采集列表中", item.title));
+                continue;
+            }
+            (CaptureItemTargetMode::Chapter, _) => {}
+        }
+
+        let dest_node_id = *resolved_targets
+            .get(&item.id)
+            .ok_or_else(|| AppError::invalid("请选择要写入的目标章节"))?;
+        let content = store.content(&item.id)?;
+        if item.content_kind == CaptureContentKind::PureImage {
+            attach(db, &item, content, dest_node_id)?;
+            result.attached_image_count += 1;
+        } else {
+            result.warnings.extend(save_rtf_content(db, dest_node_id, lang, content)?);
+            result.updated_node_ids.push(dest_node_id);
+        }
+        written_by_item.insert(item.id.clone(), dest_node_id);
+        last_written_node_id = Some(dest_node_id);
+        result.cleared_ids.push(item.id);
+    }
+
+    write_attachments(db, store, attachments, &written_by_item, fallback_target_id, &mut result)?;
     Ok(result)
 }
 

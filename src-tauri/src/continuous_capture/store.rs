@@ -56,6 +56,8 @@ impl NewDraft {
                 target_mode,
                 attach_to_item_id: None,
                 attach_to_node_id: None,
+                bind_to_node_id: None,
+                bind_target_key: None,
                 tags: Vec::new(),
                 condition_note: String::new(),
                 image_note: String::new(),
@@ -259,6 +261,15 @@ impl CaptureStore {
                 item.attach_to_node_id = Some(id);
             }
         }
+        if input.update_bind_target.unwrap_or(false) {
+            item.bind_to_node_id = input.bind_to_node_id;
+            item.bind_target_key = input.bind_to_node_id.and(input.bind_target_key);
+        } else if let Some(id) = input.bind_to_node_id {
+            item.bind_to_node_id = Some(id);
+            if input.bind_target_key.is_some() {
+                item.bind_target_key = input.bind_target_key;
+            }
+        }
         if let Some(tags) = input.tags {
             item.tags = normalize_tags(tags);
         }
@@ -288,10 +299,35 @@ impl CaptureStore {
             if let Some(mode) = input.target_mode {
                 item.target_mode = mode;
             }
+            if input.update_bind_target.unwrap_or(false) {
+                item.bind_to_node_id = input.bind_to_node_id;
+                item.bind_target_key = input.bind_to_node_id.and_then(|_| input.bind_target_key.clone());
+            } else if let Some(node_id) = input.bind_to_node_id {
+                item.bind_to_node_id = Some(node_id);
+                if input.bind_target_key.is_some() {
+                    item.bind_target_key = input.bind_target_key.clone();
+                }
+            }
             item.tags.extend(add.iter().cloned());
             item.tags = normalize_tags(std::mem::take(&mut item.tags));
             item.tags.retain(|tag| !remove.contains(tag));
             Self::save_metadata(&tx, &metadata)?;
+        }
+        if let Some(assignments) = input.bind_assignments {
+            for assignment in assignments {
+                let mut metadata = tx
+                    .query_row(
+                        &format!("{SELECT_ITEMS} WHERE id = ?1"),
+                        [&assignment.item_id],
+                        read_item,
+                    )
+                    .optional()?
+                    .ok_or_else(|| missing_item(&assignment.item_id))?;
+                metadata.item.bind_to_node_id = assignment.node_id;
+                metadata.item.bind_target_key =
+                    assignment.node_id.and_then(|_| input.bind_target_key.clone());
+                Self::save_metadata(&tx, &metadata)?;
+            }
         }
         tx.commit()?;
         Ok(())

@@ -355,12 +355,24 @@ impl ContinuousCaptureManager {
         self.publish(app, state, &mut session)
     }
 
-    pub fn update(&self, app: &AppHandle, state: &AppState, input: UpdateCaptureItemInput) -> Result<ContinuousCaptureStateDto> {
-        self.edit(app, state, |store| store.update(input))
+    pub fn update(&self, app: &AppHandle, state: &AppState, mut input: UpdateCaptureItemInput) -> Result<ContinuousCaptureStateDto> {
+        let mut session = self.lock()?;
+        if input.bind_target_key.is_none() && input.bind_to_node_id.is_some() {
+            input.bind_target_key = Some(session.view.target.cache_key());
+        }
+        session.store(&self.path)?.update(input)?;
+        self.publish(app, state, &mut session)
     }
 
-    pub fn batch_update(&self, app: &AppHandle, state: &AppState, input: BatchUpdateCaptureItemsInput) -> Result<ContinuousCaptureStateDto> {
-        self.edit(app, state, |store| store.batch_update(input))
+    pub fn batch_update(&self, app: &AppHandle, state: &AppState, mut input: BatchUpdateCaptureItemsInput) -> Result<ContinuousCaptureStateDto> {
+        let mut session = self.lock()?;
+        let has_bind = input.bind_to_node_id.is_some()
+            || input.bind_assignments.as_ref().is_some_and(|a| a.iter().any(|x| x.node_id.is_some()));
+        if input.bind_target_key.is_none() && has_bind {
+            input.bind_target_key = Some(session.view.target.cache_key());
+        }
+        session.store(&self.path)?.batch_update(input)?;
+        self.publish(app, state, &mut session)
     }
 
     pub fn reorder(&self, app: &AppHandle, state: &AppState, ids: Vec<String>) -> Result<ContinuousCaptureStateDto> {

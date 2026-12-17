@@ -7,11 +7,15 @@ import {
   CheckCircle2,
   ExternalLink,
   FileText,
+  FolderPlus,
   GitBranch,
   Image as ImageIcon,
   IndentDecrease,
   IndentIncrease,
+  Languages,
   Layers,
+  Link2,
+  ListOrdered,
   Loader2,
   Pause,
   Play,
@@ -19,13 +23,16 @@ import {
   Table2,
   Tag,
   Trash2,
+  Unlink2,
   Wand2,
   X,
 } from 'lucide-vue-next';
 import { continuousCaptureApi, formatError } from '../services/tauri';
 import type {
+  CaptureBindAssignmentInput,
   CaptureContentKind,
   CaptureDraftItemDto,
+  CommitCaptureMode,
   CommitCaptureResult,
   ContinuousCaptureStateDto,
   LanguageDto,
@@ -41,6 +48,7 @@ const props = defineProps<{
   target: WorkspaceTarget;
   state: ContinuousCaptureStateDto | null;
   existingNodes: NodeSummary[];
+  selectedNodeId?: number | null;
   languages?: LanguageDto[];
   activeLang?: string;
 }>();
@@ -57,18 +65,113 @@ const committing = ref(false);
 const activeItemId = ref<string | null>(null);
 const selectedIds = ref<Set<string>>(new Set());
 const batchTagInput = ref('');
+const commitMode = ref<CommitCaptureMode>('create_children');
 const targetParentId = ref<number | null>(null);
+const targetNodeId = ref<number | null>(null);
 const commitLang = ref<string>(props.activeLang ?? 'zh');
 const confirmClear = ref(false);
+const modeAutoHint = ref<string | null>(null);
+
+const defaultLangCode = computed(
+  () => props.languages?.find((l) => l.isDefault)?.code ?? 'zh'
+);
+const commitLangObj = computed(
+  () => props.languages?.find((l) => l.code === commitLang.value) ?? null
+);
+const commitLangName = computed(() => commitLangObj.value?.name ?? commitLang.value);
+const commitLangShort = computed(
+  () => commitLangObj.value?.shortLabel ?? commitLang.value.toUpperCase()
+);
+
+const existingNodeMap = computed(() => {
+  const map = new Map<number, NodeSummary>();
+  for (const n of props.existingNodes) map.set(n.id, n);
+  return map;
+});
+
+const currentTargetKey = computed(() =>
+  props.target.kind === 'master' ? 'master' : `preassembly:${props.target.id}`
+);
+
+function getScopedBindNodeId(item: CaptureDraftItemDto): number | null {
+  if (item.bindToNodeId == null) return null;
+  if (item.bindTargetKey && item.bindTargetKey !== currentTargetKey.value) {
+    return null;
+  }
+  return item.bindToNodeId;
+}
+
+function isStaleRowBind(item: CaptureDraftItemDto): boolean {
+  const id = getScopedBindNodeId(item);
+  return id !== null && !existingNodeMap.value.has(id);
+}
+
+function pickDefaultTargetNodeId(lang: string): number | null {
+  if (props.selectedNodeId != null && existingNodeMap.value.has(props.selectedNodeId)) {
+    return props.selectedNodeId;
+  }
+  const missing = orderedNodes.value.find(
+    (opt) => !(opt.node.availableLangs ?? []).includes(lang)
+  );
+  return missing?.node.id ?? orderedNodes.value[0]?.node.id ?? null;
+}
 
 watch(
   () => props.open,
   (isOpen) => {
     if (isOpen) {
-      commitLang.value = props.activeLang ?? 'zh';
+      modeAutoHint.value = null;
+      const initialLang = props.activeLang ?? defaultLangCode.value;
+      commitLang.value = initialLang;
+      if (props.existingNodes.length > 0) {
+        if (targetNodeId.value === null || !existingNodeMap.value.has(targetNodeId.value)) {
+          targetNodeId.value = pickDefaultTargetNodeId(initialLang);
+        }
+        const hasAnyBound = items.value.some((i) => getScopedBindNodeId(i) != null);
+        if (initialLang !== defaultLangCode.value || hasAnyBound) {
+          commitMode.value = 'bind_existing';
+        } else {
+          commitMode.value = 'create_children';
+        }
+      } else {
+        commitMode.value = 'create_children';
+        targetNodeId.value = null;
+      }
     }
-  },
+  }
 );
+
+watch(commitLang, (nextLang, prevLang) => {
+  if (!props.open || nextLang === prevLang) return;
+  if (props.existingNodes.length === 0) return;
+  if (nextLang !== defaultLangCode.value && commitMode.value !== 'bind_existing') {
+    if (targetParentId.value !== null && existingNodeMap.value.has(targetParentId.value)) {
+      targetNodeId.value = targetParentId.value;
+    } else if (targetNodeId.value === null || !existingNodeMap.value.has(targetNodeId.value)) {
+      targetNodeId.value = pickDefaultTargetNodeId(nextLang);
+    }
+    commitMode.value = 'bind_existing';
+    const nextName = props.languages?.find((l) => l.code === nextLang)?.name ?? nextLang;
+    modeAutoHint.value = `已自动切为「写入已有章节」，将写入目标章节的${nextName}版本（如需新建章节可手动切回）`;
+  }
+});
+
+function setCommitMode(mode: CommitCaptureMode) {
+  if (mode === 'bind_existing' && props.existingNodes.length === 0) return;
+  modeAutoHint.value = null;
+  if (mode === 'bind_existing' && commitMode.value !== 'bind_existing') {
+    if (targetParentId.value !== null && existingNodeMap.value.has(targetParentId.value)) {
+      targetNodeId.value = targetParentId.value;
+    } else if (targetNodeId.value === null || !existingNodeMap.value.has(targetNodeId.value)) {
+      targetNodeId.value = pickDefaultTargetNodeId(commitLang.value);
+    }
+  } else if (mode === 'create_children' && commitMode.value !== 'create_children') {
+    if (targetNodeId.value !== null && existingNodeMap.value.has(targetNodeId.value)) {
+      targetParentId.value = targetNodeId.value;
+    }
+  }
+  commitMode.value = mode;
+}
 const draggingId = ref<string | null>(null);
 
 const items = computed(() => props.state?.items ?? []);
@@ -119,12 +222,15 @@ const commitSummary = computed(() => {
   return { chapters, attachImages, duplicates, total: effectiveCommitItems.value.length };
 });
 
-interface ParentOption {
+interface OrderedNodeOption {
   id: number;
+  node: NodeSummary;
   label: string;
+  compactLabel: string;
+  hasCommitLang: boolean;
 }
 
-const parentNodeOptions = computed<ParentOption[]>(() => {
+const orderedNodes = computed<OrderedNodeOption[]>(() => {
   const byParent = new Map<number | null, NodeSummary[]>();
   for (const n of props.existingNodes) {
     const arr = byParent.get(n.parentId) ?? [];
@@ -134,18 +240,310 @@ const parentNodeOptions = computed<ParentOption[]>(() => {
   for (const arr of byParent.values()) {
     arr.sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
   }
-  const out: ParentOption[] = [];
+  const out: OrderedNodeOption[] = [];
+  const lang = commitLang.value;
+  const short = commitLangShort.value;
   const walk = (pid: number | null, depth: number) => {
     const children = byParent.get(pid) ?? [];
     for (const c of children) {
       const prefix = depth > 0 ? `${'　'.repeat(depth)}└ ` : '';
-      out.push({ id: c.id, label: `${prefix}${c.title}` });
+      const hasCommitLang = (c.availableLangs ?? []).includes(lang);
+      const statusSuffix = hasCommitLang ? `（已有${short}·覆盖）` : `（缺${short}）`;
+      out.push({
+        id: c.id,
+        node: c,
+        label: `${prefix}${c.title}`,
+        compactLabel: `${prefix}${c.title} ${statusSuffix}`,
+        hasCommitLang,
+      });
       walk(c.id, depth + 1);
     }
   };
   walk(null, 0);
   return out;
 });
+
+const parentNodeOptions = computed(() => orderedNodes.value);
+
+const effectiveChapterItems = computed(() =>
+  effectiveCommitItems.value.filter((i) => i.targetMode === 'chapter')
+);
+
+const isSingleChapterCommit = computed(() => effectiveChapterItems.value.length === 1);
+
+function isItemInCommitScope(item: CaptureDraftItemDto): boolean {
+  return selectedIds.value.size === 0 || selectedIds.value.has(item.id);
+}
+
+function resolveEffectiveBindNodeId(item: CaptureDraftItemDto): number | null {
+  const scoped = getScopedBindNodeId(item);
+  if (scoped !== null) {
+    return existingNodeMap.value.has(scoped) ? scoped : null;
+  }
+  if (
+    isSingleChapterCommit.value &&
+    isItemInCommitScope(item) &&
+    targetNodeId.value != null &&
+    existingNodeMap.value.has(targetNodeId.value)
+  ) {
+    return targetNodeId.value;
+  }
+  return null;
+}
+
+const bindValidation = computed(() => {
+  const missingIds = new Set<string>();
+  const staleIds = new Set<string>();
+  const conflictIds = new Set<string>();
+  const seenRtfByNode = new Map<number, string[]>();
+  let boundChapters = 0;
+  let overwriteCount = 0;
+  let newLangCount = 0;
+
+  for (const item of effectiveChapterItems.value) {
+    if (isStaleRowBind(item)) {
+      staleIds.add(item.id);
+      continue;
+    }
+    const nodeId = resolveEffectiveBindNodeId(item);
+    if (nodeId === null) {
+      missingIds.add(item.id);
+      continue;
+    }
+    boundChapters++;
+    const node = existingNodeMap.value.get(nodeId);
+    if (item.contentKind !== 'pure_image') {
+      const list = seenRtfByNode.get(nodeId) ?? [];
+      list.push(item.id);
+      seenRtfByNode.set(nodeId, list);
+      if ((node?.availableLangs ?? []).includes(commitLang.value)) {
+        overwriteCount++;
+      } else {
+        newLangCount++;
+      }
+    }
+  }
+
+  for (const ids of seenRtfByNode.values()) {
+    if (ids.length > 1) {
+      for (const id of ids) conflictIds.add(id);
+    }
+  }
+
+  let blockingReason: string | null = null;
+  if (staleIds.size > 0) {
+    blockingReason = `有 ${staleIds.size} 条绑定的原章节已被删除，请重新选择或点「清除绑定」`;
+  } else if (conflictIds.size > 0) {
+    blockingReason = '存在多条采集项指向同一目标章节，请调整后再入库';
+  } else if (missingIds.size > 0) {
+    blockingReason = isSingleChapterCommit.value
+      ? '请先选择要写入的目标章节'
+      : `还有 ${missingIds.size} 条未指定目标章节，请逐行选择或点「顺位绑定」`;
+  }
+
+  return {
+    boundChapters,
+    overwriteCount,
+    newLangCount,
+    missingIds,
+    staleIds,
+    conflictIds,
+    canCommit:
+      effectiveCommitItems.value.length > 0 &&
+      staleIds.size === 0 &&
+      missingIds.size === 0 &&
+      conflictIds.size === 0,
+    blockingReason,
+  };
+});
+
+const hasAnyBoundInScope = computed(() => {
+  const pool =
+    selectedIds.value.size > 0
+      ? items.value.filter((i) => selectedIds.value.has(i.id))
+      : items.value;
+  return pool.some((i) => getScopedBindNodeId(i) != null);
+});
+
+function extractLeadingSectionKey(title: string): string | null {
+  const trimmed = title.trim();
+  if (!trimmed) return null;
+  // Multi-level numeric: 1.2.3, 8.1, 12.4.1
+  const dotted = trimmed.match(/^(\d+(?:\.\d+)+)(?=[\s、.)）\-—]|$)/);
+  if (dotted) return dotted[1];
+  // Appendix numeric: A.1, 附录A, Appendix A
+  const appendix = trimmed.match(/^(?:附录|appendix)\s*([a-z](?:\.\d+)*)/i);
+  if (appendix) return `app:${appendix[1].toLowerCase()}`;
+  const alphaDotted = trimmed.match(/^([a-z]\.\d+(?:\.\d+)*)(?=[\s、.)）\-—]|$)/i);
+  if (alphaDotted) return `app:${alphaDotted[1].toLowerCase()}`;
+  // Chapter / Section Arabic: 第1章, Chapter 1, Section 2, 1. / 1、
+  const chapterNum = trimmed.match(/^(?:第\s*(\d+)\s*[章节篇部分]|(?:chapter|section|part)\s*(\d+)|(\d+)[.、)）])(?=\s|$|\D)/i);
+  if (chapterNum) {
+    const num = chapterNum[1] ?? chapterNum[2] ?? chapterNum[3];
+    if (num) return num;
+  }
+  // Chinese numeral headings: 一、 / 二、 / 第十一章
+  const cnMatch = trimmed.match(/^(?:第\s*)?([一二三四五六七八九十百]+)(?:[、.．]|[章节篇部分])/);
+  if (cnMatch) {
+    const val = parseSimpleChineseNumeral(cnMatch[1]);
+    if (val !== null) return String(val);
+  }
+  return null;
+}
+
+function parseSimpleChineseNumeral(text: string): number | null {
+  const digits: Record<string, number> = {
+    一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9,
+  };
+  if (text === '十') return 10;
+  if (text.length === 1 && digits[text]) return digits[text];
+  if (text.startsWith('十') && text.length === 2 && digits[text[1]]) {
+    return 10 + digits[text[1]];
+  }
+  const tenIdx = text.indexOf('十');
+  if (tenIdx === 1 && digits[text[0]]) {
+    const tens = digits[text[0]] * 10;
+    if (text.length === 2) return tens;
+    if (text.length === 3 && digits[text[2]]) return tens + digits[text[2]];
+  }
+  return null;
+}
+
+function targetChapterBatchItems(): CaptureDraftItemDto[] {
+  const pool =
+    selectedIds.value.size > 0
+      ? items.value.filter((i) => selectedIds.value.has(i.id))
+      : items.value;
+  return pool.filter((i) => i.targetMode === 'chapter');
+}
+
+async function handleSmartMatchByNumbering() {
+  const chapterItems = targetChapterBatchItems();
+  if (chapterItems.length === 0 || orderedNodes.value.length === 0) return;
+
+  const byKey = new Map<string, NodeSummary[]>();
+  const byTitle = new Map<string, NodeSummary[]>();
+  for (const opt of orderedNodes.value) {
+    const key = extractLeadingSectionKey(opt.node.title);
+    if (key) {
+      const list = byKey.get(key) ?? [];
+      list.push(opt.node);
+      byKey.set(key, list);
+    }
+    const normTitle = opt.node.title.trim().toLowerCase();
+    if (normTitle) {
+      const list = byTitle.get(normTitle) ?? [];
+      list.push(opt.node);
+      byTitle.set(normTitle, list);
+    }
+  }
+
+  const usedNodes = new Set<number>();
+  const assignments: CaptureBindAssignmentInput[] = [];
+  let matched = 0;
+
+  for (const item of chapterItems) {
+    let candidate: NodeSummary | undefined;
+    const key = extractLeadingSectionKey(item.title);
+    if (key) {
+      candidate = (byKey.get(key) ?? []).find((n) => !usedNodes.has(n.id));
+    }
+    if (!candidate) {
+      const normTitle = item.title.trim().toLowerCase();
+      candidate = (byTitle.get(normTitle) ?? []).find((n) => !usedNodes.has(n.id));
+    }
+    if (candidate) {
+      usedNodes.add(candidate.id);
+      assignments.push({ itemId: item.id, nodeId: candidate.id });
+      matched++;
+    }
+  }
+
+  if (matched === 0) {
+    emit('notify', {
+      text: '未检测到可按编号或同名自动匹配的章节，可直接点击「顺位绑定」或逐行选择目标章节',
+      kind: 'info',
+    });
+    return;
+  }
+
+  await runMutation(
+    () =>
+      continuousCaptureApi.batchUpdateItems({
+        ids: [],
+        bindTargetKey: currentTargetKey.value,
+        bindAssignments: assignments,
+      }),
+    `已按编号/标题自动匹配 ${matched} / ${chapterItems.length} 个已有章节`
+  );
+}
+
+async function handleSequentialBind() {
+  const chapterItems = targetChapterBatchItems();
+  if (chapterItems.length === 0 || orderedNodes.value.length === 0) return;
+
+  let candidates: OrderedNodeOption[];
+  if (targetNodeId.value !== null) {
+    const startIdx = orderedNodes.value.findIndex((o) => o.id === targetNodeId.value);
+    candidates = startIdx >= 0 ? orderedNodes.value.slice(startIdx) : orderedNodes.value;
+  } else {
+    const missingLangNodes = orderedNodes.value.filter((o) => !o.hasCommitLang);
+    candidates = missingLangNodes.length >= chapterItems.length ? missingLangNodes : orderedNodes.value;
+  }
+
+  const assignments: CaptureBindAssignmentInput[] = [];
+  let bound = 0;
+  for (let idx = 0; idx < chapterItems.length; idx++) {
+    const target = candidates[idx];
+    if (!target) break;
+    assignments.push({ itemId: chapterItems[idx].id, nodeId: target.id });
+    bound++;
+  }
+
+  if (bound === 0) return;
+  await runMutation(
+    () =>
+      continuousCaptureApi.batchUpdateItems({
+        ids: [],
+        bindTargetKey: currentTargetKey.value,
+        bindAssignments: assignments,
+      }),
+    bound < chapterItems.length
+      ? `已顺位绑定前 ${bound} 条（剩余 ${chapterItems.length - bound} 条超出后续章节数，请手动指定）`
+      : `已按目录顺序为 ${bound} 条采集项绑定目标章节`
+  );
+}
+
+async function handleClearBindings() {
+  const pool =
+    selectedIds.value.size > 0
+      ? items.value.filter((i) => selectedIds.value.has(i.id))
+      : items.value;
+  const ids = pool.filter((i) => getScopedBindNodeId(i) != null).map((i) => i.id);
+  if (ids.length === 0) return;
+  await runMutation(
+    () =>
+      continuousCaptureApi.batchUpdateItems({
+        ids,
+        updateBindTarget: true,
+        bindToNodeId: null,
+        bindTargetKey: null,
+      }),
+    `已清除 ${ids.length} 条目标章节绑定`
+  );
+}
+
+async function handleRowBindChange(item: CaptureDraftItemDto, ev: Event) {
+  const raw = (ev.target as HTMLSelectElement).value;
+  const nextNodeId = raw ? Number(raw) : null;
+  const valid = nextNodeId !== null && Number.isFinite(nextNodeId);
+  await handleUpdateItem({
+    id: item.id,
+    updateBindTarget: true,
+    bindToNodeId: valid ? nextNodeId : null,
+    bindTargetKey: valid ? currentTargetKey.value : null,
+  });
+}
 
 function kindBadge(kind: CaptureContentKind): { label: string; cls: string } {
   switch (kind) {
@@ -326,6 +724,12 @@ async function handleDropOn(targetId: string) {
 
 async function handleCommit() {
   if (committing.value || commitSummary.value.total === 0) return;
+  if (commitMode.value === 'bind_existing' && !bindValidation.value.canCommit) {
+    if (bindValidation.value.blockingReason) {
+      emit('notify', { text: bindValidation.value.blockingReason, kind: 'error' });
+    }
+    return;
+  }
   committing.value = true;
   try {
     const itemIds =
@@ -334,12 +738,15 @@ async function handleCommit() {
         : null;
     const result = await continuousCaptureApi.commitSession({
       target: props.target,
-      targetParentId: targetParentId.value,
+      mode: commitMode.value,
+      targetParentId: commitMode.value === 'create_children' ? targetParentId.value : null,
+      targetNodeId: commitMode.value === 'bind_existing' ? targetNodeId.value : null,
       itemIds,
       clearCommitted: true,
       lang: commitLang.value,
     });
     selectedIds.value = new Set();
+    modeAutoHint.value = null;
     emit('state-changed', result.state);
     emit('committed', result);
   } catch (err) {
@@ -449,6 +856,24 @@ async function handleCommit() {
         <span>{{ state.autoPausedReason }}</span>
       </div>
 
+      <!-- Smart mode switch hint -->
+      <div
+        v-if="modeAutoHint"
+        class="flex shrink-0 items-center justify-between gap-2 border-b border-emerald-200 bg-emerald-50 px-5 py-1.5 text-xs text-emerald-800"
+      >
+        <div class="flex items-center gap-2">
+          <Languages class="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+          <span>{{ modeAutoHint }}</span>
+        </div>
+        <button
+          type="button"
+          class="rounded p-0.5 text-emerald-600 hover:bg-emerald-100"
+          @click="modeAutoHint = null"
+        >
+          <X class="h-3.5 w-3.5" />
+        </button>
+      </div>
+
       <!-- Main Split Workspace -->
       <div class="flex min-h-0 flex-1 overflow-hidden">
         <!-- Left List & Batch Controls -->
@@ -467,76 +892,112 @@ async function handleCommit() {
                 <span>{{ selectedIds.size > 0 ? `已选 ${selectedIds.size}` : '全选' }}</span>
               </label>
 
-              <button
-                type="button"
-                class="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-40"
-                :disabled="busy || items.length === 0"
-                title="根据章节编号（如 第1章、1.、1.1、1.1.1）自动设置层级缩进"
-                @click="handleAutoInferHierarchy"
-              >
-                <Wand2 class="h-3 w-3" />
-                自动推测层级
-              </button>
-
-              <div class="inline-flex items-center rounded border border-slate-200 bg-slate-50">
+              <template v-if="commitMode === 'bind_existing'">
                 <button
                   type="button"
-                  class="px-1.5 py-1 text-slate-600 hover:bg-slate-200/70 disabled:opacity-40"
-                  :disabled="busy || targetBatchIds().length === 0"
-                  title="升级一层（Shift+Tab）"
-                  @click="handleBatchDepth(-1)"
+                  class="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-40"
+                  :disabled="busy || items.length === 0 || existingNodes.length === 0"
+                  title="根据标题开头的章节编号（如 8.1、11.1.2、第3章）或同名标题自动匹配已有章节"
+                  @click="handleSmartMatchByNumbering"
                 >
-                  <IndentDecrease class="h-3.5 w-3.5" />
+                  <Wand2 class="h-3 w-3" />
+                  编号智能匹配
                 </button>
                 <button
                   type="button"
-                  class="border-l border-slate-200 px-1.5 py-1 text-slate-600 hover:bg-slate-200/70 disabled:opacity-40"
-                  :disabled="busy || targetBatchIds().length === 0"
-                  title="降级一层（Tab）"
-                  @click="handleBatchDepth(1)"
+                  class="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-40"
+                  :disabled="busy || items.length === 0 || existingNodes.length === 0"
+                  title="从底部所选「目标章节 / 顺位起点」开始，按目录顺序依次绑定各条采集项"
+                  @click="handleSequentialBind"
                 >
-                  <IndentIncrease class="h-3.5 w-3.5" />
+                  <ListOrdered class="h-3 w-3" />
+                  顺位绑定
                 </button>
-              </div>
+                <button
+                  v-if="hasAnyBoundInScope"
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                  :disabled="busy"
+                  title="清除所选或全部采集项的目标章节绑定"
+                  @click="handleClearBindings"
+                >
+                  <Unlink2 class="h-3 w-3" />
+                  清除绑定
+                </button>
+              </template>
 
-              <button
-                type="button"
-                class="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
-                :disabled="busy || targetBatchIds().length === 0"
-                @click="handleBatchNodeKind('normal')"
-              >
-                <Layers class="h-3 w-3 text-blue-600" />
-                常规
-              </button>
-              <button
-                type="button"
-                class="inline-flex items-center gap-1 rounded border border-violet-200 bg-violet-50 px-2 py-1 text-[11px] font-medium text-violet-700 hover:bg-violet-100 disabled:opacity-40"
-                :disabled="busy || targetBatchIds().length === 0"
-                @click="handleBatchNodeKind('parallel')"
-              >
-                <GitBranch class="h-3 w-3" />
-                并行
-              </button>
+              <template v-else>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-40"
+                  :disabled="busy || items.length === 0"
+                  title="根据章节编号（如 第1章、1.、1.1、1.1.1）自动设置层级缩进"
+                  @click="handleAutoInferHierarchy"
+                >
+                  <Wand2 class="h-3 w-3" />
+                  自动推测层级
+                </button>
 
-              <div class="inline-flex items-center gap-1">
-                <input
-                  v-model="batchTagInput"
-                  type="text"
-                  placeholder="批量加标签"
-                  class="w-24 rounded border border-slate-300 px-2 py-1 text-[11px] text-slate-800 focus:border-blue-500 focus:outline-none"
-                  :disabled="busy || targetBatchIds().length === 0"
-                  @keydown.enter.prevent="handleBatchAddTag"
-                />
+                <div class="inline-flex items-center rounded border border-slate-200 bg-slate-50">
+                  <button
+                    type="button"
+                    class="px-1.5 py-1 text-slate-600 hover:bg-slate-200/70 disabled:opacity-40"
+                    :disabled="busy || targetBatchIds().length === 0"
+                    title="升级一层（Shift+Tab）"
+                    @click="handleBatchDepth(-1)"
+                  >
+                    <IndentDecrease class="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    class="border-l border-slate-200 px-1.5 py-1 text-slate-600 hover:bg-slate-200/70 disabled:opacity-40"
+                    :disabled="busy || targetBatchIds().length === 0"
+                    title="降级一层（Tab）"
+                    @click="handleBatchDepth(1)"
+                  >
+                    <IndentIncrease class="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
                 <button
                   type="button"
                   class="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
-                  :disabled="busy || !batchTagInput.trim() || targetBatchIds().length === 0"
-                  @click="handleBatchAddTag"
+                  :disabled="busy || targetBatchIds().length === 0"
+                  @click="handleBatchNodeKind('normal')"
                 >
-                  <Tag class="h-3 w-3" />
-                  添加
+                  <Layers class="h-3 w-3 text-blue-600" />
+                  常规
                 </button>
-              </div>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded border border-violet-200 bg-violet-50 px-2 py-1 text-[11px] font-medium text-violet-700 hover:bg-violet-100 disabled:opacity-40"
+                  :disabled="busy || targetBatchIds().length === 0"
+                  @click="handleBatchNodeKind('parallel')"
+                >
+                  <GitBranch class="h-3 w-3" />
+                  并行
+                </button>
+
+                <div class="inline-flex items-center gap-1">
+                  <input
+                    v-model="batchTagInput"
+                    type="text"
+                    placeholder="批量加标签"
+                    class="w-24 rounded border border-slate-300 px-2 py-1 text-[11px] text-slate-800 focus:border-blue-500 focus:outline-none"
+                    :disabled="busy || targetBatchIds().length === 0"
+                    @keydown.enter.prevent="handleBatchAddTag"
+                  />
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                    :disabled="busy || !batchTagInput.trim() || targetBatchIds().length === 0"
+                    @click="handleBatchAddTag"
+                  >
+                    <Tag class="h-3 w-3" />
+                    添加
+                  </button>
+                </div>
+              </template>
             </div>
 
             <div class="flex items-center gap-1.5">
@@ -603,7 +1064,9 @@ async function handleCommit() {
                   : 'border-slate-200 hover:border-slate-300',
                 item.targetMode === 'discard' ? 'opacity-55' : '',
               ]"
-              :style="{ marginLeft: `${item.targetMode === 'chapter' ? item.depth * 22 : 12}px` }"
+              :style="{
+                marginLeft: `${commitMode === 'create_children' && item.targetMode === 'chapter' ? item.depth * 22 : commitMode === 'create_children' ? 12 : 0}px`,
+              }"
               @click="activeItemId = item.id"
               @dragstart="handleDragStart(item.id)"
               @dragover.prevent
@@ -642,6 +1105,87 @@ async function handleCommit() {
                 @change="handleUpdateItem({ id: item.id, title: ($event.target as HTMLInputElement).value })"
               />
 
+              <!-- Inline Target Node Picker in Bind-Existing Mode -->
+              <template v-if="commitMode === 'bind_existing' && item.targetMode === 'chapter'">
+                <div class="flex shrink-0 items-center gap-1" @click.stop>
+                  <Link2
+                    class="h-3 w-3 shrink-0"
+                    :class="
+                      bindValidation.staleIds.has(item.id) || bindValidation.conflictIds.has(item.id)
+                        ? 'text-rose-500'
+                        : resolveEffectiveBindNodeId(item) !== null
+                          ? 'text-emerald-600'
+                          : 'text-slate-400'
+                    "
+                  />
+                  <select
+                    :value="isStaleRowBind(item) ? '' : (getScopedBindNodeId(item) ?? '')"
+                    class="w-[175px] rounded border px-1.5 py-0.5 text-[11px] focus:outline-none"
+                    :class="
+                      bindValidation.staleIds.has(item.id) || bindValidation.conflictIds.has(item.id)
+                        ? 'border-rose-300 bg-rose-50 text-rose-800 focus:border-rose-500'
+                        : resolveEffectiveBindNodeId(item) !== null
+                          ? 'border-emerald-300 bg-emerald-50/50 text-slate-800 focus:border-emerald-500'
+                          : 'border-slate-300 bg-white text-slate-500 focus:border-blue-500'
+                    "
+                    :disabled="busy || committing"
+                    title="选择要写入多语种内容的已有章节"
+                    @change="handleRowBindChange(item, $event)"
+                  >
+                    <option value="">
+                      {{
+                        isStaleRowBind(item)
+                          ? '— 原章节已删，请重选 —'
+                          : isSingleChapterCommit &&
+                              isItemInCommitScope(item) &&
+                              targetNodeId !== null &&
+                              existingNodeMap.has(targetNodeId)
+                            ? `跟随底部：${existingNodeMap.get(targetNodeId)?.title}`
+                            : '— 选择目标章节 —'
+                      }}
+                    </option>
+                    <option v-for="opt in orderedNodes" :key="opt.id" :value="opt.id">
+                      {{ opt.compactLabel }}
+                    </option>
+                  </select>
+                  <span
+                    v-if="bindValidation.staleIds.has(item.id)"
+                    class="shrink-0 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700"
+                    title="该条原绑定的章节已被删除，请重新选择或清除绑定"
+                  >
+                    原章节已删
+                  </span>
+                  <span
+                    v-else-if="bindValidation.conflictIds.has(item.id)"
+                    class="shrink-0 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700"
+                    title="本次入库中存在多条采集项指向同一个目标章节"
+                  >
+                    目标冲突
+                  </span>
+                  <span
+                    v-else-if="resolveEffectiveBindNodeId(item) !== null"
+                    class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                    :class="
+                      (existingNodeMap.get(resolveEffectiveBindNodeId(item)!)?.availableLangs ?? []).includes(commitLang)
+                        ? 'bg-amber-50 text-amber-700 ring-1 ring-amber-200'
+                        : 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+                    "
+                  >
+                    {{
+                      (existingNodeMap.get(resolveEffectiveBindNodeId(item)!)?.availableLangs ?? []).includes(commitLang)
+                        ? `覆盖${commitLangShort}`
+                        : `新增${commitLangShort}`
+                    }}
+                  </span>
+                  <span
+                    v-else-if="bindValidation.missingIds.has(item.id)"
+                    class="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500"
+                  >
+                    待指定
+                  </span>
+                </div>
+              </template>
+
               <!-- Mode / Kind Pill -->
               <span
                 v-if="item.contentKind === 'pure_image' && item.targetMode === 'attach_parallel_image'"
@@ -656,7 +1200,7 @@ async function handleCommit() {
                 跳过
               </span>
               <span
-                v-else-if="item.nodeKind === 'parallel'"
+                v-else-if="commitMode === 'create_children' && item.nodeKind === 'parallel'"
                 class="shrink-0 rounded bg-violet-50 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 ring-1 ring-violet-200"
               >
                 并行
@@ -732,6 +1276,13 @@ async function handleCommit() {
             :all-items="items"
             :existing-nodes="existingNodes"
             :busy="busy || committing"
+            :commit-mode="commitMode"
+            :commit-lang="commitLang"
+            :commit-lang-name="commitLangName"
+            :commit-lang-short="commitLangShort"
+            :current-target-key="currentTargetKey"
+            :fallback-target-node-id="targetNodeId"
+            :is-single-chapter-commit="isSingleChapterCommit"
             @update-item="handleUpdateItem"
           />
         </div>
@@ -740,18 +1291,37 @@ async function handleCommit() {
       <!-- Bottom Commit Footer -->
       <div class="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-5 py-3">
         <div class="flex flex-wrap items-center gap-3">
-          <div class="flex items-center gap-2 text-xs">
-            <label class="font-medium text-slate-700">导入到位置：</label>
-            <select
-              v-model="targetParentId"
-              class="max-w-[240px] rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:outline-none"
+          <!-- Commit Mode Segmented Switch -->
+          <div class="inline-flex items-center rounded-md border border-slate-300 bg-white p-0.5 text-xs shadow-2xs">
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium transition-colors"
+              :class="
+                commitMode === 'create_children'
+                  ? 'bg-blue-600 text-white shadow-2xs'
+                  : 'text-slate-600 hover:bg-slate-100'
+              "
               :disabled="committing"
+              @click="setCommitMode('create_children')"
             >
-              <option :value="null">根目录（作为顶级章节）</option>
-              <option v-for="opt in parentNodeOptions" :key="opt.id" :value="opt.id">
-                {{ opt.label }}
-              </option>
-            </select>
+              <FolderPlus class="h-3.5 w-3.5" />
+              新建章节
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-40"
+              :class="
+                commitMode === 'bind_existing'
+                  ? 'bg-emerald-600 text-white shadow-2xs'
+                  : 'text-slate-600 hover:bg-slate-100'
+              "
+              :disabled="committing || existingNodes.length === 0"
+              title="将采集内容直接写入已有章节的指定语种，不会新建子章节"
+              @click="setCommitMode('bind_existing')"
+            >
+              <Languages class="h-3.5 w-3.5" />
+              写入已有章节（多语种）
+            </button>
           </div>
 
           <div v-if="(languages?.length ?? 0) > 0" class="flex items-center gap-1.5 text-xs">
@@ -767,8 +1337,55 @@ async function handleCommit() {
             </select>
           </div>
 
+          <div v-if="commitMode === 'create_children'" class="flex items-center gap-1.5 text-xs">
+            <label class="font-medium text-slate-700">父章节位置：</label>
+            <select
+              v-model="targetParentId"
+              class="max-w-[230px] rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:outline-none"
+              :disabled="committing"
+            >
+              <option :value="null">根目录（作为顶级章节）</option>
+              <option v-for="opt in parentNodeOptions" :key="opt.id" :value="opt.id">
+                {{ opt.label }}
+              </option>
+            </select>
+          </div>
+
+          <div v-else class="flex items-center gap-1.5 text-xs">
+            <label class="font-medium text-emerald-800">
+              {{ isSingleChapterCommit ? '目标章节：' : '顺位起点：' }}
+            </label>
+            <select
+              v-model="targetNodeId"
+              class="max-w-[260px] rounded-md border border-emerald-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-emerald-500 focus:outline-none"
+              :disabled="committing || orderedNodes.length === 0"
+            >
+              <option :value="null">请选择已有章节…</option>
+              <option v-for="opt in orderedNodes" :key="opt.id" :value="opt.id">
+                {{ opt.compactLabel }}
+              </option>
+            </select>
+          </div>
+
           <div class="flex items-center gap-2 text-xs text-slate-500">
-            <span>将新建 <strong class="text-slate-800">{{ commitSummary.chapters }}</strong> 章</span>
+            <template v-if="commitMode === 'bind_existing'">
+              <span
+                v-if="bindValidation.blockingReason"
+                class="inline-flex items-center gap-1 font-medium text-amber-700"
+              >
+                <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
+                {{ bindValidation.blockingReason }}
+              </span>
+              <span v-else>
+                将写入 <strong class="text-emerald-700">{{ bindValidation.boundChapters }}</strong> 个已有章节（{{ commitLangName }}）
+                <template v-if="bindValidation.overwriteCount > 0">
+                  · 覆盖 <strong class="text-amber-700">{{ bindValidation.overwriteCount }}</strong> 章
+                </template>
+              </span>
+            </template>
+            <template v-else>
+              <span>将新建 <strong class="text-slate-800">{{ commitSummary.chapters }}</strong> 章（{{ commitLangName }}）</span>
+            </template>
             <span v-if="commitSummary.attachImages > 0">
               · 挂载 <strong class="text-fuchsia-700">{{ commitSummary.attachImages }}</strong> 张并行图
             </span>
@@ -789,7 +1406,11 @@ async function handleCommit() {
           <button
             type="button"
             class="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-50"
-            :disabled="committing || commitSummary.total === 0"
+            :disabled="
+              committing ||
+              commitSummary.total === 0 ||
+              (commitMode === 'bind_existing' && !bindValidation.canCommit)
+            "
             @click="handleCommit"
           >
             <Loader2 v-if="committing" class="h-3.5 w-3.5 animate-spin" />
@@ -797,9 +1418,13 @@ async function handleCommit() {
             {{
               committing
                 ? '正在写入模板库…'
-                : selectedIds.size > 0
-                  ? `入库所选 (${commitSummary.total} 项)`
-                  : `全部入库 (${commitSummary.total} 项)`
+                : commitMode === 'bind_existing'
+                  ? selectedIds.size > 0
+                    ? `写入所选至已有章节 (${commitSummary.total} 项)`
+                    : `写入已有章节 (${commitSummary.total} 项)`
+                  : selectedIds.size > 0
+                    ? `新建入库所选 (${commitSummary.total} 项)`
+                    : `全部新建入库 (${commitSummary.total} 项)`
             }}
           </button>
         </div>

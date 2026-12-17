@@ -1558,18 +1558,44 @@ async function handleTocImported(result: BatchCreateNodesResult) {
 
 async function handleCaptureCommitted(result: CommitCaptureResult) {
   continuousCaptureState.value = result.state;
+  const committedLang = result.lang || activeLang.value;
+  const langChanged = committedLang !== activeLang.value;
+  if (langChanged) {
+    activeLang.value = committedLang;
+    try {
+      window.localStorage.setItem(ACTIVE_LANG_STORAGE_KEY, committedLang);
+    } catch {
+      // Ignore storage errors
+    }
+  }
   nodes.value = result.nodes;
   workspaceRef.value?.clearImageCaches();
   await refreshGlobalState();
   if (workspaceId) {
     await project.load();
   }
-  treeRef.value?.expandAll();
   if (result.createdNodeIds.length > 0) {
-    selectedNodeId.value = result.createdNodeIds[0];
+    treeRef.value?.expandAll();
   }
+  const focusNodeId = result.updatedNodeIds[0] ?? result.createdNodeIds[0] ?? null;
+  if (focusNodeId !== null) {
+    if (selectedNodeId.value !== focusNodeId) {
+      selectedNodeId.value = focusNodeId;
+    } else {
+      await loadSelectedFragment();
+    }
+  } else if (langChanged) {
+    await loadSelectedFragment();
+  }
+  const committedLangName =
+    languages.value.find((l) => l.code === committedLang)?.name ?? committedLang;
   const parts: string[] = [];
-  if (result.createdNodeIds.length > 0) parts.push(`新建 ${result.createdNodeIds.length} 个章节`);
+  if (result.updatedNodeIds.length > 0) {
+    parts.push(`写入 ${result.updatedNodeIds.length} 个已有章节（${committedLangName}）`);
+  }
+  if (result.createdNodeIds.length > 0) {
+    parts.push(`新建 ${result.createdNodeIds.length} 个章节（${committedLangName}）`);
+  }
   if (result.attachedImageCount > 0) parts.push(`挂载 ${result.attachedImageCount} 张并行图`);
   if (result.skippedCount > 0) parts.push(`跳过 ${result.skippedCount} 项`);
   const summaryText = parts.length > 0 ? `批量入库完成：${parts.join('，')}` : '未写入新内容';
@@ -2047,6 +2073,7 @@ onBeforeUnmount(() => {
       :target="api.target"
       :state="continuousCaptureState"
       :existing-nodes="nodes"
+      :selected-node-id="selectedNodeId"
       :languages="languages"
       :active-lang="activeLang"
       @close="captureWorkbenchOpen = false"

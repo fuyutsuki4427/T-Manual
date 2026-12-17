@@ -19,6 +19,7 @@ import type {
   CaptureDraftItemDto,
   CaptureItemPreviewDto,
   CaptureItemTargetMode,
+  CommitCaptureMode,
   NodeKind,
   NodeSummary,
   UpdateCaptureItemInput,
@@ -30,6 +31,13 @@ const props = defineProps<{
   allItems: CaptureDraftItemDto[];
   existingNodes: NodeSummary[];
   busy: boolean;
+  commitMode?: CommitCaptureMode;
+  commitLang?: string;
+  commitLangName?: string;
+  commitLangShort?: string;
+  currentTargetKey?: string;
+  fallbackTargetNodeId?: number | null;
+  isSingleChapterCommit?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -81,6 +89,82 @@ const attachTargetSelectValue = computed(() => {
   if (item.attachToNodeId !== null) return `node:${item.attachToNodeId}`;
   return 'auto';
 });
+
+const isBindExistingMode = computed(() => props.commitMode === 'bind_existing');
+const activeLangCode = computed(() => props.commitLang ?? 'zh');
+const activeLangLabel = computed(() => props.commitLangName ?? activeLangCode.value);
+const activeLangShortLabel = computed(() => props.commitLangShort ?? activeLangCode.value);
+
+const orderedNodeOptions = computed(() => {
+  const byParent = new Map<number | null, NodeSummary[]>();
+  for (const n of props.existingNodes) {
+    const arr = byParent.get(n.parentId) ?? [];
+    arr.push(n);
+    byParent.set(n.parentId, arr);
+  }
+  for (const arr of byParent.values()) {
+    arr.sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
+  }
+  const out: Array<{ node: NodeSummary; label: string; hasLang: boolean }> = [];
+  const walk = (pid: number | null, depth: number) => {
+    const children = byParent.get(pid) ?? [];
+    for (const c of children) {
+      const prefix = depth > 0 ? `${'　'.repeat(depth)}└ ` : '';
+      const hasLang = (c.availableLangs ?? []).includes(activeLangCode.value);
+      const statusSuffix = hasLang ? `（已有${activeLangShortLabel.value}·覆盖）` : `（缺${activeLangShortLabel.value}）`;
+      out.push({ node: c, label: `${prefix}${c.title} ${statusSuffix}`, hasLang });
+      walk(c.id, depth + 1);
+    }
+  };
+  walk(null, 0);
+  return out;
+});
+
+const scopedItemBindNodeId = computed<number | null>(() => {
+  const item = props.item;
+  if (!item || item.bindToNodeId == null) return null;
+  if (props.currentTargetKey && item.bindTargetKey && item.bindTargetKey !== props.currentTargetKey) {
+    return null;
+  }
+  return item.bindToNodeId;
+});
+
+const isStaleBindTarget = computed(() => {
+  const id = scopedItemBindNodeId.value;
+  return id !== null && !props.existingNodes.some((n) => n.id === id);
+});
+
+const effectiveBoundNodeId = computed<number | null>(() => {
+  const item = props.item;
+  if (!item) return null;
+  if (scopedItemBindNodeId.value !== null) {
+    return isStaleBindTarget.value ? null : scopedItemBindNodeId.value;
+  }
+  if (props.isSingleChapterCommit && props.fallbackTargetNodeId != null) {
+    return props.fallbackTargetNodeId;
+  }
+  return null;
+});
+
+const effectiveBoundNode = computed<NodeSummary | null>(() => {
+  const id = effectiveBoundNodeId.value;
+  if (id === null) return null;
+  return props.existingNodes.find((n) => n.id === id) ?? null;
+});
+
+function handleBindNodeSelectChange(ev: Event) {
+  const raw = (ev.target as HTMLSelectElement).value;
+  if (!raw) {
+    patch({ updateBindTarget: true, bindToNodeId: null, bindTargetKey: null });
+    return;
+  }
+  const nodeId = Number(raw);
+  patch({
+    updateBindTarget: true,
+    bindToNodeId: Number.isFinite(nodeId) ? nodeId : null,
+    bindTargetKey: Number.isFinite(nodeId) ? (props.currentTargetKey ?? null) : null,
+  });
+}
 
 function formatBytes(len: number | null): string {
   if (!len || len <= 0) return '0 B';
@@ -281,7 +365,48 @@ function handleRemoveTag(tag: string) {
             />
           </div>
 
-          <template v-if="item.targetMode === 'chapter'">
+          <template v-if="item.targetMode === 'chapter' && isBindExistingMode">
+            <div class="rounded-md border border-emerald-200 bg-emerald-50/70 p-2.5 space-y-2">
+              <div class="flex items-center gap-2 text-xs">
+                <label class="shrink-0 text-[11px] font-semibold text-emerald-900">写入目标章节：</label>
+                <select
+                  :value="isStaleBindTarget ? '' : (scopedItemBindNodeId ?? '')"
+                  class="min-w-0 flex-1 rounded border border-emerald-300 bg-white px-2 py-1 text-xs text-slate-800 focus:border-emerald-500 focus:outline-none"
+                  :disabled="busy"
+                  @change="handleBindNodeSelectChange"
+                >
+                  <option value="">
+                    {{
+                      isStaleBindTarget
+                        ? '— 原绑定章节已删，请重新选择 —'
+                        : isSingleChapterCommit && fallbackTargetNodeId != null
+                          ? '跟随底部目标章节'
+                          : '— 请选择已有章节 —'
+                    }}
+                  </option>
+                  <option v-for="opt in orderedNodeOptions" :key="opt.node.id" :value="opt.node.id">
+                    {{ opt.label }}
+                  </option>
+                </select>
+              </div>
+              <p v-if="isStaleBindTarget" class="text-[11px] font-medium text-rose-700">
+                原绑定的目标章节已不存在，请重新选择目标章节或点击左侧「清除绑定」。
+              </p>
+              <p v-else-if="effectiveBoundNode" class="text-[11px] leading-snug" :class="(effectiveBoundNode.availableLangs ?? []).includes(activeLangCode) ? 'text-amber-800' : 'text-emerald-800'">
+                <template v-if="(effectiveBoundNode.availableLangs ?? []).includes(activeLangCode)">
+                  将覆盖「{{ effectiveBoundNode.title }}」的 <strong>{{ activeLangLabel }}</strong> 内容（章节标题与其它语种保留不变）。
+                </template>
+                <template v-else>
+                  将作为「{{ effectiveBoundNode.title }}」的 <strong>{{ activeLangLabel }}</strong> 多语种版本写入（不会新建子章节）。
+                </template>
+              </p>
+              <p v-else class="text-[11px] text-slate-600">
+                请选择已有章节，或在左侧列表点击「智能匹配 / 顺位绑定」批量指定。
+              </p>
+            </div>
+          </template>
+
+          <template v-else-if="item.targetMode === 'chapter'">
             <div class="flex items-center justify-between gap-2 text-xs">
               <div class="flex items-center gap-1.5">
                 <span class="text-[11px] font-medium text-slate-600">章节类型：</span>

@@ -612,6 +612,8 @@ export type CaptureContentKind =
 
 export type CaptureItemTargetMode = 'chapter' | 'attach_parallel_image' | 'discard';
 
+export type CommitCaptureMode = 'create_children' | 'bind_existing';
+
 export interface CaptureDuplicateMatchDto {
   nodeId: number;
   title: string;
@@ -631,6 +633,8 @@ export interface CaptureDraftItemDto {
   targetMode: CaptureItemTargetMode;
   attachToItemId: string | null;
   attachToNodeId: number | null;
+  bindToNodeId?: number | null;
+  bindTargetKey?: string | null;
   tags: string[];
   conditionNote: string;
   imageNote: string;
@@ -678,9 +682,17 @@ export interface UpdateCaptureItemInput {
   updateAttachTarget?: boolean | null;
   attachToItemId?: string | null;
   attachToNodeId?: number | null;
+  updateBindTarget?: boolean | null;
+  bindToNodeId?: number | null;
+  bindTargetKey?: string | null;
   tags?: string[] | null;
   conditionNote?: string | null;
   imageNote?: string | null;
+}
+
+export interface CaptureBindAssignmentInput {
+  itemId: string;
+  nodeId: number | null;
 }
 
 export interface BatchUpdateCaptureItemsInput {
@@ -689,13 +701,19 @@ export interface BatchUpdateCaptureItemsInput {
   setDepth?: number | null;
   nodeKind?: NodeKind | null;
   targetMode?: CaptureItemTargetMode | null;
+  updateBindTarget?: boolean | null;
+  bindToNodeId?: number | null;
+  bindTargetKey?: string | null;
+  bindAssignments?: CaptureBindAssignmentInput[] | null;
   addTags?: string[] | null;
   removeTags?: string[] | null;
 }
 
 export interface CommitCaptureSessionInput {
   target: WorkspaceTarget;
+  mode?: CommitCaptureMode;
   targetParentId?: number | null;
+  targetNodeId?: number | null;
   itemIds?: string[] | null;
   clearCommitted?: boolean | null;
   lang?: string | null;
@@ -703,6 +721,8 @@ export interface CommitCaptureSessionInput {
 
 export interface CommitCaptureResult {
   createdNodeIds: number[];
+  updatedNodeIds: number[];
+  lang: string;
   attachedImageCount: number;
   skippedCount: number;
   warnings: string[];

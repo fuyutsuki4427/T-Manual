@@ -29,6 +29,14 @@ pub enum CaptureItemTargetMode {
     Discard,
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitCaptureMode {
+    #[default]
+    CreateChildren,
+    BindExisting,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureDuplicateMatchDto {
@@ -52,6 +60,10 @@ pub struct CaptureDraftItemDto {
     pub target_mode: CaptureItemTargetMode,
     pub attach_to_item_id: Option<String>,
     pub attach_to_node_id: Option<i64>,
+    #[serde(default)]
+    pub bind_to_node_id: Option<i64>,
+    #[serde(default)]
+    pub bind_target_key: Option<String>,
     pub tags: Vec<String>,
     pub condition_note: String,
     pub image_note: String,
@@ -105,9 +117,22 @@ pub struct UpdateCaptureItemInput {
     pub update_attach_target: Option<bool>,
     pub attach_to_item_id: Option<String>,
     pub attach_to_node_id: Option<i64>,
+    #[serde(default)]
+    pub update_bind_target: Option<bool>,
+    #[serde(default)]
+    pub bind_to_node_id: Option<i64>,
+    #[serde(default)]
+    pub bind_target_key: Option<String>,
     pub tags: Option<Vec<String>>,
     pub condition_note: Option<String>,
     pub image_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureBindAssignmentInput {
+    pub item_id: String,
+    pub node_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,6 +143,14 @@ pub struct BatchUpdateCaptureItemsInput {
     pub set_depth: Option<i64>,
     pub node_kind: Option<NodeKind>,
     pub target_mode: Option<CaptureItemTargetMode>,
+    #[serde(default)]
+    pub update_bind_target: Option<bool>,
+    #[serde(default)]
+    pub bind_to_node_id: Option<i64>,
+    #[serde(default)]
+    pub bind_target_key: Option<String>,
+    #[serde(default)]
+    pub bind_assignments: Option<Vec<CaptureBindAssignmentInput>>,
     pub add_tags: Option<Vec<String>>,
     pub remove_tags: Option<Vec<String>>,
 }
@@ -127,8 +160,12 @@ pub struct BatchUpdateCaptureItemsInput {
 pub struct CommitCaptureSessionInput {
     #[serde(default)]
     pub lang: Option<String>,
+    #[serde(default)]
+    pub mode: CommitCaptureMode,
     pub target: WorkspaceTarget,
     pub target_parent_id: Option<i64>,
+    #[serde(default)]
+    pub target_node_id: Option<i64>,
     pub item_ids: Option<Vec<String>>,
     pub clear_committed: Option<bool>,
 }
@@ -137,6 +174,8 @@ pub struct CommitCaptureSessionInput {
 #[serde(rename_all = "camelCase")]
 pub struct CommitCaptureResult {
     pub created_node_ids: Vec<i64>,
+    pub updated_node_ids: Vec<i64>,
+    pub lang: String,
     pub attached_image_count: usize,
     pub skipped_count: usize,
     pub warnings: Vec<String>,
