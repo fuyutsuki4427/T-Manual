@@ -1,17 +1,5 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
-import {
-  Archive,
-  ArrowLeft,
-  BookOpen,
-  CheckCircle2,
-  ClipboardPlus,
-  Globe,
-  Layers,
-  ListOrdered,
-  SlidersHorizontal,
-  XCircle,
-} from 'lucide-vue-next';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import {
   api as masterApi,
@@ -21,9 +9,13 @@ import {
 } from './services/tauri';
 import { provideWorkspaceApi } from './composables/useWorkspaceApi';
 import { usePreassemblyEditor } from './composables/usePreassemblyEditor';
+import { useThreeColumnLayout } from './composables/useThreeColumnLayout';
 import PreassemblyLibrary from './components/preassembly/PreassemblyLibrary.vue';
 import PreassemblyTaskTree from './components/preassembly/PreassemblyTaskTree.vue';
 import PreassemblyNoteCards from './components/preassembly/PreassemblyNoteCards.vue';
+import AppHeaderBar from './components/AppHeaderBar.vue';
+import PaneSplitter from './components/PaneSplitter.vue';
+import ToastStack, { type ToastItem } from './components/ToastStack.vue';
 import type {
   AppInfo,
   BatchCreateNodesResult,
@@ -190,11 +182,6 @@ function countDescendants(nodeId: number): number {
 }
 
 // Toast notifications
-interface ToastItem {
-  id: number;
-  kind: 'success' | 'error' | 'info';
-  text: string;
-}
 const toasts = ref<ToastItem[]>([]);
 let toastSeq = 0;
 
@@ -271,221 +258,24 @@ const treeRef = ref<InstanceType<typeof ChapterTree> | null>(null);
 const workstationRef = ref<HTMLElement | null>(null);
 
 // ==================== Resizable 3-Column Layout ====================
-const LAYOUT_STORAGE_KEY = 't-manual:layout-widths:v1';
-const DEFAULT_LEFT_WIDTH = 304;
-const DEFAULT_RIGHT_WIDTH = 344;
-const MIN_LEFT_WIDTH = 220;
-const MAX_LEFT_WIDTH = 560;
-const MIN_RIGHT_WIDTH = 250;
-const MAX_RIGHT_WIDTH = 560;
-const MIN_CENTER_WIDTH = 340;
-const SPLITTER_TOTAL_PX = 12; // Two 6px splitters
-
-function clamp(val: number, min: number, max: number): number {
-  return Math.min(Math.max(val, min), max);
-}
-
-function loadSavedLayoutWidths(): { left: number; right: number } {
-  try {
-    const raw = window.localStorage.getItem(LAYOUT_STORAGE_KEY);
-    if (!raw) return { left: DEFAULT_LEFT_WIDTH, right: DEFAULT_RIGHT_WIDTH };
-    const parsed = JSON.parse(raw) as { left?: unknown; right?: unknown };
-    const left =
-      typeof parsed.left === 'number' && Number.isFinite(parsed.left)
-        ? clamp(Math.round(parsed.left), MIN_LEFT_WIDTH, MAX_LEFT_WIDTH)
-        : DEFAULT_LEFT_WIDTH;
-    const right =
-      typeof parsed.right === 'number' && Number.isFinite(parsed.right)
-        ? clamp(Math.round(parsed.right), MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH)
-        : DEFAULT_RIGHT_WIDTH;
-    return { left, right };
-  } catch {
-    return { left: DEFAULT_LEFT_WIDTH, right: DEFAULT_RIGHT_WIDTH };
-  }
-}
-
-function saveLayoutWidths(left: number, right: number) {
-  try {
-    window.localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify({ left, right }));
-  } catch {
-    // Ignore storage quota or restricted context errors
-  }
-}
-
-const initialWidths = loadSavedLayoutWidths();
-const preferredLeftWidth = ref(initialWidths.left);
-const preferredRightWidth = ref(initialWidths.right);
-const workstationWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1360);
-const resizingSide = ref<'left' | 'right' | null>(null);
-
-const panelWidths = computed(() => {
-  const total = workstationWidth.value;
-  let left = clamp(preferredLeftWidth.value, MIN_LEFT_WIDTH, MAX_LEFT_WIDTH);
-  let right = clamp(preferredRightWidth.value, MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH);
-
-  if (total <= 0) {
-    return { left, right };
-  }
-
-  const maxCombinedSide = Math.max(0, total - MIN_CENTER_WIDTH - SPLITTER_TOTAL_PX);
-  if (left + right > maxCombinedSide) {
-    const minCombined = MIN_LEFT_WIDTH + MIN_RIGHT_WIDTH;
-    if (maxCombinedSide >= minCombined) {
-      const excess = left + right - maxCombinedSide;
-      const leftSlack = Math.max(0, left - MIN_LEFT_WIDTH);
-      const rightSlack = Math.max(0, right - MIN_RIGHT_WIDTH);
-      const totalSlack = leftSlack + rightSlack;
-      if (totalSlack > 0) {
-        left = Math.round(left - (excess * leftSlack) / totalSlack);
-        right = Math.round(right - (excess * rightSlack) / totalSlack);
-      }
-      left = clamp(left, MIN_LEFT_WIDTH, MAX_LEFT_WIDTH);
-      right = clamp(right, MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH);
-      const remainder = left + right - maxCombinedSide;
-      if (remainder > 0) {
-        const trimRight = Math.min(remainder, right - MIN_RIGHT_WIDTH);
-        right -= trimRight;
-        const trimLeft = Math.min(remainder - trimRight, left - MIN_LEFT_WIDTH);
-        left -= trimLeft;
-      }
-    } else {
-      // Extreme narrow viewport fallback: keep both sides proportional and visible
-      const ratio = left / Math.max(1, left + right);
-      left = Math.max(180, Math.floor(maxCombinedSide * ratio));
-      right = Math.max(200, maxCombinedSide - left);
-    }
-  }
-
-  return { left, right };
+const {
+  paneWidths: panelWidths,
+  resizingSide,
+  startResize,
+  resetPane: resetPanelWidth,
+  onSplitterKeyDown,
+} = useThreeColumnLayout(workstationRef, {
+  storageKey: 't-manual:layout-widths:v1',
+  defaultLeft: 304,
+  defaultRight: 344,
+  minLeft: 220,
+  maxLeft: 560,
+  minRight: 250,
+  maxRight: 560,
+  minCenter: 340,
+  narrowMinLeft: 180,
+  narrowMinRight: 200,
 });
-
-let resizeStartX = 0;
-let resizeStartWidth = 0;
-let resizeOtherWidth = 0;
-let resizeInitialPreferredLeft = DEFAULT_LEFT_WIDTH;
-let resizeInitialPreferredRight = DEFAULT_RIGHT_WIDTH;
-let workstationResizeObserver: ResizeObserver | null = null;
-
-function stopResize(persist: boolean) {
-  if (resizingSide.value === null) return;
-  resizingSide.value = null;
-  document.body.classList.remove('select-none', 'cursor-col-resize');
-  window.removeEventListener('pointermove', onResizePointerMove);
-  window.removeEventListener('pointerup', onResizePointerUp);
-  window.removeEventListener('pointercancel', onResizePointerCancel);
-  window.removeEventListener('keydown', onResizeKeyDown);
-  if (persist) {
-    saveLayoutWidths(preferredLeftWidth.value, preferredRightWidth.value);
-  }
-}
-
-function onResizePointerMove(e: PointerEvent) {
-  const side = resizingSide.value;
-  if (!side) return;
-  e.preventDefault();
-  const total = workstationRef.value?.clientWidth || workstationWidth.value;
-  const deltaX = e.clientX - resizeStartX;
-
-  if (side === 'left') {
-    const maxLeft = Math.max(
-      MIN_LEFT_WIDTH,
-      Math.min(MAX_LEFT_WIDTH, total - resizeOtherWidth - MIN_CENTER_WIDTH - SPLITTER_TOTAL_PX)
-    );
-    preferredLeftWidth.value = Math.round(clamp(resizeStartWidth + deltaX, MIN_LEFT_WIDTH, maxLeft));
-  } else {
-    const maxRight = Math.max(
-      MIN_RIGHT_WIDTH,
-      Math.min(MAX_RIGHT_WIDTH, total - resizeOtherWidth - MIN_CENTER_WIDTH - SPLITTER_TOTAL_PX)
-    );
-    preferredRightWidth.value = Math.round(clamp(resizeStartWidth - deltaX, MIN_RIGHT_WIDTH, maxRight));
-  }
-}
-
-function onResizePointerUp() {
-  stopResize(true);
-}
-
-function onResizePointerCancel() {
-  stopResize(true);
-}
-
-function onResizeKeyDown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && resizingSide.value !== null) {
-    e.preventDefault();
-    preferredLeftWidth.value = resizeInitialPreferredLeft;
-    preferredRightWidth.value = resizeInitialPreferredRight;
-    stopResize(false);
-  }
-}
-
-function startResize(side: 'left' | 'right', e: PointerEvent) {
-  if (e.button !== 0) return;
-  e.preventDefault();
-  stopResize(false);
-
-  const current = panelWidths.value;
-  resizeInitialPreferredLeft = preferredLeftWidth.value;
-  resizeInitialPreferredRight = preferredRightWidth.value;
-  preferredLeftWidth.value = current.left;
-  preferredRightWidth.value = current.right;
-
-  resizingSide.value = side;
-  resizeStartX = e.clientX;
-  resizeStartWidth = side === 'left' ? current.left : current.right;
-  resizeOtherWidth = side === 'left' ? current.right : current.left;
-
-  document.body.classList.add('select-none', 'cursor-col-resize');
-  window.addEventListener('pointermove', onResizePointerMove, { passive: false });
-  window.addEventListener('pointerup', onResizePointerUp);
-  window.addEventListener('pointercancel', onResizePointerCancel);
-  window.addEventListener('keydown', onResizeKeyDown);
-}
-
-function resetPanelWidth(side: 'left' | 'right') {
-  if (side === 'left') {
-    preferredLeftWidth.value = DEFAULT_LEFT_WIDTH;
-  } else {
-    preferredRightWidth.value = DEFAULT_RIGHT_WIDTH;
-  }
-  saveLayoutWidths(preferredLeftWidth.value, preferredRightWidth.value);
-}
-
-function onSplitterKeyDown(side: 'left' | 'right', e: KeyboardEvent) {
-  if (e.key === 'Home') {
-    e.preventDefault();
-    resetPanelWidth(side);
-    return;
-  }
-  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
-  e.preventDefault();
-  const step = e.shiftKey ? 40 : 16;
-  const dir = e.key === 'ArrowRight' ? 1 : -1;
-  const total = workstationRef.value?.clientWidth || workstationWidth.value;
-  const current = panelWidths.value;
-
-  if (side === 'left') {
-    const maxLeft = Math.max(
-      MIN_LEFT_WIDTH,
-      Math.min(MAX_LEFT_WIDTH, total - current.right - MIN_CENTER_WIDTH - SPLITTER_TOTAL_PX)
-    );
-    preferredLeftWidth.value = Math.round(clamp(current.left + dir * step, MIN_LEFT_WIDTH, maxLeft));
-  } else {
-    const maxRight = Math.max(
-      MIN_RIGHT_WIDTH,
-      Math.min(MAX_RIGHT_WIDTH, total - current.left - MIN_CENTER_WIDTH - SPLITTER_TOTAL_PX)
-    );
-    preferredRightWidth.value = Math.round(clamp(current.right - dir * step, MIN_RIGHT_WIDTH, maxRight));
-  }
-  saveLayoutWidths(preferredLeftWidth.value, preferredRightWidth.value);
-}
-
-function syncWorkstationWidth() {
-  if (workstationRef.value) {
-    workstationWidth.value = workstationRef.value.clientWidth;
-  } else {
-    workstationWidth.value = window.innerWidth;
-  }
-}
 
 const selectedNode = computed(
   () => nodes.value.find((n) => n.id === selectedNodeId.value) ?? null
@@ -1671,15 +1461,6 @@ watch(
 );
 
 onMounted(async () => {
-  syncWorkstationWidth();
-  if (typeof ResizeObserver !== 'undefined' && workstationRef.value) {
-    workstationResizeObserver = new ResizeObserver(() => {
-      syncWorkstationWidth();
-    });
-    workstationResizeObserver.observe(workstationRef.value);
-  }
-  window.addEventListener('resize', syncWorkstationWidth);
-
   try {
     unlistenCaptureUpdated = await continuousCaptureApi.onUpdated((next) => {
       continuousCaptureState.value = next;
@@ -1709,10 +1490,6 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   if (previewTimer) clearTimeout(previewTimer);
-  stopResize(false);
-  workstationResizeObserver?.disconnect();
-  workstationResizeObserver = null;
-  window.removeEventListener('resize', syncWorkstationWidth);
   unlistenCaptureUpdated?.();
   unlistenCaptureUpdated = null;
   unlistenCaptureOpenWorkbench?.();
@@ -1723,153 +1500,34 @@ onBeforeUnmount(() => {
 <template>
   <div class="flex h-screen w-screen flex-col overflow-hidden bg-slate-50">
     <!-- Top Header Bar -->
-    <header class="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 shadow-2xs">
-      <div class="flex min-w-0 items-center gap-2.5">
-        <div class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-xs font-bold text-white shadow-xs">
-          TM
-        </div>
-        <div class="flex min-w-0 items-baseline gap-2">
-          <span class="shrink-0 text-sm font-bold tracking-tight text-slate-900">T-Manual</span>
-          <span class="truncate text-xs text-slate-500" :title="projectState?.summary.title">
-            {{ workspaceId ? projectState?.summary.title ?? '预组项目' : '说明书离线模板库' }}
-          </span>
-        </div>
-      </div>
-
-      <div class="flex shrink-0 items-center gap-2">
-        <template v-if="workspaceId">
-          <button class="rounded-md border border-slate-200 px-3 py-1.5 text-xs hover:bg-slate-50" @click="leaveProject">
-            返回预组项目
-          </button>
-          <button v-if="saveError" class="text-xs text-rose-700" :title="saveError" @click="project.flush">保存失败，重试</button>
-          <span v-else-if="projectState" class="text-xs text-emerald-700">{{ saving ? '正在保存' : '本地自动保存' }}</span>
-          <button
-            class="rounded-md border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs text-indigo-700 disabled:opacity-50"
-            :disabled="!projectState || packaging" @click="project.exportPackage"
-          >{{ packaging ? '正在打包' : '另存预组包' }}</button>
-          <button
-            class="rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
-            :disabled="!wordIds.length || exporting" @click="exportProjectWord"
-          >导出 Word · {{ wordIds.length }} 章</button>
-        </template>
-        <button
-          v-else
-          class="rounded-md border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
-          @click="switchView(activeView === 'library' ? 'editor' : 'library')"
-        >{{ activeView === 'library' ? '返回模板编辑' : '预组项目' }}</button>
-        <button
-          v-if="!workspaceId"
-          type="button"
-          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors"
-          :class="
-            activeView === 'assembly'
-              ? 'border-violet-600 bg-violet-600 text-white shadow-xs hover:bg-violet-700'
-              : 'border-violet-300 bg-violet-50 text-violet-700 hover:bg-violet-100'
-          "
-          @click="switchView(activeView === 'assembly' ? 'editor' : 'assembly')"
-        >
-          <ArrowLeft v-if="activeView === 'assembly'" class="h-3.5 w-3.5 shrink-0" />
-          <Layers v-else class="h-3.5 w-3.5 shrink-0" />
-          {{ activeView === 'assembly' ? '返回模板编辑' : '说明书组装' }}
-        </button>
-
-        <button
-          type="button"
-          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors"
-          :class="
-            isCaptureRunning
-              ? 'border-emerald-500 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-              : captureStagedCount > 0
-                ? 'border-sky-300 bg-sky-50 text-sky-700 hover:bg-sky-100'
-                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-          "
-          title="开启连续采集悬浮窗或在批量整理台集中入库"
-          @click="openCaptureWorkbench"
-        >
-          <span
-            v-if="isCaptureRunning"
-            class="h-2 w-2 shrink-0 rounded-full bg-emerald-500 animate-pulse"
-          />
-          <ClipboardPlus v-else class="h-3.5 w-3.5 shrink-0 text-sky-600" />
-          {{ isCaptureRunning ? '连续采集中' : '连续采集' }}
-          <span
-            v-if="captureStagedCount > 0"
-            class="rounded-full px-1.5 py-0.2 text-[10px] font-bold text-white"
-            :class="isCaptureRunning ? 'bg-emerald-600' : 'bg-sky-600'"
-          >
-            {{ captureStagedCount }}
-          </span>
-        </button>
-
-        <!-- Global Active Language Switcher -->
-        <div
-          v-if="languages.length > 0"
-          class="inline-flex shrink-0 items-center overflow-hidden rounded-md border border-slate-200 bg-slate-50 text-xs"
-          title="切换当前工作区语种"
-        >
-          <span class="inline-flex items-center gap-1 border-r border-slate-200 px-2 py-1.5 text-slate-500">
-            <Globe class="h-3.5 w-3.5 text-blue-600" />
-          </span>
-          <select
-            :value="activeLang"
-            class="bg-transparent py-1.5 pl-2 pr-1.5 text-xs font-semibold text-slate-800 focus:outline-none"
-            @change="handleSelectLang(($event.target as HTMLSelectElement).value)"
-          >
-            <option v-for="l in languages" :key="l.code" :value="l.code">
-              {{ l.name }} ({{ l.code }})
-            </option>
-          </select>
-          <button
-            type="button"
-            class="border-l border-slate-200 px-2 py-1.5 text-[11px] font-medium text-slate-500 hover:bg-slate-100 hover:text-blue-700"
-            title="管理或新增自定义语种"
-            @click="languageModalOpen = true"
-          >
-            管理
-          </button>
-        </div>
-
-        <button
-          type="button"
-          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-          :title="`机型方案：${activePresetName}`"
-          @click="presetModalOpen = true"
-        >
-          <SlidersHorizontal class="h-3.5 w-3.5 shrink-0 text-blue-600" />
-          <span class="max-w-[180px] truncate">机型方案：{{ activePresetName }}</span>
-        </button>
-
-        <button
-          type="button"
-          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-3 py-1.5 text-xs font-medium transition-colors"
-          :class="
-            copyQueue.length > 0
-              ? 'border-blue-300 bg-blue-50 text-blue-700 hover:bg-blue-100'
-              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-          "
-          @click="queueOpen = !queueOpen"
-        >
-          <ListOrdered class="h-3.5 w-3.5 shrink-0" />
-          按序复制队列
-          <span
-            v-if="copyQueue.length > 0"
-            class="rounded-full bg-blue-600 px-1.5 py-0.2 text-[10px] font-semibold text-white"
-          >
-            {{ copyQueue.length }}
-          </span>
-        </button>
-
-        <button
-          v-if="!workspaceId"
-          type="button"
-          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          @click="openBackupModal"
-        >
-          <Archive class="h-3.5 w-3.5 shrink-0 text-slate-500" />
-          备份 / 恢复
-        </button>
-      </div>
-    </header>
+    <AppHeaderBar
+      :workspace-id="workspaceId"
+      :project-title="projectState?.summary.title"
+      :has-project-state="Boolean(projectState)"
+      :save-error="saveError"
+      :saving="saving"
+      :packaging="packaging"
+      :exporting="exporting"
+      :word-count="wordIds.length"
+      :active-view="activeView"
+      :is-capture-running="isCaptureRunning"
+      :capture-staged-count="captureStagedCount"
+      :languages="languages"
+      :active-lang="activeLang"
+      :active-preset-name="activePresetName"
+      :copy-queue-count="copyQueue.length"
+      @leave-project="leaveProject"
+      @retry-save="project.flush"
+      @export-package="project.exportPackage"
+      @export-project-word="exportProjectWord"
+      @switch-view="switchView"
+      @open-capture="openCaptureWorkbench"
+      @select-lang="handleSelectLang"
+      @open-language-modal="languageModalOpen = true"
+      @open-preset-modal="presetModalOpen = true"
+      @toggle-queue="queueOpen = !queueOpen"
+      @open-backup-modal="openBackupModal"
+    />
 
     <PreassemblyLibrary
       v-if="activeView === 'library' && !props.suspended"
@@ -1924,31 +1582,14 @@ onBeforeUnmount(() => {
       />
 
       <!-- Left / Center Resizable Splitter -->
-      <div
-        role="separator"
-        tabindex="0"
-        aria-orientation="vertical"
-        aria-label="调整左侧章节目录宽度"
-        title="左右拖拽调整宽度，双击恢复默认"
-        class="group relative z-20 flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-slate-100/70 transition-colors hover:bg-blue-50 focus:outline-none focus-visible:bg-blue-100"
-        :class="resizingSide === 'left' ? 'bg-blue-100/90' : ''"
+      <PaneSplitter
+        side="left"
+        :resizing-side="resizingSide"
+        label="调整左侧章节目录宽度"
         @pointerdown="startResize('left', $event)"
-        @dblclick="resetPanelWidth('left')"
+        @reset="resetPanelWidth('left')"
         @keydown="onSplitterKeyDown('left', $event)"
-      >
-        <span
-          class="pointer-events-none h-full w-px transition-colors"
-          :class="resizingSide === 'left' ? 'w-[2px] bg-blue-500' : 'bg-slate-200 group-hover:w-[2px] group-hover:bg-blue-400'"
-        />
-        <span
-          class="pointer-events-none absolute top-1/2 h-9 w-1 -translate-y-1/2 rounded-full transition-all"
-          :class="
-            resizingSide === 'left'
-              ? 'scale-y-110 bg-blue-600 opacity-100'
-              : 'bg-slate-400/75 opacity-45 group-hover:bg-blue-500 group-hover:opacity-100'
-          "
-        />
-      </div>
+      />
 
       <div class="flex min-w-0 flex-1 flex-col">
         <PreassemblyNoteCards
@@ -1994,31 +1635,14 @@ onBeforeUnmount(() => {
         />
       </div>
       <!-- Center / Right Resizable Splitter -->
-      <div
-        role="separator"
-        tabindex="0"
-        aria-orientation="vertical"
-        aria-label="调整右侧变量替换面板宽度"
-        title="左右拖拽调整宽度，双击恢复默认"
-        class="group relative z-20 flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-slate-100/70 transition-colors hover:bg-blue-50 focus:outline-none focus-visible:bg-blue-100"
-        :class="resizingSide === 'right' ? 'bg-blue-100/90' : ''"
+      <PaneSplitter
+        side="right"
+        :resizing-side="resizingSide"
+        label="调整右侧变量替换面板宽度"
         @pointerdown="startResize('right', $event)"
-        @dblclick="resetPanelWidth('right')"
+        @reset="resetPanelWidth('right')"
         @keydown="onSplitterKeyDown('right', $event)"
-      >
-        <span
-          class="pointer-events-none h-full w-px transition-colors"
-          :class="resizingSide === 'right' ? 'w-[2px] bg-blue-500' : 'bg-slate-200 group-hover:w-[2px] group-hover:bg-blue-400'"
-        />
-        <span
-          class="pointer-events-none absolute top-1/2 h-9 w-1 -translate-y-1/2 rounded-full transition-all"
-          :class="
-            resizingSide === 'right'
-              ? 'scale-y-110 bg-blue-600 opacity-100'
-              : 'bg-slate-400/75 opacity-45 group-hover:bg-blue-500 group-hover:opacity-100'
-          "
-        />
-      </div>
+      />
 
       <VariablePanel
         :style="{ width: `${panelWidths.right}px` }"
@@ -2169,24 +1793,6 @@ onBeforeUnmount(() => {
     />
 
     <!-- Toast Stack -->
-    <div class="pointer-events-none fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-md">
-      <div
-        v-for="t in toasts"
-        :key="t.id"
-        class="pointer-events-auto flex items-center gap-2 rounded-lg px-3.5 py-2.5 text-xs font-medium shadow-lg ring-1"
-        :class="
-          t.kind === 'success'
-            ? 'bg-emerald-600 text-white ring-emerald-700'
-            : t.kind === 'error'
-              ? 'bg-rose-600 text-white ring-rose-700'
-              : 'bg-slate-800 text-white ring-slate-700'
-        "
-      >
-        <CheckCircle2 v-if="t.kind === 'success'" class="h-4 w-4 shrink-0" />
-        <XCircle v-else-if="t.kind === 'error'" class="h-4 w-4 shrink-0" />
-        <BookOpen v-else class="h-4 w-4 shrink-0" />
-        <span class="leading-snug">{{ t.text }}</span>
-      </div>
-    </div>
+    <ToastStack :toasts="toasts" />
   </div>
 </template>

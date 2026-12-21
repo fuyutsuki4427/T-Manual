@@ -68,19 +68,21 @@ e:\Manual
 ├── src/                               # Vue 3 + TypeScript + Tailwind CSS v4 前端
 │   ├── main.ts                        # 入口路由（主窗口 WorkspaceHost / ?mode=capture 迷你悬浮窗）
 │   ├── WorkspaceHost.vue              # 主模板库与预组工作区宿主切换
-│   ├── App.vue                        # 主工作台、顶部工具栏与视图切换
+│   ├── App.vue                        # 主工作台编排与全局状态协调
 │   ├── components/
+│   │   ├── AppHeaderBar.vue / PaneSplitter.vue / ToastStack.vue # 顶栏、共享三栏拖拽分割条与消息堆叠
 │   │   ├── CaptureFloatingWidget.vue  # 连续采集置顶迷你悬浮窗
 │   │   ├── ContinuousCaptureWorkbench.vue # 连续采集批量整理台
 │   │   ├── CaptureItemInspector.vue   # 采集项预览与属性编辑面板
 │   │   ├── TocImportModal.vue         # 复制目录自动生成章节树双栏弹窗
 │   │   ├── LanguageManagerModal.vue   # 多语言预设与自定义语种管理弹窗
-│   │   ├── ChapterTree.vue / TreeNodeItem.vue
-│   │   ├── FragmentWorkspace.vue / FragmentImageGallery.vue / ParallelImageGallery.vue
-│   │   ├── VariablePanel.vue / ManualAssemblyView.vue / AssemblyTreeBranch.vue
-│   │   ├── CopyQueueDrawer.vue / PresetManagerModal.vue / BackupModal.vue / ConfirmModal.vue
+│   │   ├── ChapterTree.vue / TreeNodeItem.vue / tree/ # 章节树与新建编辑、单章/全局标签弹窗
+│   │   ├── FragmentWorkspace.vue / FragmentImageGallery.vue / ParallelImageGallery.vue / workspace/ # 表格感知编辑、多语种原稿对照、对照图条、视觉预览与绑定弹窗
+│   │   ├── ManualAssemblyView.vue / AssemblyTreeBranch.vue / WordPageLayoutCard.vue / assembly/ # 组装选章、单章/整本预览、变量汇总导出与语种回退子组件
+│   │   ├── VariablePanel.vue / CopyQueueDrawer.vue / PresetManagerModal.vue / BackupModal.vue / ConfirmModal.vue
 │   │   └── preassembly/               # 预组项目库、发送面板、任务树与备注卡片
-│   ├── composables/                   # useWorkspaceApi / usePreassemblyEditor
+│   ├── composables/                   # useWorkspaceApi / usePreassemblyEditor / useThreeColumnLayout / useFragmentImages
+│   ├── utils/                         # tableLayout / tags / wordLayout / assemblyPreviewHtml
 │   ├── services/tauri.ts              # Tauri IPC、连续采集事件监听与文件对话框封装
 │   └── types/api.ts                   # 前后端共享 TypeScript 契约类型
 └── src-tauri/                         # Tauri 2 Rust 后端

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, toRef, watch } from 'vue';
 import {
   AlertTriangle,
   Check,
@@ -16,20 +16,17 @@ import {
   Images,
   Layers,
   List,
-  Maximize2,
   MousePointerClick,
   PanelTop,
   Plus,
-  Search,
   Sparkles,
   Table2,
   Tag,
   Trash2,
   Unlink,
-  X,
 } from 'lucide-vue-next';
-import { formatError } from '../services/tauri';
 import { useWorkspaceApi } from '../composables/useWorkspaceApi';
+import { useFragmentImages } from '../composables/useFragmentImages';
 import {
   buildTableCellContextMap,
   computeTableStats,
@@ -45,16 +42,18 @@ import {
 } from '../utils/wordLayout';
 import FragmentImageGallery from './FragmentImageGallery.vue';
 import ParallelImageGallery from './ParallelImageGallery.vue';
+import FragmentLangReferencePane from './workspace/FragmentLangReferencePane.vue';
+import FragmentReferenceStrip from './workspace/FragmentReferenceStrip.vue';
+import FragmentVisualPreviewPane from './workspace/FragmentVisualPreviewPane.vue';
+import FragmentBindingModal, { type BindingSelectionInfo } from './workspace/FragmentBindingModal.vue';
 import type {
   BindingMode,
   BindingScope,
   FragmentDetail,
-  FragmentImageDto,
   LanguageDto,
   LayoutColumns,
   MatchHighlightDto,
   NodeSummary,
-  ParallelImageDto,
   RenderPreviewResult,
   RtfSegmentDto,
   TableCellDto,
@@ -194,242 +193,36 @@ watch(bindingViewMode, (mode) => {
 const showReferencePane = ref(false);
 const referenceMode = ref<ReferenceMode>('images');
 const referenceHeight = ref<ReferenceHeight>('md');
-const zoomedReferenceImage = ref<FragmentImageDto | null>(null);
 const showRenderedPreview = ref(false);
 const segmentRowEls = new Map<number, HTMLElement>();
 const segmentTextEls = new Map<number, HTMLElement>();
 let pendingSelectionSeg: RtfSegmentDto | null = null;
 
 const workspaceApi = useWorkspaceApi();
-
-// Bounded LRU caches (max 8 chapters each) to prevent unbounded memory growth
-const IMAGE_CACHE_MAX = 8;
-const chapterImageCache = reactive<Record<string, FragmentImageDto[]>>({});
-const chapterImageCacheOrder: string[] = [];
-const loadingChapterImages = ref(false);
-const chapterImagesError = ref<string | null>(null);
-let imageLoadSeq = 0;
-
-// Chapter parallel reserve images cache keyed by nodeId
-const parallelImageCache = reactive<Record<number, ParallelImageDto[]>>({});
-const parallelImageCacheOrder: number[] = [];
-const loadingParallelImages = ref(false);
-const parallelImagesError = ref<string | null>(null);
-let parallelImageLoadSeq = 0;
-const parallelNoteSaveSeq = new Map<number, number>();
-
-function setBoundedChapterImageCache(hash: string, imgs: FragmentImageDto[]) {
-  chapterImageCache[hash] = imgs;
-  const idx = chapterImageCacheOrder.indexOf(hash);
-  if (idx !== -1) chapterImageCacheOrder.splice(idx, 1);
-  chapterImageCacheOrder.push(hash);
-  while (chapterImageCacheOrder.length > IMAGE_CACHE_MAX) {
-    const evictIdx = chapterImageCacheOrder.findIndex(
-      (key) => key !== props.fragment?.contentHash && key !== hash
-    );
-    if (evictIdx === -1) break;
-    const [oldest] = chapterImageCacheOrder.splice(evictIdx, 1);
-    delete chapterImageCache[oldest];
-  }
-}
-
-function setBoundedParallelImageCache(nodeId: number, imgs: ParallelImageDto[]) {
-  parallelImageCache[nodeId] = imgs;
-  const idx = parallelImageCacheOrder.indexOf(nodeId);
-  if (idx !== -1) parallelImageCacheOrder.splice(idx, 1);
-  parallelImageCacheOrder.push(nodeId);
-  while (parallelImageCacheOrder.length > IMAGE_CACHE_MAX) {
-    const evictIdx = parallelImageCacheOrder.findIndex(
-      (id) => id !== props.node?.id && id !== nodeId
-    );
-    if (evictIdx === -1) break;
-    const [oldest] = parallelImageCacheOrder.splice(evictIdx, 1);
-    delete parallelImageCache[oldest];
-  }
-}
-
-const currentChapterImages = computed<FragmentImageDto[]>(() => {
-  const hash = props.fragment?.contentHash;
-  if (!hash) return [];
-  return chapterImageCache[hash] ?? [];
+const {
+  loadingChapterImages,
+  chapterImagesError,
+  loadingParallelImages,
+  parallelImagesError,
+  currentChapterImages,
+  hasLoadedCurrentImages,
+  currentParallelImages,
+  parallelImageBadgeCount,
+  ensureParallelImagesLoaded,
+  handleParallelImagesAdded,
+  handleParallelImageDeleted,
+  handleSaveParallelImageNote,
+  clearImageCaches,
+} = useFragmentImages({
+  node: toRef(props, 'node'),
+  fragment: toRef(props, 'fragment'),
+  activeTab,
+  showReferencePane,
+  referenceMode,
+  workspaceApi,
+  onParallelImagesChanged: (payload) => emit('parallel-images-changed', payload),
+  onNotify: (payload) => emit('notify', payload),
 });
-
-const hasLoadedCurrentImages = computed(() => {
-  const hash = props.fragment?.contentHash;
-  return Boolean(hash && hash in chapterImageCache);
-});
-
-const currentParallelImages = computed<ParallelImageDto[]>(() => {
-  const nodeId = props.node?.id;
-  if (nodeId === undefined) return [];
-  return parallelImageCache[nodeId] ?? [];
-});
-
-const parallelImageBadgeCount = computed(() => {
-  const nodeId = props.node?.id;
-  if (nodeId === undefined) return 0;
-  if (nodeId in parallelImageCache) return parallelImageCache[nodeId].length;
-  return props.node?.parallelImageCount ?? 0;
-});
-
-async function ensureChapterImagesLoaded() {
-  const nodeId = props.node?.id;
-  const frag = props.fragment;
-  const seq = ++imageLoadSeq;
-  if (nodeId === undefined || !frag || frag.nodeId !== nodeId) {
-    loadingChapterImages.value = false;
-    chapterImagesError.value = null;
-    return;
-  }
-  const contentHash = frag.contentHash;
-  if (contentHash in chapterImageCache) {
-    loadingChapterImages.value = false;
-    chapterImagesError.value = null;
-    return;
-  }
-  loadingChapterImages.value = true;
-  chapterImagesError.value = null;
-  const activeApi = workspaceApi.value;
-  try {
-    const imgs = await activeApi.listFragmentImages(nodeId, frag.lang);
-    if (seq !== imageLoadSeq || activeApi.cacheKey !== workspaceApi.value.cacheKey) return;
-    setBoundedChapterImageCache(contentHash, imgs);
-  } catch (err) {
-    if (seq === imageLoadSeq && activeApi.cacheKey === workspaceApi.value.cacheKey) {
-      chapterImagesError.value = formatError(err);
-    }
-  } finally {
-    if (seq === imageLoadSeq && activeApi.cacheKey === workspaceApi.value.cacheKey) {
-      loadingChapterImages.value = false;
-    }
-  }
-}
-
-async function ensureParallelImagesLoaded(force = false, explicitNodeId?: number) {
-  const nodeId = explicitNodeId ?? props.node?.id;
-  const seq = ++parallelImageLoadSeq;
-  if (nodeId === undefined) {
-    loadingParallelImages.value = false;
-    parallelImagesError.value = null;
-    return;
-  }
-  if (!force && nodeId in parallelImageCache) {
-    loadingParallelImages.value = false;
-    parallelImagesError.value = null;
-    return;
-  }
-  loadingParallelImages.value = true;
-  parallelImagesError.value = null;
-  const activeApi = workspaceApi.value;
-  try {
-    const imgs = await activeApi.listParallelImages(nodeId);
-    if (seq !== parallelImageLoadSeq || activeApi.cacheKey !== workspaceApi.value.cacheKey) return;
-    setBoundedParallelImageCache(nodeId, imgs);
-    emit('parallel-images-changed', { nodeId, count: imgs.length });
-  } catch (err) {
-    if (seq === parallelImageLoadSeq && activeApi.cacheKey === workspaceApi.value.cacheKey) {
-      parallelImagesError.value = formatError(err);
-    }
-  } finally {
-    if (seq === parallelImageLoadSeq && activeApi.cacheKey === workspaceApi.value.cacheKey) {
-      loadingParallelImages.value = false;
-    }
-  }
-}
-
-function handleParallelImagesAdded(payload: { nodeId: number; images: ParallelImageDto[] }) {
-  const { nodeId, images } = payload;
-  if (nodeId in parallelImageCache) {
-    const existing = parallelImageCache[nodeId];
-    const existingIds = new Set(existing.map((i) => i.id));
-    const merged = [...existing, ...images.filter((i) => !existingIds.has(i.id))];
-    setBoundedParallelImageCache(nodeId, merged);
-    emit('parallel-images-changed', { nodeId, count: merged.length });
-  } else {
-    void ensureParallelImagesLoaded(true, nodeId);
-  }
-}
-
-function handleParallelImageDeleted(payload: { nodeId: number; imageId: number }) {
-  const { nodeId, imageId } = payload;
-  if (nodeId in parallelImageCache) {
-    const next = parallelImageCache[nodeId].filter((item) => item.id !== imageId);
-    setBoundedParallelImageCache(nodeId, next);
-    emit('parallel-images-changed', { nodeId, count: next.length });
-  } else {
-    void ensureParallelImagesLoaded(true, nodeId);
-  }
-}
-
-async function handleSaveParallelImageNote(payload: {
-  nodeId: number;
-  imageId: number;
-  note: string;
-  done: (ok: boolean) => void;
-}) {
-  const { nodeId, imageId, note, done } = payload;
-  const seq = (parallelNoteSaveSeq.get(imageId) ?? 0) + 1;
-  parallelNoteSaveSeq.set(imageId, seq);
-  const activeApi = workspaceApi.value;
-  try {
-    const updated = await activeApi.updateParallelImageNote(imageId, note, nodeId);
-    if (
-      parallelNoteSaveSeq.get(imageId) !== seq ||
-      activeApi.cacheKey !== workspaceApi.value.cacheKey
-    ) {
-      return;
-    }
-    if (nodeId in parallelImageCache) {
-      setBoundedParallelImageCache(
-        nodeId,
-        parallelImageCache[nodeId].map((item) => (item.id === updated.id ? updated : item))
-      );
-    }
-    done(true);
-  } catch (err) {
-    if (parallelNoteSaveSeq.get(imageId) === seq) {
-      done(false);
-      emit('notify', {
-        text: `保存图片备注失败：${formatError(err)}`,
-        kind: 'error',
-      });
-    }
-  }
-}
-
-function clearImageCaches() {
-  imageLoadSeq++;
-  parallelImageLoadSeq++;
-  parallelNoteSaveSeq.clear();
-  for (const key of Object.keys(chapterImageCache)) delete chapterImageCache[key];
-  chapterImageCacheOrder.length = 0;
-  for (const key of Object.keys(parallelImageCache)) delete parallelImageCache[Number(key)];
-  parallelImageCacheOrder.length = 0;
-  if (activeTab.value === 'images') {
-    void ensureChapterImagesLoaded();
-  } else if (activeTab.value === 'parallel_images') {
-    void ensureParallelImagesLoaded(true);
-  }
-}
-
-watch(
-  () => workspaceApi.value.cacheKey,
-  () => {
-    clearImageCaches();
-  }
-);
-
-watch(
-  [activeTab, showReferencePane, referenceMode, () => props.fragment?.contentHash, () => props.node?.id],
-  ([tab, refOpen, refMode]) => {
-    if (tab === 'images' || (tab === 'binding' && refOpen && refMode === 'images')) {
-      void ensureChapterImagesLoaded();
-    } else if (tab === 'parallel_images') {
-      void ensureParallelImagesLoaded();
-    }
-  },
-  { immediate: true }
-);
 
 watch(
   () => props.rebindTargetBindingId,
@@ -442,30 +235,7 @@ watch(
 
 // Selection popover state
 const bindModalOpen = ref(false);
-const existingVarSearch = ref('');
-const newLabelInputEl = ref<HTMLInputElement | null>(null);
-const existingVarSearchInputEl = ref<HTMLInputElement | null>(null);
-const selInfo = reactive({
-  segmentId: 0,
-  segmentKind: 'body' as RtfSegmentDto['kind'],
-  segmentLabel: '',
-  inferredHeader: '',
-  charStart: 0,
-  charEnd: 0,
-  sourceText: '',
-});
-
-const bindForm = reactive({
-  createNew: true,
-  existingVariableId: null as number | null,
-  newKey: '',
-  newLabel: '',
-  newDefault: '',
-  newCategory: '通用',
-  newDescription: '',
-  mode: 'global_text' as BindingMode,
-  scope: 'all' as BindingScope,
-});
+const bindSelection = ref<BindingSelectionInfo | null>(null);
 
 watch(
   () => props.node?.id,
@@ -473,7 +243,6 @@ watch(
     clearPendingSelection();
     showRenderedPreview.value = false;
     bindModalOpen.value = false;
-    zoomedReferenceImage.value = null;
   }
 );
 
@@ -487,21 +256,6 @@ watch(
     } else if (frag.previewHtml) {
       referenceMode.value = 'html';
     }
-  }
-);
-
-watch(
-  () => bindForm.createNew,
-  (isNew) => {
-    if (!bindModalOpen.value) return;
-    void nextTick(() => {
-      if (isNew) {
-        newLabelInputEl.value?.focus();
-        newLabelInputEl.value?.select();
-      } else {
-        existingVarSearchInputEl.value?.focus();
-      }
-    });
   }
 );
 
@@ -599,25 +353,6 @@ const hasReferenceImages = computed(
 );
 const hasReferenceHtml = computed(() => Boolean(props.fragment?.previewHtml));
 const hasReferenceContent = computed(() => hasReferenceImages.value || hasReferenceHtml.value);
-
-const referenceHeightClass = computed(() => {
-  if (referenceHeight.value === 'sm') return 'h-48';
-  if (referenceHeight.value === 'lg') return 'h-96';
-  return 'h-64';
-});
-
-const filteredVariables = computed(() => {
-  const q = existingVarSearch.value.trim().toLowerCase();
-  if (!q) return props.variables;
-  return props.variables.filter(
-    (v) =>
-      v.label.toLowerCase().includes(q) ||
-      v.key.toLowerCase().includes(q) ||
-      v.category.toLowerCase().includes(q) ||
-      v.defaultValue.toLowerCase().includes(q) ||
-      v.description.toLowerCase().includes(q)
-  );
-});
 
 function toggleReferencePane(preferredMode?: ReferenceMode) {
   if (preferredMode) {
@@ -825,59 +560,17 @@ function openBindModalForRange(
 
   const headerCtx = cellHeaderContextMap.value.get(seg.segmentId);
 
-  selInfo.segmentId = seg.segmentId;
-  selInfo.segmentKind = seg.kind;
-  selInfo.segmentLabel = seg.label;
-  selInfo.inferredHeader = headerCtx?.label ?? '';
-  selInfo.charStart = charStart;
-  selInfo.charEnd = charEnd;
-  selInfo.sourceText = selectedText;
-
-  // Smart default: exact_occurrence for grouped shape callouts or pure numbers / short labels
-  const isNumericOrShort = /^\d+([.-]\d+)?$/.test(selectedText.trim()) || selectedText.trim().length <= 2;
-  bindForm.mode = seg.kind === 'shape_text' || isNumericOrShort ? 'exact_occurrence' : 'global_text';
-  bindForm.scope = seg.kind === 'shape_text' ? 'shape_only' : 'all';
-
-  // Always initialize fresh new-variable defaults so cancelled drafts never leak into the next bind
-  const baseKey = seg.kind === 'shape_text' ? `callout_${selectedText.trim()}` : `var_${Date.now().toString().slice(-4)}`;
-  bindForm.newKey = baseKey.replace(/[^a-zA-Z0-9_\u4e00-\u9fa5-]/g, '_');
-  if (seg.kind === 'shape_text') {
-    bindForm.newLabel = `标注 ${selectedText.trim()}`;
-  } else if (headerCtx?.label) {
-    bindForm.newLabel = headerCtx.label;
-  } else {
-    bindForm.newLabel = selectedText.trim().slice(0, 16);
-  }
-  bindForm.newDefault = selectedText;
-  bindForm.newCategory = seg.kind === 'shape_text' ? '图片标注' : '机型参数';
-  bindForm.newDescription = headerCtx?.description ?? '';
-
-  // Auto-match existing variable if same defaultValue or label (including inferred row header)
-  const matchedVar = props.variables.find(
-    (v) =>
-      v.defaultValue === selectedText ||
-      v.label === selectedText ||
-      (headerCtx?.label ? v.label === headerCtx.label : false)
-  );
-  if (matchedVar) {
-    bindForm.createNew = false;
-    bindForm.existingVariableId = matchedVar.id;
-  } else {
-    bindForm.createNew = true;
-    bindForm.existingVariableId = props.variables[0]?.id ?? null;
-  }
-
-  existingVarSearch.value = '';
+  bindSelection.value = {
+    segmentId: seg.segmentId,
+    segmentKind: seg.kind,
+    segmentLabel: seg.label,
+    inferredHeader: headerCtx?.label ?? '',
+    inferredDescription: headerCtx?.description ?? '',
+    charStart,
+    charEnd,
+    sourceText: selectedText,
+  };
   bindModalOpen.value = true;
-
-  void nextTick(() => {
-    if (bindForm.createNew) {
-      newLabelInputEl.value?.focus();
-      newLabelInputEl.value?.select();
-    } else {
-      existingVarSearchInputEl.value?.focus();
-    }
-  });
 }
 
 function quickBindSegment(seg: RtfSegmentDto) {
@@ -942,38 +635,21 @@ function processSegmentSelection(seg: RtfSegmentDto) {
   openBindModalForRange(seg, charStart, charEnd, selectedText);
 }
 
-function handleGlobalKeyDown(e: KeyboardEvent) {
-  if (e.key === 'Escape') {
-    if (zoomedReferenceImage.value) {
-      zoomedReferenceImage.value = null;
-      return;
-    }
-    if (bindModalOpen.value) {
-      bindModalOpen.value = false;
-    }
-  }
-}
-
-window.addEventListener('keydown', handleGlobalKeyDown);
-
-function submitBind() {
-  if (!bindForm.createNew && !bindForm.existingVariableId) return;
-  if (bindForm.createNew && (!bindForm.newKey.trim() || !bindForm.newLabel.trim())) return;
-
-  emit('create-binding', {
-    variableId: bindForm.createNew ? null : bindForm.existingVariableId,
-    newVarKey: bindForm.newKey.trim(),
-    newVarLabel: bindForm.newLabel.trim(),
-    newVarDefault: bindForm.newDefault,
-    newVarCategory: bindForm.newCategory.trim() || '通用',
-    newVarDescription: bindForm.newDescription.trim(),
-    mode: bindForm.mode,
-    sourceText: selInfo.sourceText,
-    scope: bindForm.scope,
-    segmentId: selInfo.segmentId,
-    charStart: selInfo.charStart,
-    charEnd: selInfo.charEnd,
-  });
+function handleBindModalSubmit(payload: {
+  variableId: number | null;
+  newVarKey: string;
+  newVarLabel: string;
+  newVarDefault: string;
+  newVarCategory: string;
+  newVarDescription: string;
+  mode: BindingMode;
+  sourceText: string;
+  scope: BindingScope;
+  segmentId: number;
+  charStart: number;
+  charEnd: number;
+}) {
+  emit('create-binding', payload);
   bindModalOpen.value = false;
 }
 
@@ -989,7 +665,6 @@ function scrollToSegment(segmentId: number) {
 
 onBeforeUnmount(() => {
   clearPendingSelection();
-  window.removeEventListener('keydown', handleGlobalKeyDown);
 });
 
 defineExpose({ scrollToSegment, clearImageCaches });
@@ -1306,87 +981,15 @@ defineExpose({ scrollToSegment, clearImageCaches });
       </div>
 
       <!-- Collapsible Default-Language Reference Comparison Pane -->
-      <div
+      <FragmentLangReferencePane
         v-if="showLangRefPane && canCompareDefaultLang && referenceFragment"
-        class="shrink-0 border-b border-amber-200 bg-amber-50/45 px-4 py-2.5"
-      >
-        <div class="mx-auto max-w-5xl space-y-2">
-          <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div class="flex items-center gap-2">
-              <span class="rounded bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
-                {{ defaultLangName }}参考原稿
-              </span>
-              <div class="inline-flex rounded-md bg-white p-0.5 text-[11px] ring-1 ring-amber-200">
-                <button
-                  type="button"
-                  class="rounded px-2 py-0.5 font-medium transition-colors"
-                  :class="langRefMode === 'text' ? 'bg-amber-500 text-white' : 'text-slate-600 hover:text-slate-900'"
-                  @click="langRefMode = 'text'"
-                >
-                  正文与已标变量
-                </button>
-                <button
-                  v-if="referenceFragment.previewHtml"
-                  type="button"
-                  class="rounded px-2 py-0.5 font-medium transition-colors"
-                  :class="langRefMode === 'html' ? 'bg-amber-500 text-white' : 'text-slate-600 hover:text-slate-900'"
-                  @click="langRefMode = 'html'"
-                >
-                  排版预览
-                </button>
-              </div>
-              <span
-                v-if="referenceFragment.bindings.length > 0"
-                class="text-[11px] text-amber-800/80"
-              >
-                原稿已标 {{ referenceFragment.bindings.length }} 个变量
-              </span>
-            </div>
-            <button
-              type="button"
-              class="rounded p-1 text-amber-700 hover:bg-amber-100"
-              title="收起对照面板"
-              @click="showLangRefPane = false"
-            >
-              <X class="h-3.5 w-3.5" />
-            </button>
-          </div>
-
-          <div
-            v-if="langRefMode === 'text' || !referenceFragment.previewHtml"
-            class="max-h-44 space-y-2 overflow-y-auto rounded-lg border border-amber-200/80 bg-white p-3 text-xs"
-          >
-            <div
-              v-if="referenceFragment.bindings.length > 0"
-              class="flex flex-wrap items-center gap-1 border-b border-slate-100 pb-2"
-            >
-              <span class="text-[10px] font-medium text-slate-400">原稿变量：</span>
-              <span
-                v-for="b in referenceFragment.bindings"
-                :key="b.id"
-                class="inline-flex items-center gap-1 rounded bg-blue-50 px-1.5 py-0.5 text-[10px] text-blue-800 ring-1 ring-blue-200/70"
-                :title="`变量 ${b.variableKey} ← 原文「${b.sourceText}」`"
-              >
-                <span class="font-semibold">{{ b.variableLabel }}</span>
-                <span class="text-blue-500">({{ b.sourceText }})</span>
-              </span>
-            </div>
-            <pre class="whitespace-pre-wrap font-sans text-xs leading-relaxed text-slate-700">{{ referenceFragment.plainText }}</pre>
-          </div>
-
-          <div
-            v-else
-            class="h-48 overflow-hidden rounded-lg border border-amber-200/80 bg-white"
-          >
-            <iframe
-              sandbox=""
-              :srcdoc="referenceHtmlSrcDoc"
-              class="h-full w-full bg-white"
-              title="原稿排版参考预览"
-            />
-          </div>
-        </div>
-      </div>
+        :default-lang-name="defaultLangName"
+        :reference-fragment="referenceFragment"
+        :lang-ref-mode="langRefMode"
+        :reference-html-src-doc="referenceHtmlSrcDoc"
+        @update:lang-ref-mode="langRefMode = $event"
+        @close="showLangRefPane = false"
+      />
 
       <!-- Rebind banner -->
       <div
@@ -1548,161 +1151,23 @@ defineExpose({ scrollToSegment, clearImageCaches });
           </div>
 
           <!-- Pinned Collapsible Visual / Image Reference Split Pane -->
-          <div
+          <FragmentReferenceStrip
             v-if="showReferencePane && hasReferenceContent"
-            class="shrink-0 border-b border-indigo-200 bg-indigo-50/35 px-4 py-2.5"
-          >
-            <div class="mx-auto max-w-5xl">
-              <div class="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div class="flex items-center gap-1.5">
-                  <button
-                    v-if="hasReferenceImages"
-                    type="button"
-                    class="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors"
-                    :class="
-                      referenceMode === 'images'
-                        ? 'bg-indigo-600 text-white shadow-xs'
-                        : 'bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-50'
-                    "
-                    @click="referenceMode = 'images'"
-                  >
-                    <ImageIcon class="h-3 w-3" />
-                    本章原图
-                    <span v-if="hasLoadedCurrentImages" class="opacity-85">({{ currentChapterImages.length }})</span>
-                  </button>
-                  <button
-                    v-if="hasReferenceHtml"
-                    type="button"
-                    class="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors"
-                    :class="
-                      referenceMode === 'html'
-                        ? 'bg-indigo-600 text-white shadow-xs'
-                        : 'bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-50'
-                    "
-                    @click="referenceMode = 'html'"
-                  >
-                    <Eye class="h-3 w-3" />
-                    图文视觉预览
-                  </button>
-                  <span class="hidden text-[11px] text-slate-500 sm:inline">
-                    滚动下方表格或标注框时，对照区会保持固定在顶部
-                  </span>
-                </div>
-
-                <div class="flex items-center gap-1.5 text-[11px]">
-                  <span class="text-slate-400">高度</span>
-                  <div class="inline-flex rounded bg-white p-0.5 ring-1 ring-slate-200">
-                    <button
-                      v-for="opt in [
-                        { id: 'sm', label: '小' },
-                        { id: 'md', label: '中' },
-                        { id: 'lg', label: '大' },
-                      ] as const"
-                      :key="opt.id"
-                      type="button"
-                      class="rounded px-1.5 py-0.5 font-medium"
-                      :class="
-                        referenceHeight === opt.id
-                          ? 'bg-indigo-100 text-indigo-700'
-                          : 'text-slate-500 hover:text-slate-800'
-                      "
-                      @click="referenceHeight = opt.id"
-                    >
-                      {{ opt.label }}
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    class="inline-flex items-center gap-0.5 rounded bg-white px-2 py-1 text-slate-500 ring-1 ring-slate-200 hover:bg-slate-50 hover:text-slate-800"
-                    @click="showReferencePane = false"
-                  >
-                    <X class="h-3 w-3" />
-                    收起
-                  </button>
-                </div>
-              </div>
-
-              <!-- Reference Mode: Chapter Images -->
-              <div
-                v-if="referenceMode === 'images'"
-                class="overflow-auto rounded-lg border border-slate-200 bg-white p-2.5"
-                :class="referenceHeightClass"
-              >
-                <div
-                  v-if="loadingChapterImages"
-                  class="flex h-full items-center justify-center text-xs text-slate-400"
-                >
-                  正在提取本章内嵌图片...
-                </div>
-                <div
-                  v-else-if="chapterImagesError"
-                  class="flex h-full items-center justify-center text-xs text-rose-600"
-                >
-                  提取原图失败：{{ chapterImagesError }}
-                </div>
-                <div
-                  v-else-if="currentChapterImages.length === 0"
-                  class="flex h-full flex-col items-center justify-center gap-1 text-xs text-slate-400"
-                >
-                  <span>未提取到独立内嵌图片</span>
-                  <button
-                    v-if="hasReferenceHtml"
-                    type="button"
-                    class="text-indigo-600 underline hover:text-indigo-700"
-                    @click="referenceMode = 'html'"
-                  >
-                    切换至图文视觉预览
-                  </button>
-                </div>
-                <div v-else class="flex h-full items-stretch gap-3 overflow-x-auto pb-1">
-                  <div
-                    v-for="img in currentChapterImages"
-                    :key="`${img.hash}-${img.index}`"
-                    class="group/refimg relative flex shrink-0 cursor-zoom-in flex-col overflow-hidden rounded-lg border border-slate-200 bg-slate-50/70 transition-all hover:border-indigo-400 hover:shadow-xs"
-                    title="点击放大查看细节"
-                    @click="zoomedReferenceImage = img"
-                  >
-                    <div class="flex min-h-0 flex-1 items-center justify-center bg-white p-1.5">
-                      <img
-                        :src="img.dataUrl"
-                        :alt="`图片 #${img.index + 1}`"
-                        class="max-h-full max-w-[360px] object-contain"
-                      />
-                    </div>
-                    <div class="flex items-center justify-between gap-2 border-t border-slate-100 bg-slate-50 px-2 py-1 text-[10px] text-slate-500">
-                      <span>图 #{{ img.index + 1 }}</span>
-                      <span v-if="img.width && img.height" class="font-mono">{{ img.width }}×{{ img.height }}</span>
-                      <span class="inline-flex items-center gap-0.5 text-indigo-600 opacity-75 group-hover/refimg:opacity-100">
-                        <Maximize2 class="h-2.5 w-2.5" />
-                        放大
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <!-- Reference Mode: HTML Visual Preview -->
-              <div
-                v-else
-                class="overflow-hidden rounded-lg border border-slate-200 bg-white"
-                :class="referenceHeightClass"
-              >
-                <iframe
-                  v-if="fragment.previewHtml"
-                  sandbox=""
-                  :srcdoc="safeHtmlSrcDoc"
-                  class="h-full w-full bg-white"
-                  title="标变量对照图文预览"
-                />
-                <div
-                  v-else
-                  class="flex h-full items-center justify-center text-xs text-slate-400"
-                >
-                  该章节未包含 HTML 预览缓存
-                </div>
-              </div>
-            </div>
-          </div>
+            :has-reference-images="hasReferenceImages"
+            :has-reference-html="hasReferenceHtml"
+            :reference-mode="referenceMode"
+            :reference-height="referenceHeight"
+            :has-loaded-current-images="hasLoadedCurrentImages"
+            :current-chapter-images="currentChapterImages"
+            :loading-chapter-images="loadingChapterImages"
+            :chapter-images-error="chapterImagesError"
+            :has-preview-html="Boolean(fragment.previewHtml)"
+            :safe-html-src-doc="safeHtmlSrcDoc"
+            :reset-key="node?.id"
+            @update:reference-mode="referenceMode = $event"
+            @update:reference-height="referenceHeight = $event"
+            @close="showReferencePane = false"
+          />
 
           <!-- Scrollable Binding Canvas -->
           <div class="flex-1 overflow-y-auto p-4">
@@ -2067,59 +1532,14 @@ defineExpose({ scrollToSegment, clearImageCaches });
         </template>
 
         <!-- Tab 2: Sandboxed Offline HTML Visual Preview -->
-        <div v-else-if="activeTab === 'html'" class="mx-auto flex h-full max-w-5xl flex-col gap-3">
-          <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-100 bg-blue-50/70 px-3.5 py-2 text-xs text-blue-800">
-            <div class="min-w-0 flex-1">
-              <span class="font-medium">离线版面预览</span>
-              <span class="mx-1.5 text-blue-300">|</span>
-              <span>{{ pageLayoutSummary }}</span>
-              <span class="ml-1.5 text-[11px] text-blue-700/80">
-                {{ nodeLayoutColumns === 2 ? '（近似流式两栏预览，最终分页断点以 WPS/Word 导出为准）' : '（当前章节预设单栏）' }}
-              </span>
-            </div>
-            <div class="inline-flex shrink-0 items-center gap-1 rounded-md bg-white/90 p-0.5 ring-1 ring-blue-200/80">
-              <span class="px-1.5 text-[11px] font-medium text-slate-500">本章 Word 分栏</span>
-              <button
-                type="button"
-                class="rounded px-2 py-0.5 text-[11px] font-medium transition-colors"
-                :class="
-                  nodeLayoutColumns === 1
-                    ? 'bg-blue-600 text-white shadow-2xs'
-                    : 'text-slate-600 hover:bg-slate-100'
-                "
-                @click="setNodeLayoutColumns(1)"
-              >
-                单栏
-              </button>
-              <button
-                type="button"
-                class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition-colors"
-                :class="
-                  nodeLayoutColumns === 2
-                    ? 'bg-indigo-600 text-white shadow-2xs'
-                    : 'text-slate-600 hover:bg-slate-100'
-                "
-                @click="setNodeLayoutColumns(2)"
-              >
-                <Columns2 class="h-3 w-3" />
-                两栏
-              </button>
-            </div>
-          </div>
-          <div
-            v-if="!fragment.previewHtml"
-            class="flex flex-1 items-center justify-center rounded-xl border border-slate-200 bg-white p-10 text-xs text-slate-400"
-          >
-            此次从 WPS 复制的内容未包含 HTML 预览缓存（不影响原生 RTF 储存与高保真复制，可切至「本章图片」查看内嵌图片）。
-          </div>
-          <iframe
-            v-else
-            sandbox=""
-            :srcdoc="safeHtmlSrcDoc"
-            class="min-h-[520px] flex-1 w-full rounded-xl border border-slate-200 bg-white shadow-xs"
-            title="离线图文视觉预览"
-          />
-        </div>
+        <FragmentVisualPreviewPane
+          v-else-if="activeTab === 'html'"
+          :page-layout-summary="pageLayoutSummary"
+          :node-layout-columns="nodeLayoutColumns"
+          :has-preview-html="Boolean(fragment.previewHtml)"
+          :safe-html-src-doc="safeHtmlSrcDoc"
+          @update-columns="setNodeLayoutColumns"
+        />
 
         <!-- Tab 3: Chapter Pictures Gallery (Way B) -->
         <div v-else class="mx-auto max-w-5xl">
@@ -2133,266 +1553,13 @@ defineExpose({ scrollToSegment, clearImageCaches });
       </div>
     </template>
 
-    <!-- Reference Image Zoom Lightbox -->
-    <div
-      v-if="zoomedReferenceImage"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-6"
-      @click.self="zoomedReferenceImage = null"
-    >
-      <div class="relative flex max-h-[90vh] max-w-[92vw] flex-col overflow-hidden rounded-xl bg-white shadow-2xl">
-        <div class="flex items-center justify-between gap-4 border-b border-slate-200 bg-slate-50 px-4 py-2.5 text-xs">
-          <span class="font-semibold text-slate-800">
-            图 #{{ zoomedReferenceImage.index + 1 }}
-            <span v-if="zoomedReferenceImage.width && zoomedReferenceImage.height" class="ml-1 font-mono font-normal text-slate-500">
-              ({{ zoomedReferenceImage.width }}×{{ zoomedReferenceImage.height }})
-            </span>
-          </span>
-          <button
-            type="button"
-            class="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-slate-600 hover:bg-slate-100"
-            @click="zoomedReferenceImage = null"
-          >
-            <X class="h-3.5 w-3.5" />
-            关闭 (Esc)
-          </button>
-        </div>
-        <div class="overflow-auto bg-slate-100 p-4">
-          <img
-            :src="zoomedReferenceImage.dataUrl"
-            :alt="`图片 #${zoomedReferenceImage.index + 1}`"
-            class="mx-auto max-h-[78vh] max-w-full rounded bg-white object-contain shadow-xs"
-          />
-        </div>
-      </div>
-    </div>
-
     <!-- Bind Variable Modal (triggered on mouse highlight or whole-cell quick bind) -->
-    <div
-      v-if="bindModalOpen"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
-      @click.self="bindModalOpen = false"
-    >
-      <div class="w-full max-w-md rounded-xl bg-white p-5 shadow-xl ring-1 ring-slate-200">
-        <div class="mb-3 flex items-center justify-between">
-          <h3 class="text-base font-semibold text-slate-900">将选中内容设为变量</h3>
-          <button type="button" class="text-slate-400 hover:text-slate-600" @click="bindModalOpen = false">
-            <X class="h-4 w-4" />
-          </button>
-        </div>
-
-        <div class="mb-4 rounded-lg bg-slate-50 p-3 text-xs ring-1 ring-slate-200/80">
-          <div class="flex flex-wrap items-center justify-between gap-1.5 text-slate-500">
-            <span>来源位置：{{ selInfo.segmentLabel }}</span>
-            <span
-              v-if="selInfo.inferredHeader"
-              class="rounded bg-teal-50 px-1.5 py-0.5 text-[10px] font-medium text-teal-700 ring-1 ring-teal-200/70"
-            >
-              表头识别：{{ selInfo.inferredHeader }}
-            </span>
-          </div>
-          <div class="mt-1 font-mono text-sm font-semibold text-blue-700 break-all">
-            "{{ selInfo.sourceText }}"
-          </div>
-        </div>
-
-        <form class="space-y-3.5 text-xs" @submit.prevent="submitBind">
-          <!-- Mode -->
-          <div>
-            <label class="mb-1.5 block font-medium text-slate-700">替换模式</label>
-            <div class="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                class="rounded-lg border p-2 text-left transition-colors"
-                :class="
-                  bindForm.mode === 'exact_occurrence'
-                    ? 'border-blue-500 bg-blue-50 text-blue-900'
-                    : 'border-slate-200 text-slate-600 hover:bg-slate-50'
-                "
-                @click="bindForm.mode = 'exact_occurrence'"
-              >
-                <div class="font-semibold">单处精准锚点</div>
-                <div class="mt-0.5 text-[10px] opacity-80">仅替换这一处，绝不误伤其他数字</div>
-              </button>
-              <button
-                type="button"
-                class="rounded-lg border p-2 text-left transition-colors"
-                :class="
-                  bindForm.mode === 'global_text'
-                    ? 'border-teal-500 bg-teal-50 text-teal-900'
-                    : 'border-slate-200 text-slate-600 hover:bg-slate-50'
-                "
-                @click="bindForm.mode = 'global_text'"
-              >
-                <div class="font-semibold">全文内同名替换</div>
-                <div class="mt-0.5 text-[10px] opacity-80">全库所有未解耦片段同步生效，支持单章解耦</div>
-              </button>
-            </div>
-          </div>
-
-          <!-- Scope (only for global_text) -->
-          <div v-if="bindForm.mode === 'global_text'">
-            <label class="mb-1 block font-medium text-slate-700">替换范围</label>
-            <select
-              v-model="bindForm.scope"
-              class="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
-            >
-              <option value="all">全部（正文 + 表格 + 组合图标注）</option>
-              <option value="body_only">仅正文与表格（不碰组合图标注）</option>
-              <option value="shape_only">仅组合图标注框</option>
-            </select>
-          </div>
-
-          <!-- Variable selection or creation -->
-          <div>
-            <div class="mb-1.5 flex items-center gap-3">
-              <label class="inline-flex cursor-pointer items-center gap-1.5 font-medium text-slate-700">
-                <input v-model="bindForm.createNew" type="radio" :value="true" />
-                新建变量
-              </label>
-              <label
-                v-if="variables.length > 0"
-                class="inline-flex cursor-pointer items-center gap-1.5 font-medium text-slate-700"
-              >
-                <input v-model="bindForm.createNew" type="radio" :value="false" />
-                绑定已有变量 ({{ variables.length }})
-              </label>
-            </div>
-
-            <!-- Searchable Existing Variable Picker -->
-            <div v-if="!bindForm.createNew" class="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5">
-              <div class="relative">
-                <Search class="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-                <input
-                  ref="existingVarSearchInputEl"
-                  v-model="existingVarSearch"
-                  type="text"
-                  placeholder="搜索变量名、Key、分组或默认值..."
-                  class="w-full rounded border border-slate-300 bg-white py-1.5 pr-7 pl-8 text-xs focus:border-blue-500 focus:outline-none"
-                />
-                <button
-                  v-if="existingVarSearch"
-                  type="button"
-                  class="absolute top-1/2 right-2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
-                  @click="existingVarSearch = ''"
-                >
-                  <X class="h-3 w-3" />
-                </button>
-              </div>
-              <div class="max-h-44 space-y-1 overflow-y-auto pr-0.5">
-                <div
-                  v-if="filteredVariables.length === 0"
-                  class="py-4 text-center text-[11px] text-slate-400"
-                >
-                  未找到匹配的变量
-                </div>
-                <button
-                  v-for="v in filteredVariables"
-                  :key="v.id"
-                  type="button"
-                  class="flex w-full items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left transition-colors"
-                  :class="
-                    bindForm.existingVariableId === v.id
-                      ? 'border-blue-500 bg-blue-50 text-blue-950'
-                      : 'border-slate-200/80 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
-                  "
-                  @click="bindForm.existingVariableId = v.id"
-                  @dblclick="
-                    bindForm.existingVariableId = v.id;
-                    submitBind();
-                  "
-                >
-                  <div class="min-w-0 flex-1">
-                    <div class="flex items-center gap-1.5">
-                      <span class="shrink-0 rounded bg-slate-100 px-1 py-0.2 text-[10px] text-slate-500">
-                        {{ v.category }}
-                      </span>
-                      <span class="truncate font-medium">{{ v.label }}</span>
-                    </div>
-                    <div class="mt-0.5 flex items-center gap-2 text-[10px] text-slate-400">
-                      <span class="font-mono">{{ v.key }}</span>
-                      <span class="truncate">默认: {{ v.defaultValue || '（空）' }}</span>
-                    </div>
-                  </div>
-                  <Check
-                    v-if="bindForm.existingVariableId === v.id"
-                    class="h-3.5 w-3.5 shrink-0 text-blue-600"
-                  />
-                </button>
-              </div>
-            </div>
-
-            <div v-else class="grid grid-cols-2 gap-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3">
-              <div>
-                <label class="mb-1 block text-[11px] text-slate-600">变量显示名 *</label>
-                <input
-                  ref="newLabelInputEl"
-                  v-model="bindForm.newLabel"
-                  type="text"
-                  required
-                  placeholder="例如：额定电压"
-                  class="w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
-                />
-              </div>
-              <div>
-                <label class="mb-1 block text-[11px] text-slate-600">变量标识 Key *</label>
-                <input
-                  v-model="bindForm.newKey"
-                  type="text"
-                  required
-                  placeholder="例如：rated_voltage"
-                  class="w-full rounded border border-slate-300 bg-white px-2 py-1.5 font-mono text-xs focus:border-blue-500 focus:outline-none"
-                />
-              </div>
-              <div>
-                <label class="mb-1 block text-[11px] text-slate-600">默认值</label>
-                <input
-                  v-model="bindForm.newDefault"
-                  type="text"
-                  class="w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
-                />
-              </div>
-              <div>
-                <label class="mb-1 block text-[11px] text-slate-600">分组</label>
-                <input
-                  v-model="bindForm.newCategory"
-                  type="text"
-                  placeholder="机型参数 / 图片标注"
-                  class="w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
-                />
-              </div>
-              <div class="col-span-2">
-                <label class="mb-1 block text-[11px] text-slate-600">备注说明（可选）</label>
-                <input
-                  v-model="bindForm.newDescription"
-                  type="text"
-                  placeholder="如：动力输出轴最大功率 kW(HP)、或标注位置说明"
-                  class="w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
-                />
-              </div>
-            </div>
-          </div>
-
-          <div class="flex items-center justify-between gap-2 pt-2">
-            <span class="text-[10px] text-slate-400">快捷键：Enter 确认 · Esc 取消</span>
-            <div class="flex items-center gap-2">
-              <button
-                type="button"
-                class="rounded-md border border-slate-200 px-3.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50"
-                @click="bindModalOpen = false"
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                class="inline-flex items-center gap-1 rounded-md bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
-              >
-                <Check class="h-3.5 w-3.5" />
-                确认绑定
-              </button>
-            </div>
-          </div>
-        </form>
-      </div>
-    </div>
+    <FragmentBindingModal
+      :open="bindModalOpen"
+      :selection="bindSelection"
+      :variables="variables"
+      @close="bindModalOpen = false"
+      @submit="handleBindModalSubmit"
+    />
   </main>
 </template>

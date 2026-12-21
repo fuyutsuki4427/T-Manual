@@ -1,10 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import {
-  Check,
   ChevronDown,
   ChevronRight,
-  Columns2,
   CornerDownRight,
   Eye,
   EyeOff,
@@ -13,12 +11,9 @@ import {
   GripVertical,
   ListChecks,
   ListTree,
-  Pencil,
-  Plus,
   Search,
   SlidersHorizontal,
   Tag,
-  Trash2,
   X,
 } from 'lucide-vue-next';
 import type {
@@ -31,8 +26,11 @@ import type {
   UpdateNodeInput,
 } from '../types/api';
 import { normalizeLayoutColumns } from '../utils/wordLayout';
-import { normalizeTags, parseTagInput, tagBadgeStyle } from '../utils/tags';
+import { normalizeTags, tagBadgeStyle } from '../utils/tags';
 import TreeNodeItem from './TreeNodeItem.vue';
+import ChapterNodeModal, { type ChapterNodeModalInitial } from './tree/ChapterNodeModal.vue';
+import ChapterQuickTagModal from './tree/ChapterQuickTagModal.vue';
+import GlobalTagManagerModal from './tree/GlobalTagManagerModal.vue';
 
 const props = defineProps<{
   nodes: NodeSummary[];
@@ -124,17 +122,7 @@ let suppressedClickUntil = 0;
 
 // Node editor modal state
 const modalOpen = ref(false);
-const modalMode = ref<'create' | 'edit'>('create');
-const modalForm = reactive({
-  id: 0,
-  parentId: null as number | null,
-  kind: 'normal' as NodeKind,
-  layoutColumns: 1 as LayoutColumns,
-  title: '',
-  conditionNote: '',
-  tags: [] as string[],
-  tagDraft: '',
-});
+const modalInitial = ref<ChapterNodeModalInitial | null>(null);
 
 // Floating "Create next-level chapter" choice menu
 const addMenu = reactive({
@@ -149,13 +137,9 @@ const addMenuRef = ref<HTMLElement | null>(null);
 // Quick chapter tag editor modal state
 const tagEditorOpen = ref(false);
 const tagEditorNodeId = ref<number | null>(null);
-const tagEditorTags = ref<string[]>([]);
-const tagEditorDraft = ref('');
 
 // Global custom tag manager modal state
 const tagManagerOpen = ref(false);
-const renamingTag = ref<string | null>(null);
-const renameTagDraft = ref('');
 
 watch(
   [modalOpen, tagEditorOpen, tagManagerOpen],
@@ -193,10 +177,6 @@ watch(allTagStats, (stats) => {
   const valid = new Set(stats.map((s) => s.name));
   for (const tag of Array.from(selectedTags)) {
     if (!valid.has(tag)) selectedTags.delete(tag);
-  }
-  if (renamingTag.value && !valid.has(renamingTag.value)) {
-    renamingTag.value = null;
-    renameTagDraft.value = '';
   }
 });
 
@@ -698,76 +678,64 @@ function resetAllFilters() {
   selectedTags.clear();
 }
 
-function addModalTagDraft() {
-  const added = parseTagInput(modalForm.tagDraft);
-  if (added.length > 0) {
-    modalForm.tags = normalizeTags([...modalForm.tags, ...added]);
-  }
-  modalForm.tagDraft = '';
-}
-
-function toggleModalTag(tag: string) {
-  if (modalForm.tags.includes(tag)) {
-    modalForm.tags = modalForm.tags.filter((t) => t !== tag);
-  } else {
-    modalForm.tags = normalizeTags([...modalForm.tags, tag]);
-  }
-}
-
 function openCreateModal(parentId: number | null, kind: NodeKind = 'normal') {
   closeAddMenu();
-  modalMode.value = 'create';
-  modalForm.id = 0;
-  modalForm.parentId = parentId;
-  modalForm.kind = parentId === null ? 'normal' : kind;
-  modalForm.layoutColumns = 1;
-  modalForm.title = '';
-  modalForm.conditionNote = '';
-  modalForm.tags = [];
-  modalForm.tagDraft = '';
+  modalInitial.value = {
+    mode: 'create',
+    id: 0,
+    parentId,
+    kind: parentId === null ? 'normal' : kind,
+    layoutColumns: 1,
+    title: '',
+    conditionNote: '',
+    tags: [],
+  };
   modalOpen.value = true;
 }
 
 function openEditModal(node: TreeNode) {
   closeAddMenu();
-  modalMode.value = 'edit';
-  modalForm.id = node.id;
-  modalForm.parentId = node.parentId;
-  modalForm.kind = node.parentId === null ? 'normal' : node.kind;
-  modalForm.layoutColumns = normalizeLayoutColumns(node.layoutColumns);
-  modalForm.title = node.title;
-  modalForm.conditionNote = node.conditionNote;
-  modalForm.tags = normalizeTags(node.tags);
-  modalForm.tagDraft = '';
+  modalInitial.value = {
+    mode: 'edit',
+    id: node.id,
+    parentId: node.parentId,
+    kind: node.parentId === null ? 'normal' : node.kind,
+    layoutColumns: normalizeLayoutColumns(node.layoutColumns),
+    title: node.title,
+    conditionNote: node.conditionNote,
+    tags: normalizeTags(node.tags),
+  };
   modalOpen.value = true;
 }
 
-function submitModal() {
-  const title = modalForm.title.trim();
-  if (!title) return;
-  addModalTagDraft();
-  const tags = normalizeTags(modalForm.tags);
-  const kind: NodeKind = modalForm.parentId === null ? 'normal' : modalForm.kind;
-  const layoutColumns: LayoutColumns = normalizeLayoutColumns(modalForm.layoutColumns);
-
-  if (modalMode.value === 'create') {
-    if (modalForm.parentId !== null) expandedIds.add(modalForm.parentId);
+function handleNodeModalSubmit(payload: {
+  mode: 'create' | 'edit';
+  id: number;
+  parentId: number | null;
+  kind: NodeKind;
+  layoutColumns: LayoutColumns;
+  title: string;
+  conditionNote: string;
+  tags: string[];
+}) {
+  if (payload.mode === 'create') {
+    if (payload.parentId !== null) expandedIds.add(payload.parentId);
     emit('create-node', {
-      parentId: modalForm.parentId,
-      kind,
-      layoutColumns,
-      title,
-      conditionNote: modalForm.conditionNote.trim(),
-      tags,
+      parentId: payload.parentId,
+      kind: payload.kind,
+      layoutColumns: payload.layoutColumns,
+      title: payload.title,
+      conditionNote: payload.conditionNote,
+      tags: payload.tags,
     });
   } else {
     emit('update-node', {
-      id: modalForm.id,
-      kind,
-      layoutColumns,
-      title,
-      conditionNote: modalForm.conditionNote.trim(),
-      tags,
+      id: payload.id,
+      kind: payload.kind,
+      layoutColumns: payload.layoutColumns,
+      title: payload.title,
+      conditionNote: payload.conditionNote,
+      tags: payload.tags,
     });
   }
   modalOpen.value = false;
@@ -778,64 +746,24 @@ function openTagEditor(target: TreeNode | number) {
   const node = nodeById.value.get(id);
   if (!node) return;
   tagEditorNodeId.value = node.id;
-  tagEditorTags.value = normalizeTags(node.tags);
-  tagEditorDraft.value = '';
   tagEditorOpen.value = true;
 }
 
-function addTagEditorDraft() {
-  const added = parseTagInput(tagEditorDraft.value);
-  if (added.length > 0) {
-    tagEditorTags.value = normalizeTags([...tagEditorTags.value, ...added]);
-  }
-  tagEditorDraft.value = '';
-}
-
-function toggleTagInEditor(tag: string) {
-  if (tagEditorTags.value.includes(tag)) {
-    tagEditorTags.value = tagEditorTags.value.filter((t) => t !== tag);
-  } else {
-    tagEditorTags.value = normalizeTags([...tagEditorTags.value, tag]);
-  }
-}
-
-function submitTagEditor() {
-  if (tagEditorNodeId.value === null) return;
-  addTagEditorDraft();
-  emit('update-node', {
-    id: tagEditorNodeId.value,
-    tags: normalizeTags(tagEditorTags.value),
-  });
+function handleQuickTagSave(payload: { id: number; tags: string[] }) {
+  emit('update-node', payload);
   tagEditorOpen.value = false;
 }
 
 function openTagManager() {
-  renamingTag.value = null;
-  renameTagDraft.value = '';
   tagManagerOpen.value = true;
 }
 
-function startRenameTag(tag: string) {
-  renamingTag.value = tag;
-  renameTagDraft.value = tag;
-}
-
-function confirmRenameTag() {
-  const oldTag = renamingTag.value;
-  const newTag = renameTagDraft.value.trim();
-  if (!oldTag || !newTag) return;
-  if (oldTag === newTag) {
-    renamingTag.value = null;
-    renameTagDraft.value = '';
-    return;
-  }
+function handleGlobalRenameTag(oldTag: string, newTag: string) {
   if (selectedTags.has(oldTag)) {
     selectedTags.delete(oldTag);
     selectedTags.add(newTag);
   }
   emit('rename-tag', oldTag, newTag);
-  renamingTag.value = null;
-  renameTagDraft.value = '';
 }
 
 function handleDuplicate(node: TreeNode) {
@@ -1227,436 +1155,30 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
     </Teleport>
 
     <!-- Create / Edit Node Modal -->
-    <div
-      v-if="modalOpen"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
-      @click.self="modalOpen = false"
-    >
-      <div class="w-full max-w-md rounded-xl bg-white p-5 shadow-xl ring-1 ring-slate-200">
-        <div class="mb-4 flex items-center justify-between">
-          <h3 class="text-base font-semibold text-slate-900">
-            {{
-              modalMode === 'create'
-                ? modalForm.parentId === null
-                  ? '新建根章节'
-                  : modalForm.kind === 'parallel'
-                    ? '新建并行子章节'
-                    : '新建子章节'
-                : '编辑章节信息'
-            }}
-          </h3>
-          <button type="button" class="text-slate-400 hover:text-slate-600" @click="modalOpen = false">
-            <X class="h-4 w-4" />
-          </button>
-        </div>
-
-        <form class="space-y-3.5" @submit.prevent="submitModal">
-          <div v-if="modalForm.parentId !== null">
-            <label class="mb-1.5 block text-xs font-medium text-slate-700">章节类型</label>
-            <div class="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                class="flex items-start gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors"
-                :class="
-                  modalForm.kind === 'normal'
-                    ? 'border-blue-500 bg-blue-50/70 ring-1 ring-blue-200'
-                    : 'border-slate-200 bg-white hover:bg-slate-50'
-                "
-                @click="modalForm.kind = 'normal'"
-              >
-                <CornerDownRight
-                  class="mt-0.5 h-3.5 w-3.5 shrink-0"
-                  :class="modalForm.kind === 'normal' ? 'text-blue-600' : 'text-slate-400'"
-                />
-                <div class="min-w-0">
-                  <div class="text-xs font-semibold text-slate-900">常规子章节</div>
-                  <div class="text-[10px] text-slate-500">常规下级目录</div>
-                </div>
-              </button>
-              <button
-                type="button"
-                class="flex items-start gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors"
-                :class="
-                  modalForm.kind === 'parallel'
-                    ? 'border-violet-500 bg-violet-50/80 ring-1 ring-violet-200'
-                    : 'border-slate-200 bg-white hover:bg-slate-50'
-                "
-                @click="modalForm.kind = 'parallel'"
-              >
-                <GitBranch
-                  class="mt-0.5 h-3.5 w-3.5 shrink-0"
-                  :class="modalForm.kind === 'parallel' ? 'text-violet-600' : 'text-slate-400'"
-                />
-                <div class="min-w-0">
-                  <div class="text-xs font-semibold text-violet-950">并行子章节</div>
-                  <div class="text-[10px] text-slate-500">同级备选版本</div>
-                </div>
-              </button>
-            </div>
-          </div>
-
-          <div>
-            <label class="mb-1 block text-xs font-medium text-slate-700">章节标题 *</label>
-            <input
-              v-model="modalForm.title"
-              type="text"
-              required
-              autofocus
-              :placeholder="
-                modalForm.kind === 'parallel'
-                  ? '例如：规格参数（水冷高配版 380V）'
-                  : '例如：1.2 电气参数表（水冷高配版）'
-              "
-              class="w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
-            />
-          </div>
-
-          <div>
-            <label class="mb-1.5 block text-xs font-medium text-slate-700">Word 导出分栏</label>
-            <div class="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                class="flex items-start gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors"
-                :class="
-                  modalForm.layoutColumns === 1
-                    ? 'border-blue-500 bg-blue-50/70 ring-1 ring-blue-200'
-                    : 'border-slate-200 bg-white hover:bg-slate-50'
-                "
-                @click="modalForm.layoutColumns = 1"
-              >
-                <div class="min-w-0">
-                  <div class="text-xs font-semibold text-slate-900">单栏（默认）</div>
-                  <div class="text-[10px] text-slate-500">通栏常规排版</div>
-                </div>
-              </button>
-              <button
-                type="button"
-                class="flex items-start gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors"
-                :class="
-                  modalForm.layoutColumns === 2
-                    ? 'border-indigo-500 bg-indigo-50/80 ring-1 ring-indigo-200'
-                    : 'border-slate-200 bg-white hover:bg-slate-50'
-                "
-                @click="modalForm.layoutColumns = 2"
-              >
-                <Columns2
-                  class="mt-0.5 h-3.5 w-3.5 shrink-0"
-                  :class="modalForm.layoutColumns === 2 ? 'text-indigo-600' : 'text-slate-400'"
-                />
-                <div class="min-w-0">
-                  <div class="text-xs font-semibold text-indigo-950">两栏</div>
-                  <div class="text-[10px] text-slate-500">导出自动分节并设等宽两栏</div>
-                </div>
-              </button>
-            </div>
-          </div>
-
-          <div>
-            <label class="mb-1 block text-xs font-medium text-slate-700">适用机型 / 条件备注</label>
-            <input
-              v-model="modalForm.conditionNote"
-              type="text"
-              placeholder="例如：仅适用于 380V 出口机型"
-              class="w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
-            />
-          </div>
-
-          <div>
-            <label class="mb-1 block text-xs font-medium text-slate-700">自定义标签</label>
-            <div v-if="modalForm.tags.length > 0" class="mb-2 flex flex-wrap gap-1.5">
-              <span
-                v-for="tag in modalForm.tags"
-                :key="tag"
-                class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium ring-1"
-                :class="tagBadgeStyle(tag, false)"
-              >
-                <span>{{ tag }}</span>
-                <button
-                  type="button"
-                  class="rounded-full p-0.5 opacity-70 hover:opacity-100"
-                  :title="`移除标签「${tag}」`"
-                  @click="toggleModalTag(tag)"
-                >
-                  <X class="h-3 w-3" />
-                </button>
-              </span>
-            </div>
-            <div class="flex items-center gap-1.5">
-              <input
-                v-model="modalForm.tagDraft"
-                type="text"
-                placeholder="输入自定义标签后回车或点添加（支持逗号分隔）"
-                class="min-w-0 flex-1 rounded-md border border-slate-300 px-3 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
-                @keydown.enter.prevent="addModalTagDraft"
-              />
-              <button
-                type="button"
-                class="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                @click="addModalTagDraft"
-              >
-                <Plus class="h-3.5 w-3.5" />
-                添加
-              </button>
-            </div>
-            <div v-if="allTagStats.length > 0" class="mt-2">
-              <div class="mb-1 text-[11px] text-slate-400">已有标签（点击快速添加/取消）：</div>
-              <div class="flex max-h-20 flex-wrap gap-1 overflow-y-auto">
-                <button
-                  v-for="item in allTagStats"
-                  :key="item.name"
-                  type="button"
-                  class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium ring-1 transition-colors"
-                  :class="tagBadgeStyle(item.name, modalForm.tags.includes(item.name))"
-                  @click="toggleModalTag(item.name)"
-                >
-                  <span>{{ item.name }}</span>
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div class="flex justify-end gap-2 pt-2">
-            <button
-              type="button"
-              class="rounded-md border border-slate-200 px-3.5 py-1.5 text-sm text-slate-600 hover:bg-slate-50"
-              @click="modalOpen = false"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              class="rounded-md bg-blue-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-blue-700"
-            >
-              {{ modalMode === 'create' ? '创建' : '保存' }}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+    <ChapterNodeModal
+      :open="modalOpen"
+      :initial="modalInitial"
+      :all-tag-stats="allTagStats"
+      @close="modalOpen = false"
+      @submit="handleNodeModalSubmit"
+    />
 
     <!-- Quick Chapter Tag Editor Modal -->
-    <div
-      v-if="tagEditorOpen && tagEditorNode"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
-      @click.self="tagEditorOpen = false"
-    >
-      <div class="w-full max-w-md rounded-xl bg-white p-5 shadow-xl ring-1 ring-slate-200">
-        <div class="mb-3 flex items-start justify-between gap-2">
-          <div class="min-w-0">
-            <div class="flex items-center gap-1.5">
-              <Tag class="h-4 w-4 shrink-0 text-blue-600" />
-              <h3 class="truncate text-base font-semibold text-slate-900">管理章节标签</h3>
-              <span
-                class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
-                :class="
-                  tagEditorNode.kind === 'parallel'
-                    ? 'bg-violet-100 text-violet-700'
-                    : 'bg-slate-100 text-slate-600'
-                "
-              >
-                {{
-                  tagEditorNode.parentId === null
-                    ? '大章节'
-                    : tagEditorNode.kind === 'parallel'
-                      ? '并行子章节'
-                      : '子章节'
-                }}
-              </span>
-            </div>
-            <p class="mt-0.5 truncate text-xs text-slate-500">{{ tagEditorNode.title }}</p>
-          </div>
-          <button type="button" class="text-slate-400 hover:text-slate-600" @click="tagEditorOpen = false">
-            <X class="h-4 w-4" />
-          </button>
-        </div>
-
-        <form class="space-y-3.5" @submit.prevent="submitTagEditor">
-          <div>
-            <div class="mb-1.5 text-xs font-medium text-slate-700">当前标签</div>
-            <div v-if="tagEditorTags.length > 0" class="flex flex-wrap gap-1.5">
-              <span
-                v-for="tag in tagEditorTags"
-                :key="tag"
-                class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium ring-1"
-                :class="tagBadgeStyle(tag, false)"
-              >
-                <span>{{ tag }}</span>
-                <button
-                  type="button"
-                  class="rounded-full p-0.5 opacity-70 hover:opacity-100"
-                  :title="`移除标签「${tag}」`"
-                  @click="toggleTagInEditor(tag)"
-                >
-                  <X class="h-3 w-3" />
-                </button>
-              </span>
-            </div>
-            <div
-              v-else
-              class="rounded-md border border-dashed border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-400"
-            >
-              暂未添加标签，可在下方输入自定义标签或点选已有标签。
-            </div>
-          </div>
-
-          <div>
-            <label class="mb-1 block text-xs font-medium text-slate-700">新增自定义标签</label>
-            <div class="flex items-center gap-1.5">
-              <input
-                v-model="tagEditorDraft"
-                type="text"
-                autofocus
-                placeholder="输入新标签名，按回车添加（支持逗号分隔多个）"
-                class="min-w-0 flex-1 rounded-md border border-slate-300 px-3 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
-                @keydown.enter.prevent="addTagEditorDraft"
-              />
-              <button
-                type="button"
-                class="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                @click="addTagEditorDraft"
-              >
-                <Plus class="h-3.5 w-3.5" />
-                添加
-              </button>
-            </div>
-          </div>
-
-          <div v-if="allTagStats.length > 0">
-            <div class="mb-1.5 text-xs font-medium text-slate-700">已有标签（点击快速切换）</div>
-            <div class="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-slate-100 bg-slate-50/70 p-2">
-              <button
-                v-for="item in allTagStats"
-                :key="item.name"
-                type="button"
-                class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium ring-1 transition-colors"
-                :class="tagBadgeStyle(item.name, tagEditorTags.includes(item.name))"
-                @click="toggleTagInEditor(item.name)"
-              >
-                <Check v-if="tagEditorTags.includes(item.name)" class="h-3 w-3" />
-                <span>{{ item.name }}</span>
-                <span class="text-[10px] opacity-75">{{ item.count }}</span>
-              </button>
-            </div>
-          </div>
-
-          <div class="flex justify-end gap-2 pt-1">
-            <button
-              type="button"
-              class="rounded-md border border-slate-200 px-3.5 py-1.5 text-sm text-slate-600 hover:bg-slate-50"
-              @click="tagEditorOpen = false"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              class="rounded-md bg-blue-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-blue-700"
-            >
-              保存标签
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+    <ChapterQuickTagModal
+      :open="tagEditorOpen"
+      :node="tagEditorNode"
+      :all-tag-stats="allTagStats"
+      @close="tagEditorOpen = false"
+      @save="handleQuickTagSave"
+    />
 
     <!-- Global Custom Tag Manager Modal -->
-    <div
-      v-if="tagManagerOpen"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
-      @click.self="tagManagerOpen = false"
-    >
-      <div class="w-full max-w-md rounded-xl bg-white p-5 shadow-xl ring-1 ring-slate-200">
-        <div class="mb-3 flex items-center justify-between">
-          <div class="flex items-center gap-1.5">
-            <Tag class="h-4 w-4 text-blue-600" />
-            <h3 class="text-base font-semibold text-slate-900">管理全部自定义标签</h3>
-          </div>
-          <button type="button" class="text-slate-400 hover:text-slate-600" @click="tagManagerOpen = false">
-            <X class="h-4 w-4" />
-          </button>
-        </div>
-
-        <p class="mb-3 text-xs text-slate-500">
-          重命名或删除标签会同步更新所有使用该标签的大章节和子章节。
-        </p>
-
-        <div v-if="allTagStats.length === 0" class="py-8 text-center text-xs text-slate-400">
-          当前没有任何自定义标签。
-        </div>
-
-        <div v-else class="max-h-72 space-y-1.5 overflow-y-auto pr-0.5">
-          <div
-            v-for="item in allTagStats"
-            :key="item.name"
-            class="flex items-center justify-between gap-2 rounded-lg border border-slate-200 px-2.5 py-2"
-          >
-            <template v-if="renamingTag === item.name">
-              <input
-                v-model="renameTagDraft"
-                type="text"
-                autofocus
-                class="min-w-0 flex-1 rounded border border-blue-400 px-2 py-1 text-xs focus:outline-none"
-                @keydown.enter.prevent="confirmRenameTag"
-                @keydown.esc.prevent="renamingTag = null"
-              />
-              <div class="flex shrink-0 items-center gap-1">
-                <button
-                  type="button"
-                  class="rounded bg-blue-600 px-2 py-1 text-xs font-medium text-white hover:bg-blue-700"
-                  @click="confirmRenameTag"
-                >
-                  保存
-                </button>
-                <button
-                  type="button"
-                  class="rounded border border-slate-200 px-2 py-1 text-xs text-slate-600 hover:bg-slate-50"
-                  @click="renamingTag = null"
-                >
-                  取消
-                </button>
-              </div>
-            </template>
-            <template v-else>
-              <div class="flex min-w-0 items-center gap-2">
-                <span
-                  class="truncate rounded px-2 py-0.5 text-xs font-medium ring-1"
-                  :class="tagBadgeStyle(item.name, false)"
-                >
-                  {{ item.name }}
-                </span>
-                <span class="shrink-0 text-[11px] text-slate-400">{{ item.count }} 个章节</span>
-              </div>
-              <div class="flex shrink-0 items-center gap-1">
-                <button
-                  type="button"
-                  class="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
-                  title="重命名此标签"
-                  @click="startRenameTag(item.name)"
-                >
-                  <Pencil class="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  class="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                  title="从所有章节移除此标签"
-                  @click="emit('delete-tag', item.name)"
-                >
-                  <Trash2 class="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </template>
-          </div>
-        </div>
-
-        <div class="mt-4 flex justify-end">
-          <button
-            type="button"
-            class="rounded-md border border-slate-200 px-3.5 py-1.5 text-sm text-slate-600 hover:bg-slate-50"
-            @click="tagManagerOpen = false"
-          >
-            关闭
-          </button>
-        </div>
-      </div>
-    </div>
+    <GlobalTagManagerModal
+      :open="tagManagerOpen"
+      :all-tag-stats="allTagStats"
+      @close="tagManagerOpen = false"
+      @rename-tag="handleGlobalRenameTag"
+      @delete-tag="emit('delete-tag', $event)"
+    />
   </aside>
 </template>
