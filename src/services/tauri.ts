@@ -18,6 +18,8 @@ import type {
   CreateBindingResult,
   CreateNodeFromGapNoteResult,
   CreateNodeInput,
+  CreatePlatformInput,
+  DeletePlatformInput,
   ExportPreassemblyFromMasterInput,
   FragmentDetail,
   FragmentImageDto,
@@ -28,6 +30,7 @@ import type {
   MoveNodeInput,
   NodeSummary,
   ParallelImageDto,
+  PlatformDto,
   PmPreassemblyDraft,
   PreassemblyExportResult,
   PreassemblyNodeTaskMutationResult,
@@ -38,12 +41,14 @@ import type {
   PresetDto,
   QuickOpenWordResult,
   RenderPreviewResult,
+  ReorderPlatformsInput,
   TocParseOptions,
   TocParseResult,
   UpdateBindingInput,
   UpdateBindingResult,
   UpdateCaptureItemInput,
   UpdateNodeInput,
+  UpdatePlatformInput,
   UpdatePreassemblyMetaInput,
   UpsertLanguageInput,
   UpsertPreassemblyNoteInput,
@@ -93,6 +98,17 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
       invoke<LanguageDto[]>('upsert_language', { target, input }),
     deleteLanguage: (code: string) =>
       invoke<LanguageDto[]>('delete_language', { target, code }),
+
+    // Platforms
+    listPlatforms: () => invoke<PlatformDto[]>('list_platforms', { target }),
+    createPlatform: (input: CreatePlatformInput) =>
+      invoke<PlatformDto>('create_platform', { target, input }),
+    updatePlatform: (input: UpdatePlatformInput) =>
+      invoke<PlatformDto>('update_platform', { target, input }),
+    reorderPlatforms: (input: ReorderPlatformsInput) =>
+      invoke<PlatformDto[]>('reorder_platforms', { target, input }),
+    deletePlatform: (input: DeletePlatformInput) =>
+      invoke<PlatformDto[]>('delete_platform', { target, input }),
 
     // Nodes
     listNodes: (lang?: string | null) =>

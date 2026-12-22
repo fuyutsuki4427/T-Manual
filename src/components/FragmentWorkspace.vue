@@ -33,6 +33,7 @@ import {
   trimmedScalarRange,
   type TableBlockStats,
 } from '../utils/tableLayout';
+import { getPlatformTheme } from '../utils/platforms';
 import { tagBadgeStyle } from '../utils/tags';
 import {
   buildWordColumnsCss,
@@ -54,6 +55,7 @@ import type {
   LayoutColumns,
   MatchHighlightDto,
   NodeSummary,
+  PlatformDto,
   RenderPreviewResult,
   RtfSegmentDto,
   TableCellDto,
@@ -74,6 +76,7 @@ const props = defineProps<{
   languages?: LanguageDto[];
   activeLang?: string;
   referenceFragment?: FragmentDetail | null;
+  platforms?: PlatformDto[];
 }>();
 
 const emit = defineEmits<{
@@ -123,6 +126,10 @@ const showLangRefPane = ref(false);
 const langRefMode = ref<'text' | 'html'>('text');
 
 const effectiveLang = computed(() => props.activeLang ?? 'zh');
+const nodePlatform = computed(() => {
+  if (!props.node || !props.platforms || props.platforms.length === 0) return null;
+  return props.platforms.find((p) => p.id === props.node!.platformId) ?? null;
+});
 const defaultLangObj = computed(
   () => props.languages?.find((l) => l.isDefault) ?? props.languages?.[0] ?? null,
 );
@@ -688,6 +695,15 @@ defineExpose({ scrollToSegment, clearImageCaches });
         <div class="flex flex-wrap items-start justify-between gap-2.5">
           <div class="min-w-[160px] flex-1">
             <div class="flex flex-wrap items-center gap-1.5">
+              <span
+                v-if="nodePlatform"
+                class="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold ring-1"
+                :class="getPlatformTheme(nodePlatform.color).softSurface"
+                :title="`所属平台文件夹：${nodePlatform.name}`"
+              >
+                <span class="h-1.5 w-1.5 rounded-full" :class="getPlatformTheme(nodePlatform.color).dot" />
+                {{ nodePlatform.code || nodePlatform.name }}
+              </span>
               <span
                 v-if="node.kind === 'parallel'"
                 class="inline-flex shrink-0 items-center gap-1 rounded-full bg-violet-100 px-2 py-0.5 text-[11px] font-medium text-violet-700 ring-1 ring-violet-200/80"

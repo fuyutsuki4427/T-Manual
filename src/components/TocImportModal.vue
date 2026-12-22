@@ -24,6 +24,7 @@ import type {
   BatchCreateNodesResult,
   NodeKind,
   NodeSummary,
+  PlatformDto,
   TocSkippedLineDto,
   WorkspaceTarget,
 } from '../types/api';
@@ -43,6 +44,8 @@ const props = defineProps<{
   target: WorkspaceTarget;
   existingNodes: NodeSummary[];
   selectedNodeId: number | null;
+  platforms?: PlatformDto[];
+  initialPlatformId?: number | null;
 }>();
 
 const emit = defineEmits<{
@@ -55,8 +58,41 @@ const rawText = ref('');
 const keepNumbering = ref(true);
 const cleanArtifacts = ref(true);
 const inferHierarchy = ref(true);
+const targetPlatformId = ref<number | null>(null);
 const targetParentId = ref<number | null>(null);
 const batchTagInput = ref('');
+
+const defaultPlatformId = computed(
+  () => props.platforms?.find((p) => p.isDefault)?.id ?? props.platforms?.[0]?.id ?? null,
+);
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (!isOpen) return;
+    const validInitial =
+      props.initialPlatformId != null &&
+      (props.platforms?.some((p) => p.id === props.initialPlatformId) ?? false)
+        ? props.initialPlatformId
+        : null;
+    const preferred =
+      validInitial ??
+      props.existingNodes.find((n) => n.id === props.selectedNodeId)?.platformId ??
+      defaultPlatformId.value;
+    targetPlatformId.value = preferred;
+    targetParentId.value = null;
+  },
+  { immediate: true },
+);
+
+watch(targetPlatformId, () => {
+  if (targetParentId.value !== null) {
+    const parent = props.existingNodes.find((n) => n.id === targetParentId.value);
+    if (!parent || (targetPlatformId.value !== null && parent.platformId !== targetPlatformId.value)) {
+      targetParentId.value = null;
+    }
+  }
+});
 
 const draftItems = ref<DraftTocItem[]>([]);
 const skipped = ref<TocSkippedLineDto[]>([]);
@@ -86,7 +122,11 @@ const maxDepth = computed(() =>
 
 const parentOptions = computed(() => {
   const byParent = new Map<number | null, NodeSummary[]>();
-  for (const node of props.existingNodes) {
+  const scopedNodes =
+    targetPlatformId.value !== null
+      ? props.existingNodes.filter((n) => n.platformId === targetPlatformId.value)
+      : props.existingNodes;
+  for (const node of scopedNodes) {
     const list = byParent.get(node.parentId) ?? [];
     list.push(node);
     byParent.set(node.parentId, list);
@@ -300,6 +340,7 @@ async function handleCommit() {
     const sharedTags = parseTagInput(batchTagInput.value);
     const result = await tocImportApi.batchCreateNodes(props.target, {
       parentId: targetParentId.value,
+      platformId: targetParentId.value === null ? targetPlatformId.value : undefined,
       items: items.map((item) => ({
         title: item.title.trim(),
         depth: item.depth,
@@ -659,13 +700,24 @@ onBeforeUnmount(() => {
 
         <!-- Footer -->
         <div class="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-5 py-3">
-          <div class="flex items-center gap-2 text-xs">
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <template v-if="(platforms?.length ?? 0) > 0">
+              <label class="shrink-0 font-medium text-slate-600">目标平台：</label>
+              <select
+                v-model="targetPlatformId"
+                class="max-w-[170px] rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 focus:border-blue-500 focus:outline-none"
+              >
+                <option v-for="p in platforms" :key="p.id" :value="p.id">
+                  {{ p.name }}{{ p.code ? ` (${p.code})` : '' }}
+                </option>
+              </select>
+            </template>
             <label class="shrink-0 font-medium text-slate-600">导入位置：</label>
             <select
               v-model="targetParentId"
               class="max-w-xs rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:outline-none"
             >
-              <option :value="null">根目录末尾（作为顶级章节）</option>
+              <option :value="null">平台根目录末尾（作为顶级章节）</option>
               <option v-for="opt in parentOptions" :key="opt.id" :value="opt.id">
                 {{ opt.label }}
               </option>

@@ -66,7 +66,7 @@ SELECT n.id, n.parent_id, n.sort_order, n.title, n.condition_note, n.tags_json,
        (SELECT count(*) FROM fragment_global_exclusions e JOIN fragment_global_matches m
           ON m.fragment_id = e.fragment_id AND m.binding_id = e.binding_id
         WHERE e.fragment_id = f.id AND m.match_count > 0),
-       n.layout_columns
+       n.layout_columns, n.platform_id
 FROM nodes n LEFT JOIN fragments f ON f.node_id = n.id AND f.lang = ?2";
 
 fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeSummary> {
@@ -90,6 +90,7 @@ fn node_row(row: &Row<'_>) -> rusqlite::Result<NodeSummary> {
         global_potential_count: row.get(17)?, decoupled_global_binding_count: row.get(18)?,
         stale_binding_count: row.get(8)?, plain_preview: row.get(9)?,
         created_at: row.get(10)?, updated_at: row.get(11)?, kind, layout_columns: row.get(19)?,
+        platform_id: row.get(20)?,
     })
 }
 
@@ -121,10 +122,11 @@ pub(crate) fn ensure_node(conn: &Connection, id: i64) -> Result<()> {
     require_row(conn.query_row("SELECT 1 FROM nodes WHERE id = ?1", [id], |_| Ok(())), "Node", id)
 }
 
-pub(super) fn siblings(conn: &Connection, parent: Option<i64>) -> rusqlite::Result<Vec<i64>> {
-    collect(conn, "SELECT id FROM nodes WHERE parent_id IS ?1 ORDER BY sort_order, id",
-        [parent], |row| row.get(0))
+pub(super) fn siblings_in_platform(conn: &Connection, parent: Option<i64>, platform_id: i64) -> rusqlite::Result<Vec<i64>> {
+    if let Some(parent) = parent { collect(conn, "SELECT id FROM nodes WHERE parent_id=?1 ORDER BY sort_order,id", [parent], |r|r.get(0)) }
+    else { collect(conn, "SELECT id FROM nodes WHERE parent_id IS NULL AND platform_id=?1 ORDER BY sort_order,id", [platform_id], |r|r.get(0)) }
 }
+fn default_platform_id(conn: &Connection) -> Result<i64> { Ok(conn.query_row("SELECT id FROM platforms WHERE is_default=1 LIMIT 1", [], |r|r.get(0))?) }
 
 pub(super) fn order_siblings(conn: &Connection, siblings: &[i64], timestamp: &str) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare(
@@ -174,8 +176,8 @@ fn change_node_tags(
 
 fn duplicate_one(conn: &Connection, source: i64, parent: Option<i64>, timestamp: &str) -> Result<i64> {
     conn.execute(
-        "INSERT INTO nodes(parent_id, sort_order, title, condition_note, tags_json, created_at, updated_at, kind, layout_columns)
-            SELECT ?2, sort_order, title, condition_note, tags_json, ?3, ?3, kind, layout_columns FROM nodes WHERE id = ?1",
+        "INSERT INTO nodes(parent_id, sort_order, title, condition_note, tags_json, created_at, updated_at, kind, layout_columns, platform_id)
+            SELECT ?2, sort_order, title, condition_note, tags_json, ?3, ?3, kind, layout_columns, platform_id FROM nodes WHERE id = ?1",
         params![source, parent, timestamp],
     )?;
     let id = conn.last_insert_rowid();
@@ -261,17 +263,15 @@ impl Database {
             return Err(AppError::invalid(PARALLEL_ROOT_ERROR));
         }
         let tx = mutation(self.connection()?)?;
-        if let Some(parent) = input.parent_id {
-            ensure_node(&tx, parent)?;
-        }
+        let platform_id = if let Some(parent) = input.parent_id { let p:i64=tx.query_row("SELECT platform_id FROM nodes WHERE id=?1",[parent],|r|r.get(0)).map_err(|_|AppError::missing("Node",parent))?; if input.platform_id.is_some_and(|v|v!=p){return Err(AppError::invalid("Child node must use its parent platform"));} p } else { let p=input.platform_id.unwrap_or(default_platform_id(&tx)?); super::platforms::ensure_platform(&tx,p)?; p };
         let timestamp = now();
-        let siblings = siblings(&tx, input.parent_id)?;
+        let siblings = siblings_in_platform(&tx, input.parent_id, platform_id)?;
         order_siblings(&tx, &siblings, &timestamp)?;
         tx.execute(
-            "INSERT INTO nodes(parent_id, sort_order, title, condition_note, tags_json, created_at, updated_at, kind, layout_columns)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)",
+            "INSERT INTO nodes(parent_id, sort_order, title, condition_note, tags_json, created_at, updated_at, kind, layout_columns, platform_id)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9)",
             params![input.parent_id, siblings.len() as i64, input.title, input.condition_note.unwrap_or_default(),
-                serde_json::to_string(&normalize_tags(input.tags.unwrap_or_default()))?, timestamp, kind.as_str(), layout_columns],
+                serde_json::to_string(&normalize_tags(input.tags.unwrap_or_default()))?, timestamp, kind.as_str(), layout_columns, platform_id],
         )?;
         let summary = node(&tx, tx.last_insert_rowid())?;
         tx.commit()?;
@@ -286,9 +286,19 @@ impl Database {
         }
 
         let tx = mutation(self.connection()?)?;
-        if let Some(parent_id) = input.parent_id {
-            ensure_node(&tx, parent_id)?;
-        }
+        let base_platform = if let Some(parent_id) = input.parent_id {
+            let p: i64 = tx
+                .query_row("SELECT platform_id FROM nodes WHERE id = ?1", [parent_id], |r| r.get(0))
+                .map_err(|_| AppError::missing("Node", parent_id))?;
+            if input.platform_id.is_some_and(|v| v != p) {
+                return Err(AppError::invalid("Child node must use its parent platform"));
+            }
+            p
+        } else {
+            let p = input.platform_id.unwrap_or(default_platform_id(&tx)?);
+            super::platforms::ensure_platform(&tx, p)?;
+            p
+        };
         let timestamp = now();
         let mut parents: Vec<(i64, i64)> = Vec::new();
         let mut next_sort: HashMap<Option<i64>, i64> = HashMap::new();
@@ -296,7 +306,7 @@ impl Database {
             let next = match next_sort.entry(parent_id) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
-                    let list = siblings(&tx, parent_id)?;
+                    let list = siblings_in_platform(&tx, parent_id, base_platform)?;
                     order_siblings(&tx, &list, &timestamp)?;
                     entry.insert(list.len() as i64)
                 }
@@ -320,12 +330,12 @@ impl Database {
                 warnings.push(format!("「{}」位于根目录，已改为普通章节", trimmed));
             }
             tx.execute(
-                "INSERT INTO nodes(parent_id, sort_order, title, condition_note, tags_json, created_at, updated_at, kind)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+                "INSERT INTO nodes(parent_id, sort_order, title, condition_note, tags_json, created_at, updated_at, kind, platform_id)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)",
                 params![resolved_parent, next_sort_order(resolved_parent)?, trimmed,
                     item.condition_note.unwrap_or_default(),
                     serde_json::to_string(&normalize_tags(item.tags.unwrap_or_default()))?,
-                    timestamp, kind.as_str()],
+                    timestamp, kind.as_str(), base_platform],
             )?;
             let node_id = tx.last_insert_rowid();
             parents.push((depth, node_id));
@@ -350,6 +360,10 @@ impl Database {
             if parent_id.is_none() {
                 return Err(AppError::invalid(PARALLEL_ROOT_ERROR));
             }
+        }
+        if let Some(target) = input.platform_id {
+            let (parent,current):(Option<i64>,i64)=require_row(tx.query_row("SELECT parent_id,platform_id FROM nodes WHERE id=?1",[input.id],|r|Ok((r.get(0)?,r.get(1)?))),"Node",input.id)?;
+            if target != current { if parent.is_some(){return Err(AppError::invalid("Only root chapters can switch platform"));} super::platforms::ensure_platform(&tx,target)?; let ts=now(); tx.execute("WITH RECURSIVE d(id) AS (SELECT ?1 UNION ALL SELECT n.id FROM nodes n JOIN d ON n.parent_id=d.id) UPDATE nodes SET platform_id=?2,updated_at=?3 WHERE id IN (SELECT id FROM d)",params![input.id,target,ts])?; order_siblings(&tx,&siblings_in_platform(&tx,None,current)?,&ts)?; let mut dst=siblings_in_platform(&tx,None,target)?; dst.retain(|id|*id!=input.id); dst.push(input.id); order_siblings(&tx,&dst,&ts)?; }
         }
         changed(tx.execute(
             "UPDATE nodes SET title = coalesce(?2, title), condition_note = coalesce(?3, condition_note),
@@ -396,7 +410,9 @@ impl Database {
         let index = usize::try_from(input.new_sort_order)
             .map_err(|_| AppError::invalid("Sort order must be a nonnegative sibling index"))?;
         let tx = mutation(self.connection()?)?;
-        let old_parent = node(&tx, input.id)?.parent_id;
+        let current = node(&tx, input.id)?;
+        let old_parent = current.parent_id;
+        let old_platform = current.platform_id;
         if let Some(parent) = input.new_parent_id {
             ensure_node(&tx, parent)?;
             let cycle: bool = tx.query_row(
@@ -410,8 +426,10 @@ impl Database {
                 return Err(AppError::new("NODE_CYCLE", "A node cannot be moved into its own subtree"));
             }
         }
+        let target_platform = if let Some(parent)=input.new_parent_id { let p:i64=tx.query_row("SELECT platform_id FROM nodes WHERE id=?1",[parent],|r|r.get(0))?; if input.new_platform_id.is_some_and(|x|x!=p){return Err(AppError::invalid("Child node must use its parent platform"));} p } else {let p=input.new_platform_id.unwrap_or(old_platform); super::platforms::ensure_platform(&tx,p)?;p};
         let timestamp = now();
-        let mut destination = siblings(&tx, input.new_parent_id)?;
+        if target_platform != old_platform { tx.execute("WITH RECURSIVE d(id) AS (SELECT ?1 UNION ALL SELECT n.id FROM nodes n JOIN d ON n.parent_id=d.id) UPDATE nodes SET platform_id=?2 WHERE id IN (SELECT id FROM d)",[input.id,target_platform])?; }
+        let mut destination = siblings_in_platform(&tx, input.new_parent_id, target_platform)?;
         destination.retain(|&id| id != input.id);
         destination.insert(index.min(destination.len()), input.id);
         tx.execute(
@@ -419,8 +437,8 @@ impl Database {
                     kind = CASE WHEN ?2 IS NULL THEN 'normal' ELSE kind END WHERE id = ?1",
             params![input.id, input.new_parent_id, timestamp],
         )?;
-        if old_parent != input.new_parent_id {
-            order_siblings(&tx, &siblings(&tx, old_parent)?, &timestamp)?;
+        if old_parent != input.new_parent_id || old_platform != target_platform {
+            order_siblings(&tx, &siblings_in_platform(&tx, old_parent, old_platform)?, &timestamp)?;
         }
         order_siblings(&tx, &destination, &timestamp)?;
         let summaries = list_nodes(&tx)?;
@@ -430,8 +448,10 @@ impl Database {
 
     pub fn duplicate_node(&self, id: i64, include_children: bool) -> Result<Vec<NodeSummary>> {
         let tx = mutation(self.connection()?)?;
-        let parent = node(&tx, id)?.parent_id;
-        let mut peers = siblings(&tx, parent)?;
+        let source = node(&tx, id)?;
+        let parent = source.parent_id;
+        let platform = source.platform_id;
+        let mut peers = siblings_in_platform(&tx, parent, platform)?;
         let timestamp = now();
         let clone = duplicate_one(&tx, id, parent, &timestamp)?;
         let next = peers.iter().position(|&peer| peer == id).expect("source sibling exists") + 1;
@@ -440,7 +460,7 @@ impl Database {
         if include_children {
             let mut pending = vec![(id, clone)];
             while let Some((source, parent)) = pending.pop() {
-                for child in siblings(&tx, Some(source))? {
+                for child in siblings_in_platform(&tx, Some(source), platform)? {
                     pending.push((child, duplicate_one(&tx, child, Some(parent), &timestamp)?));
                 }
             }
@@ -453,7 +473,8 @@ impl Database {
     pub fn delete_node(&self, id: i64) -> Result<()> {
         let conn = self.connection()?;
         let tx = mutation(conn)?;
-        let parent = node(&tx, id)?.parent_id;
+        let deleted = node(&tx, id)?;
+        let parent = deleted.parent_id;
         let descendants = collect(&tx,
             "WITH RECURSIVE subtree(id, depth) AS (
                  SELECT ?1, 0 UNION ALL
@@ -467,7 +488,7 @@ impl Database {
                 stmt.execute([descendant])?;
             }
         }
-        order_siblings(&tx, &siblings(&tx, parent)?, &now())?;
+        order_siblings(&tx, &siblings_in_platform(&tx, parent, deleted.platform_id)?, &now())?;
         storage::collect_unused_blobs(&tx)?;
         collect_unused_assets(&tx)?;
         tx.commit()?;

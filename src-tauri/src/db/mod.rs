@@ -2,6 +2,7 @@ mod backup;
 mod fragments;
 pub(crate) mod languages;
 mod library;
+pub(crate) mod platforms;
 pub(crate) mod nodes;
 pub(crate) mod parallel_images;
 pub(crate) mod preassembly;
@@ -54,7 +55,8 @@ CREATE TABLE IF NOT EXISTS nodes(
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'normal' CHECK(kind IN ('normal','parallel')),
-    layout_columns INTEGER NOT NULL DEFAULT 1 CHECK (layout_columns IN (1, 2))
+    layout_columns INTEGER NOT NULL DEFAULT 1 CHECK (layout_columns IN (1, 2)),
+    platform_id INTEGER NULL REFERENCES platforms(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS preview_assets(
     content_hash TEXT PRIMARY KEY,
@@ -102,7 +104,7 @@ CREATE TABLE IF NOT EXISTS preset_values(
     value TEXT NOT NULL,
     PRIMARY KEY(preset_id, variable_id)
 );
-"#, FRAGMENTS_SCHEMA, LANGUAGES_SCHEMA, storage::RTF_BLOBS_SCHEMA, parallel_images::PARALLEL_IMAGES_SCHEMA, fragments::GLOBAL_BINDINGS_SCHEMA];
+"#, FRAGMENTS_SCHEMA, LANGUAGES_SCHEMA, storage::RTF_BLOBS_SCHEMA, parallel_images::PARALLEL_IMAGES_SCHEMA, fragments::GLOBAL_BINDINGS_SCHEMA, platforms::PLATFORMS_SCHEMA];
 
 pub struct Database {
     conn: Option<Connection>,
@@ -226,6 +228,7 @@ pub(crate) fn open_connection(path: &Path) -> rusqlite::Result<Connection> {
 
 fn run_migrations(conn: &Connection) -> Result<()> {
     nodes::migrate_nodes(conn)?;
+    platforms::migrate_platforms(conn)?;
     parallel_images::migrate_parallel_images(conn)?;
     languages::migrate_languages(conn)?;
     storage::migrate_storage(conn)?;

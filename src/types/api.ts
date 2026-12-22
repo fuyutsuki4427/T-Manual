@@ -17,6 +17,58 @@ export interface AppInfo {
 
 export type NodeKind = 'normal' | 'parallel';
 
+export type PlatformColor =
+  | 'blue'
+  | 'indigo'
+  | 'violet'
+  | 'emerald'
+  | 'teal'
+  | 'amber'
+  | 'rose'
+  | 'slate';
+
+export interface PlatformDto {
+  id: number;
+  name: string;
+  code: string;
+  description: string;
+  color: PlatformColor | string;
+  sortOrder: number;
+  isDefault: boolean;
+  nodeCount: number;
+  rootNodeCount: number;
+  fragmentCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreatePlatformInput {
+  name: string;
+  code?: string | null;
+  description?: string | null;
+  color?: PlatformColor | string | null;
+  isDefault?: boolean | null;
+}
+
+export interface UpdatePlatformInput {
+  id: number;
+  name?: string | null;
+  code?: string | null;
+  description?: string | null;
+  color?: PlatformColor | string | null;
+  isDefault?: boolean | null;
+}
+
+export interface ReorderPlatformsInput {
+  platformIds: number[];
+}
+
+export interface DeletePlatformInput {
+  id: number;
+  migrateToPlatformId?: number | null;
+  deleteNodes?: boolean;
+}
+
 export interface LanguageDto {
   code: string;
   name: string;
@@ -55,6 +107,7 @@ export interface WordPageLayout {
 export interface NodeSummary {
   id: number;
   parentId: number | null;
+  platformId: number;
   sortOrder: number;
   kind: NodeKind;
   layoutColumns: LayoutColumns;
@@ -83,6 +136,7 @@ export interface TreeNode extends NodeSummary {
 
 export interface CreateNodeInput {
   parentId?: number | null;
+  platformId?: number | null;
   kind?: NodeKind;
   layoutColumns?: LayoutColumns;
   title: string;
@@ -92,6 +146,7 @@ export interface CreateNodeInput {
 
 export interface UpdateNodeInput {
   id: number;
+  platformId?: number | null;
   kind?: NodeKind;
   layoutColumns?: LayoutColumns;
   title?: string;
@@ -102,6 +157,7 @@ export interface UpdateNodeInput {
 export interface MoveNodeInput {
   id: number;
   newParentId: number | null;
+  newPlatformId?: number | null;
   newSortOrder: number;
 }
 
@@ -368,6 +424,9 @@ export interface CopyQueueItem {
   nodeId: number;
   title: string;
   conditionNote: string;
+  platformId?: number;
+  platformName?: string;
+  platformColor?: string;
   copied: boolean;
   lastCopiedAt: string | null;
 }
@@ -735,6 +794,7 @@ export interface CommitCaptureSessionInput {
   target: WorkspaceTarget;
   mode?: CommitCaptureMode;
   targetParentId?: number | null;
+  targetPlatformId?: number | null;
   targetNodeId?: number | null;
   itemIds?: string[] | null;
   clearCommitted?: boolean | null;
@@ -791,6 +851,7 @@ export interface BatchCreateNodeItemInput {
 
 export interface BatchCreateNodesInput {
   parentId: number | null;
+  platformId?: number | null;
   items: BatchCreateNodeItemInput[];
 }
 

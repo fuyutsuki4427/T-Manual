@@ -1,8 +1,13 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed, reactive, ref } from 'vue';
 import {
   CheckCheck,
+  ChevronDown,
+  ChevronRight,
   Compass,
+  Folder,
+  FolderKanban,
+  FolderOpen,
   GitBranch,
   History,
   Layers,
@@ -12,14 +17,17 @@ import {
   Trash2,
   X,
 } from 'lucide-vue-next';
-import type { LanguageDto, TreeNode } from '../../types/api';
+import type { LanguageDto, PlatformDto, TreeNode } from '../../types/api';
+import { getPlatformTheme } from '../../utils/platforms';
 import { tagBadgeStyle } from '../../utils/tags';
 import AssemblyTreeBranch from '../AssemblyTreeBranch.vue';
 import AssemblyLangSelectorCard from './AssemblyLangSelectorCard.vue';
 
-defineProps<{
+const props = defineProps<{
   isPreassemblyMode: boolean;
   languages?: LanguageDto[];
+  platforms?: PlatformDto[];
+  selectedPlatformId?: number | null;
   effectiveLang: string;
   isNonDefaultLang: boolean;
   activeLangName: string;
@@ -48,6 +56,7 @@ const emit = defineEmits<{
   (e: 'leave-preassembly'): void;
   (e: 'enter-preassembly'): void;
   (e: 'change-lang', lang: string): void;
+  (e: 'update:selectedPlatformId', platformId: number | null): void;
   (e: 'update:fallbackToDefaultLang', value: boolean): void;
   (e: 'restore-last-selection'): void;
   (e: 'select-all-normal'): void;
@@ -65,6 +74,45 @@ const emit = defineEmits<{
 }>();
 
 const treeScrollRef = ref<HTMLElement | null>(null);
+const collapsedPlatformIds = reactive(new Set<number>());
+
+function togglePlatformFold(platformId: number) {
+  if (collapsedPlatformIds.has(platformId)) collapsedPlatformIds.delete(platformId);
+  else collapsedPlatformIds.add(platformId);
+}
+
+const platformGroups = computed(() => {
+  const list = props.platforms ?? [];
+  if (list.length === 0) return [];
+  const defaultId = list.find((p) => p.isDefault)?.id ?? list[0].id;
+  const knownIds = new Set(list.map((p) => p.id));
+  const byPlatform = new Map<number, TreeNode[]>();
+  for (const root of props.visibleTree) {
+    const pid = knownIds.has(root.platformId) ? root.platformId : defaultId;
+    const arr = byPlatform.get(pid) ?? [];
+    arr.push(root);
+    byPlatform.set(pid, arr);
+  }
+  const countChecked = (items: TreeNode[]): number => {
+    let total = 0;
+    for (const item of items) {
+      if (props.checkedIds.has(item.id)) total += 1;
+      total += countChecked(item.children);
+    }
+    return total;
+  };
+  return list
+    .filter((p) => props.selectedPlatformId == null || p.id === props.selectedPlatformId)
+    .map((platform) => {
+      const roots = byPlatform.get(platform.id) ?? [];
+      return {
+        platform,
+        roots,
+        checkedCount: countChecked(roots),
+      };
+    })
+    .filter((g) => g.roots.length > 0);
+});
 
 defineExpose({
   getTreeScrollElement: () => treeScrollRef.value,
@@ -176,6 +224,51 @@ defineExpose({
         <Trash2 class="h-3 w-3 shrink-0" />
         清空
       </button>
+    </div>
+
+    <!-- Platform Filter Pills -->
+    <div
+      v-if="platforms && platforms.length > 1"
+      class="rounded-lg border border-slate-200/80 bg-slate-50/75 p-2 space-y-1.5"
+    >
+      <div class="flex items-center justify-between text-[11px] font-semibold text-slate-600">
+        <span class="inline-flex items-center gap-1">
+          <FolderKanban class="h-3 w-3 text-blue-600" />
+          平台筛选（支持跨平台混装）
+        </span>
+      </div>
+      <div class="flex flex-wrap items-center gap-1">
+        <button
+          type="button"
+          class="rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors"
+          :class="
+            selectedPlatformId == null
+              ? 'border-slate-800 bg-slate-800 text-white'
+              : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+          "
+          @click="emit('update:selectedPlatformId', null)"
+        >
+          全部平台
+        </button>
+        <button
+          v-for="p in platforms"
+          :key="p.id"
+          type="button"
+          class="inline-flex max-w-[140px] items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors"
+          :class="
+            selectedPlatformId === p.id
+              ? getPlatformTheme(p.color).pillActive
+              : getPlatformTheme(p.color).pillIdle
+          "
+          @click="emit('update:selectedPlatformId', selectedPlatformId === p.id ? null : p.id)"
+        >
+          <span
+            class="h-1.5 w-1.5 shrink-0 rounded-full"
+            :class="selectedPlatformId === p.id ? 'bg-white' : getPlatformTheme(p.color).dot"
+          />
+          <span class="truncate">{{ p.code || p.name }}</span>
+        </button>
+      </div>
     </div>
 
     <!-- Search -->
@@ -299,10 +392,78 @@ defineExpose({
   </div>
 
   <!-- Tree Selector Body -->
-  <div ref="treeScrollRef" class="flex-1 overflow-x-hidden overflow-y-auto p-2">
+  <div ref="treeScrollRef" class="flex-1 overflow-x-hidden overflow-y-auto p-2 space-y-2">
     <div v-if="visibleTree.length === 0" class="py-14 text-center text-xs text-slate-400">
       暂无匹配的章节
     </div>
+    <template v-else-if="platformGroups.length > 0">
+      <section
+        v-for="group in platformGroups"
+        :key="group.platform.id"
+        class="overflow-hidden rounded-xl border bg-white"
+        :class="getPlatformTheme(group.platform.color).cardBorder"
+      >
+        <button
+          type="button"
+          class="flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left transition-colors"
+          :class="[
+            getPlatformTheme(group.platform.color).headerBg,
+            getPlatformTheme(group.platform.color).headerHover,
+            !collapsedPlatformIds.has(group.platform.id) ? 'border-b border-slate-200/70' : '',
+          ]"
+          @click="togglePlatformFold(group.platform.id)"
+        >
+          <div class="flex min-w-0 items-center gap-1.5">
+            <ChevronDown
+              v-if="!collapsedPlatformIds.has(group.platform.id)"
+              class="h-3.5 w-3.5 shrink-0 text-slate-400"
+            />
+            <ChevronRight v-else class="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            <span
+              class="flex h-6 w-6 shrink-0 items-center justify-center rounded-md"
+              :class="getPlatformTheme(group.platform.color).iconTile"
+            >
+              <FolderOpen v-if="!collapsedPlatformIds.has(group.platform.id)" class="h-3.5 w-3.5" />
+              <Folder v-else class="h-3.5 w-3.5" />
+            </span>
+            <span class="truncate text-xs font-bold text-slate-900">{{ group.platform.name }}</span>
+            <span
+              v-if="group.platform.code"
+              class="shrink-0 rounded px-1 py-0 text-[9px] font-bold ring-1"
+              :class="getPlatformTheme(group.platform.color).codeBadge"
+            >
+              {{ group.platform.code }}
+            </span>
+          </div>
+          <span
+            class="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold ring-1"
+            :class="getPlatformTheme(group.platform.color).countBadge"
+          >
+            已选 {{ group.checkedCount }}
+          </span>
+        </button>
+
+        <div v-if="!collapsedPlatformIds.has(group.platform.id)" class="p-1.5">
+          <AssemblyTreeBranch
+            :items="group.roots"
+            :parent-id="null"
+            :depth="0"
+            :checked-ids="checkedIds"
+            :expanded-ids="expandedIds"
+            :multi-select-parents="multiSelectParents"
+            :preview-node-id="previewNodeId"
+            :highlighted-node-ids="highlightedNodeIds"
+            :allow-empty-selection="isPreassemblyMode"
+            :chapter-note-counts="isPreassemblyMode ? chapterNoteCounts : undefined"
+            @toggle-normal="emit('toggle-normal', $event)"
+            @toggle-parallel="emit('toggle-parallel', $event)"
+            @toggle-parallel-multi="emit('toggle-parallel-multi', $event)"
+            @toggle-expand="emit('toggle-expand', $event)"
+            @focus-preview="emit('focus-preview', $event)"
+          />
+        </div>
+      </section>
+    </template>
     <AssemblyTreeBranch
       v-else
       :items="visibleTree"

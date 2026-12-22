@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-vue-next';
 import type { CopyQueueItem } from '../types/api';
+import { getPlatformTheme } from '../utils/platforms';
 
 const props = defineProps<{
   open: boolean;
@@ -96,7 +97,17 @@ const currentItem = computed(() => props.items[props.currentIndex] ?? null);
           class="h-4 w-4 shrink-0 text-emerald-600"
         />
         <div class="min-w-0 flex-1">
-          <div class="truncate font-medium">{{ item.title }}</div>
+          <div class="flex items-center gap-1.5">
+            <span
+              v-if="item.platformName"
+              class="inline-flex shrink-0 items-center gap-1 rounded px-1 py-0 text-[9.5px] font-semibold ring-1"
+              :class="getPlatformTheme(item.platformColor).softSurface"
+            >
+              <span class="h-1.5 w-1.5 rounded-full" :class="getPlatformTheme(item.platformColor).dot" />
+              {{ item.platformName }}
+            </span>
+            <span class="truncate font-medium">{{ item.title }}</span>
+          </div>
           <div v-if="item.conditionNote" class="truncate text-[10px] text-slate-400">
             {{ item.conditionNote }}
           </div>

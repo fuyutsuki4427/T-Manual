@@ -88,7 +88,19 @@ fn validate(conn: &Connection) -> Result<()> {
     if has_layout_columns {
         node_columns.push_str(",layout_columns");
     }
-    validate_table(conn, "nodes", &node_columns)?;
+    let has_platform_id = conn.prepare("SELECT 1 FROM pragma_table_info('nodes') WHERE name = 'platform_id'")?.exists([])?;
+    if has_platform_id {
+        node_columns.push_str(",platform_id");
+    }
+    let columns = collect(conn, "SELECT name FROM pragma_table_info('nodes') ORDER BY cid", [], |row| row.get::<_, String>(0))?;
+    let mut accepted = vec!["id","parent_id","sort_order","title","condition_note","tags_json","created_at","updated_at"];
+    if has_kind { accepted.push("kind"); }
+    if has_layout_columns { accepted.push("layout_columns"); }
+    if has_platform_id { accepted.push("platform_id"); }
+    let matches_layout = columns.iter().map(String::as_str).eq(accepted.iter().copied())
+        || (has_platform_id && columns.iter().filter(|c| c.as_str() != "platform_id").map(String::as_str)
+            .eq(accepted.iter().filter(|c| **c != "platform_id").copied()));
+    if !matches_layout { return Err(invalid_backup("Invalid T-Manual table nodes")); }
     if has_kind && conn.prepare(
         "SELECT 1 FROM nodes WHERE kind IS NULL OR kind COLLATE BINARY NOT IN ('normal', 'parallel')
          OR (parent_id IS NULL AND kind = 'parallel')",
@@ -99,6 +111,15 @@ fn validate(conn: &Connection) -> Result<()> {
         "SELECT 1 FROM nodes WHERE typeof(layout_columns) <> 'integer' OR layout_columns NOT IN (1, 2)",
     )?.exists([])? {
         return Err(invalid_backup("Invalid chapter layout columns"));
+    }
+    if conn.prepare("SELECT 1 FROM sqlite_schema WHERE name='platforms' AND type='table'")?.exists([])? {
+        validate_table(conn, "platforms", "id,name,code,description,color,sort_order,is_default,created_at,updated_at")?;
+        if conn.prepare("SELECT 1 FROM platforms WHERE trim(name)='' OR is_default NOT IN (0,1) OR color NOT IN ('blue','indigo','violet','emerald','teal','amber','rose','slate')")?.exists([])? {
+            return Err(invalid_backup("Invalid platform"));
+        }
+        if has_platform_id && conn.prepare("SELECT 1 FROM nodes WHERE platform_id IS NULL OR (parent_id IS NOT NULL AND platform_id <> (SELECT p.platform_id FROM nodes p WHERE p.id=nodes.parent_id))")?.exists([])? {
+            return Err(invalid_backup("Invalid node platform"));
+        }
     }
     let has_decoupled = conn.prepare(
         "SELECT 1 FROM pragma_table_info('fragments') WHERE name = 'global_decoupled'",
@@ -318,6 +339,7 @@ impl Database {
         let restored = (|| -> Result<Connection> {
             let conn = open_existing(&self.path)?;
             nodes::migrate_nodes(&conn)?;
+            platforms::migrate_platforms(&conn)?;
             parallel_images::migrate_parallel_images(&conn)?;
             languages::migrate_languages(&conn)?;
             storage::migrate_storage(&conn)?;

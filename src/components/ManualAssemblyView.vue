@@ -10,6 +10,7 @@ import type {
   LayoutColumns,
   ManualAssemblyPreviewResult,
   NodeSummary,
+  PlatformDto,
   PresetDto,
   RenderPreviewResult,
   TreeNode,
@@ -51,6 +52,7 @@ const props = defineProps<{
   activePresetId: number | null;
   overrides: Record<string, string>;
   languages?: LanguageDto[];
+  platforms?: PlatformDto[];
   activeLang?: string;
 }>();
 
@@ -204,6 +206,14 @@ const nodeById = computed(() => {
   return map;
 });
 
+const selectedPlatformId = ref<number | null>(null);
+
+const platformOrderMap = computed(() => {
+  const map = new Map<number, number>();
+  (props.platforms ?? []).forEach((p, idx) => map.set(p.id, idx));
+  return map;
+});
+
 const treeRoots = computed<TreeNode[]>(() => {
   const map = new Map<number, TreeNode>();
   const sorted = [...props.nodes].sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
@@ -217,6 +227,11 @@ const treeRoots = computed<TreeNode[]>(() => {
       roots.push(item);
     }
   }
+  roots.sort((a, b) => {
+    const pa = platformOrderMap.value.get(a.platformId) ?? 9999;
+    const pb = platformOrderMap.value.get(b.platformId) ?? 9999;
+    return pa - pb || a.sortOrder - b.sortOrder || a.id - b.id;
+  });
   return roots;
 });
 
@@ -618,7 +633,15 @@ function filterTree(
   return out;
 }
 
-const visibleTree = computed(() => filterTree(treeRoots.value, searchQuery.value.trim().toLowerCase()));
+const scopedTreeRoots = computed(() =>
+  selectedPlatformId.value === null
+    ? treeRoots.value
+    : treeRoots.value.filter((root) => root.platformId === selectedPlatformId.value),
+);
+
+const visibleTree = computed(() =>
+  filterTree(scopedTreeRoots.value, searchQuery.value.trim().toLowerCase()),
+);
 
 // ==================== Selection Actions ====================
 function toggleNormalNode(node: TreeNode) {
@@ -696,7 +719,7 @@ function selectAllNormalChapters() {
       walk(n.children);
     }
   }
-  walk(treeRoots.value);
+  walk(scopedTreeRoots.value);
   if (orderedCheckedNodeIds.value.length > 0 && previewNodeId.value === null) {
     previewNodeId.value = orderedCheckedNodeIds.value[0];
   }
@@ -1212,6 +1235,8 @@ onBeforeUnmount(() => {
         ref="selectorRef"
         :is-preassembly-mode="isPreassemblyMode"
         :languages="languages"
+        :platforms="platforms"
+        :selected-platform-id="selectedPlatformId"
         :effective-lang="effectiveAssemblyLang"
         :is-non-default-lang="isNonDefaultLang"
         :active-lang-name="activeLangName"
@@ -1237,6 +1262,7 @@ onBeforeUnmount(() => {
         @leave-preassembly="leavePreassemblyMode"
         @enter-preassembly="enterPreassemblyMode()"
         @change-lang="emit('change-lang', $event)"
+        @update:selected-platform-id="selectedPlatformId = $event"
         @update:fallback-to-default-lang="fallbackToDefaultLang = $event"
         @restore-last-selection="restoreLastSelection"
         @select-all-normal="selectAllNormalChapters"
@@ -1286,6 +1312,7 @@ onBeforeUnmount(() => {
         :preview-node-id="previewNodeId"
         :checked-ids="checkedIds"
         @change-lang="emit('change-lang', $event)"
+        @update:selected-platform-id="selectedPlatformId = $event"
         @update:fallback-to-default-lang="fallbackToDefaultLang = $event"
         @update:preview-mode="previewMode = $event"
         @update:single-sub-view="singleSubView = $event"

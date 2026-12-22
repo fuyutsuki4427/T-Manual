@@ -17,6 +17,8 @@ fn chapter(db: &Database, parent_id: Option<i64>, title: &str, kind: NodeKind) -
         layout_columns: None,
         parent_id, kind: Some(kind), title: title.into(),
         condition_note: Some("condition".into()), tags: Some(vec!["original".into(), "技术".into()]),
+    
+        platform_id: None,
     }).unwrap().id
 }
 
@@ -235,7 +237,9 @@ fn routed_mutations_are_atomic_and_do_not_touch_master() {
         db.update_node(UpdateNodeInput {
             layout_columns: None,
             id: f.first, kind: None, title: Some("Edited title".into()), condition_note: None, tags: None,
-        })?;
+        
+        platform_id: None,
+    })?;
         db.save_fragment(f.first, br"{\rtf1 changed fragment}", None, vec![], vec![])?;
         db.delete_binding(f.exact)?;
         db.update_variable_description(f.var_id, "edited description".into())?;
@@ -616,7 +620,9 @@ fn package_round_trips_layout_columns_and_defaults_legacy_nodes() {
     f.state.with_db_write(&WorkspaceTarget::Master, |db| {
         db.update_node(UpdateNodeInput {
             id: f.first, layout_columns: Some(2), title: None, kind: None, condition_note: None, tags: None,
-        })
+        
+        platform_id: None,
+    })
     }).unwrap();
     let path = f.path.with_file_name("columns.tmpre");
     f.state.export_preassembly_from_master(export_input(&path, vec![f.first])).unwrap();
@@ -668,4 +674,52 @@ fn opening_existing_preassembly_workspace_migrates_missing_layout_columns() {
         .unwrap();
     assert!(!nodes.is_empty());
     assert!(nodes.iter().all(|node| node.layout_columns == 1));
+}
+
+#[test]
+fn preassembly_export_and_import_only_non_default_platform_preserves_platform_and_default() {
+    let f = Fixture::new();
+    let custom = f.state.with_db_write(&WorkspaceTarget::Master, |db| {
+        db.create_platform(CreatePlatformInput {
+            name: "出口TE平台".into(),
+            code: Some("TE".into()),
+            description: Some("测试自定义平台".into()),
+            color: Some("indigo".into()),
+            is_default: Some(false),
+        })
+    }).unwrap();
+    let te_chapter = f.state.with_db_write(&WorkspaceTarget::Master, |db| {
+        db.create_node(CreateNodeInput {
+            parent_id: None,
+            platform_id: Some(custom.id),
+            kind: None,
+            layout_columns: None,
+            title: "TE专属章节".into(),
+            condition_note: None,
+            tags: None,
+        })
+    }).unwrap();
+
+    let pkg_path = f.path.with_file_name("te-only.tmpre");
+    f.state.export_preassembly_from_master(ExportPreassemblyFromMasterInput {
+        title: "TE单平台预组".into(),
+        selected_node_ids: vec![te_chapter.id],
+        active_preset_id: None,
+        overrides: Default::default(),
+        notes: vec![],
+        target_path: pkg_path.to_string_lossy().into_owned(),
+    }).unwrap();
+
+    let imported = f.state.import_preassembly_package(&pkg_path, true).unwrap();
+    f.state.with_workspace(&imported.workspace_id, |db| {
+        let platforms = db.list_platforms()?;
+        assert_eq!(platforms.len(), 1);
+        assert_eq!(platforms[0].id, custom.id);
+        assert_eq!(platforms[0].name, "出口TE平台");
+        assert!(platforms[0].is_default);
+        let nodes = db.list_nodes()?;
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].platform_id, custom.id);
+        Ok(())
+    }).unwrap();
 }

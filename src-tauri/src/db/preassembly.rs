@@ -346,13 +346,39 @@ impl Database {
             let before_parent = anchored_parent(conn, gap.before_node_id)?;
             let after_parent = anchored_parent(conn, gap.after_node_id)?;
             let parent = gap.parent_id.or_else(|| before_parent.or(after_parent).flatten());
-            let mut siblings = nodes::siblings(conn, parent)?;
+            let anchor_platform: Option<i64> = parent
+                .or(gap.before_node_id)
+                .or(gap.after_node_id)
+                .and_then(|anchor_id| {
+                    conn.query_row(
+                        "SELECT platform_id FROM nodes WHERE id = ?1",
+                        [anchor_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                });
+            let target_platform = match anchor_platform {
+                Some(pid) => pid,
+                None => conn.query_row(
+                    "SELECT id FROM platforms WHERE is_default = 1 ORDER BY sort_order, id LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )?,
+            };
+            let mut siblings = nodes::siblings_in_platform(conn, parent, target_platform)?;
             let index = siblings.iter().position(|id| Some(*id) == gap.before_node_id)
                 .or_else(|| siblings.iter().position(|id| Some(*id) == gap.after_node_id).map(|index| index + 1))
                 .unwrap_or(siblings.len());
             let node = db.create_node(CreateNodeInput {
                 layout_columns: None,
-                parent_id: parent, kind: Some(NodeKind::Normal), title, condition_note: None, tags: None,
+                parent_id: parent,
+                platform_id: if parent.is_none() { Some(target_platform) } else { None },
+                kind: Some(NodeKind::Normal),
+                title,
+                condition_note: None,
+                tags: None,
             })?;
             siblings.insert(index, node.id);
             let timestamp = now();

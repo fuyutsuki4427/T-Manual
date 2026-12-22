@@ -65,6 +65,8 @@ struct Document {
     active_preset_id: Option<i64>,
     overrides: BTreeMap<String,String>,
     nodes: Vec<PackNode>,
+    #[serde(default)]
+    platforms: Vec<PackPlatform>,
     fragments: Vec<PackFragment>,
     #[serde(default)]
     languages: Vec<PackLanguage>,
@@ -92,7 +94,13 @@ struct PackNode {
     layout_columns: i64,
     created_at: String,
     updated_at: String,
+    #[serde(default)]
+    platform_id: Option<i64>,
 }
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PackPlatform { id: i64, name: String, code: String, description: String, color: String, sort_order: i64, is_default: bool, created_at: String, updated_at: String }
 
 fn default_layout_columns() -> i64 {
     1
@@ -298,11 +306,11 @@ fn snapshot(
     let conn = db.connection()?;
     let mut payloads = BTreeMap::new();
     document.nodes = collect(conn,
-        "SELECT id, parent_id, sort_order, title, condition_note, tags_json, kind, created_at, updated_at, layout_columns
+        "SELECT id, parent_id, sort_order, title, condition_note, tags_json, kind, created_at, updated_at, layout_columns, platform_id
          FROM nodes ORDER BY id", [], |row| Ok(PackNode {
             id: row.get(0)?, parent_id: row.get(1)?, sort_order: row.get(2)?, title: row.get(3)?,
             condition_note: row.get(4)?, tags: json_column(row, 5)?, kind: row.get(6)?,
-            created_at: row.get(7)?, updated_at: row.get(8)?, layout_columns: row.get(9)?,
+            created_at: row.get(7)?, updated_at: row.get(8)?, layout_columns: row.get(9)?, platform_id: row.get(10)?,
         }))?;
     let content_ids = if let Some(selected) = selected {
         let parents: HashMap<_, _> = document.nodes.iter().map(|node| (node.id, node.parent_id)).collect();
@@ -322,6 +330,9 @@ fn snapshot(
         document.nodes.iter().map(|node| node.id).collect()
     };
     parent_first(&document.nodes)?;
+    let platform_filter = if selected.is_some() { Some(document.nodes.iter().filter_map(|n| n.platform_id).collect::<HashSet<_>>()) } else { None };
+    document.platforms = collect(conn, "SELECT id,name,code,description,color,sort_order,is_default,created_at,updated_at FROM platforms ORDER BY sort_order,id", [], |row| Ok(PackPlatform { id:row.get(0)?, name:row.get(1)?, code:row.get(2)?, description:row.get(3)?, color:row.get(4)?, sort_order:row.get(5)?, is_default:row.get(6)?, created_at:row.get(7)?, updated_at:row.get(8)? }))?;
+    if let Some(ids) = platform_filter { document.platforms.retain(|p| ids.contains(&p.id)); }
     let node_ids = serde_json::to_string(&content_ids)?;
 
     document.languages = collect(conn,
@@ -509,7 +520,27 @@ impl Package {
         parent_first(&doc.nodes)?;
         for node in &doc.nodes {
             validate_layout_columns(node.layout_columns).map_err(|error| invalid(error.message))?;
+            if let Some(pid) = node.platform_id {
+                if !doc.platforms.iter().any(|p| p.id == pid) {
+                    return Err(invalid("Invalid node platform reference"));
+                }
+            }
         }
+        if !doc.platforms.is_empty() {
+            let mut seen_ids = HashSet::new();
+            let mut seen_names = HashSet::new();
+            for p in &doc.platforms {
+                let name = p.name.trim();
+                if name.is_empty()
+                    || !seen_ids.insert(p.id)
+                    || !seen_names.insert(name.to_owned())
+                    || !crate::db::platforms::ALLOWED_PLATFORM_COLORS.contains(&p.color.as_str())
+                {
+                    return Err(invalid("Invalid platform metadata"));
+                }
+            }
+        }
+        for node in &doc.nodes { if let (Some(pid), Some(parent)) = (node.platform_id, node.parent_id) { if let Some(parent_node)=doc.nodes.iter().find(|n|n.id==parent) { if parent_node.platform_id.is_some_and(|p|p!=pid) { return Err(invalid("Parent and child platforms differ")); } } } }
         let preview_hashes: HashSet<_> = doc.preview_assets.iter().map(|asset| &asset.content_hash).collect();
         let mut language_codes = HashSet::new();
         for language in &doc.languages {
@@ -566,12 +597,53 @@ impl Package {
     pub(crate) fn install(&self, db: &Database, id: &str, source: &str) -> Result<()> {
         let doc = &self.document;
         let tx = db.connection()?.unchecked_transaction()?;
+        if !doc.platforms.is_empty() {
+            tx.execute(
+                "DELETE FROM platforms WHERE NOT EXISTS (SELECT 1 FROM nodes WHERE nodes.platform_id = platforms.id)",
+                [],
+            )?;
+            for platform in &doc.platforms {
+                tx.execute(
+                    "INSERT OR REPLACE INTO platforms(id, name, code, description, color, sort_order, is_default, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        platform.id,
+                        platform.name,
+                        platform.code,
+                        platform.description,
+                        platform.color,
+                        platform.sort_order,
+                        platform.is_default,
+                        platform.created_at,
+                        platform.updated_at
+                    ],
+                )?;
+            }
+            let has_default: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM platforms WHERE is_default = 1)",
+                [],
+                |r| r.get(0),
+            )?;
+            if !has_default {
+                let first_id: i64 = tx.query_row(
+                    "SELECT id FROM platforms ORDER BY sort_order, id LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                tx.execute("UPDATE platforms SET is_default = 1 WHERE id = ?1", [first_id])?;
+            }
+        }
+        let default_platform_id: i64 = tx.query_row(
+            "SELECT id FROM platforms WHERE is_default = 1 ORDER BY sort_order, id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
         for node in parent_first(&doc.nodes)? {
             tx.execute(
-                "INSERT INTO nodes(id, parent_id, sort_order, title, condition_note, tags_json, kind, created_at, updated_at, layout_columns)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO nodes(id, parent_id, sort_order, title, condition_note, tags_json, kind, created_at, updated_at, layout_columns, platform_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![node.id, node.parent_id, node.sort_order, node.title, node.condition_note,
-                    serde_json::to_string(&node.tags)?, node.kind, node.created_at, node.updated_at, node.layout_columns],
+                    serde_json::to_string(&node.tags)?, node.kind, node.created_at, node.updated_at, node.layout_columns, node.platform_id.unwrap_or(default_platform_id)],
             )?;
         }
         for language in &doc.languages {

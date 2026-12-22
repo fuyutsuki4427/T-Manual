@@ -37,6 +37,7 @@ import type {
   ContinuousCaptureStateDto,
   LanguageDto,
   NodeSummary,
+  PlatformDto,
   UpdateCaptureItemInput,
   WorkspaceTarget,
 } from '../types/api';
@@ -51,6 +52,8 @@ const props = defineProps<{
   selectedNodeId?: number | null;
   languages?: LanguageDto[];
   activeLang?: string;
+  platforms?: PlatformDto[];
+  activePlatformId?: number | null;
 }>();
 
 const emit = defineEmits<{
@@ -66,8 +69,12 @@ const activeItemId = ref<string | null>(null);
 const selectedIds = ref<Set<string>>(new Set());
 const batchTagInput = ref('');
 const commitMode = ref<CommitCaptureMode>('create_children');
+const targetPlatformId = ref<number | null>(null);
 const targetParentId = ref<number | null>(null);
 const targetNodeId = ref<number | null>(null);
+const defaultPlatformId = computed(
+  () => props.platforms?.find((p) => p.isDefault)?.id ?? props.platforms?.[0]?.id ?? null,
+);
 const commitLang = ref<string>(props.activeLang ?? 'zh');
 const confirmClear = ref(false);
 const modeAutoHint = ref<string | null>(null);
@@ -123,6 +130,10 @@ watch(
       modeAutoHint.value = null;
       const initialLang = props.activeLang ?? defaultLangCode.value;
       commitLang.value = initialLang;
+      targetPlatformId.value =
+        props.activePlatformId ??
+        (props.selectedNodeId != null ? existingNodeMap.value.get(props.selectedNodeId)?.platformId : null) ??
+        defaultPlatformId.value;
       if (props.existingNodes.length > 0) {
         if (targetNodeId.value === null || !existingNodeMap.value.has(targetNodeId.value)) {
           targetNodeId.value = pickDefaultTargetNodeId(initialLang);
@@ -740,6 +751,10 @@ async function handleCommit() {
       target: props.target,
       mode: commitMode.value,
       targetParentId: commitMode.value === 'create_children' ? targetParentId.value : null,
+      targetPlatformId:
+        commitMode.value === 'create_children' && targetParentId.value === null
+          ? targetPlatformId.value
+          : null,
       targetNodeId: commitMode.value === 'bind_existing' ? targetNodeId.value : null,
       itemIds,
       clearCommitted: true,
@@ -1333,6 +1348,22 @@ async function handleCommit() {
             >
               <option v-for="l in languages" :key="l.code" :value="l.code">
                 {{ l.name }} ({{ l.code }})
+              </option>
+            </select>
+          </div>
+
+          <div
+            v-if="commitMode === 'create_children' && targetParentId === null && (platforms?.length ?? 0) > 0"
+            class="flex items-center gap-1.5 text-xs"
+          >
+            <label class="font-medium text-slate-700">目标平台：</label>
+            <select
+              v-model="targetPlatformId"
+              class="max-w-[160px] rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs font-medium text-slate-800 focus:border-blue-500 focus:outline-none"
+              :disabled="committing"
+            >
+              <option v-for="p in platforms" :key="p.id" :value="p.id">
+                {{ p.name }}{{ p.code ? ` (${p.code})` : '' }}
               </option>
             </select>
           </div>

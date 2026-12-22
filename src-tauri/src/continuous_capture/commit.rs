@@ -51,7 +51,7 @@ impl ContinuousCaptureManager {
                 let tx = if preassembly { None } else { Some(conn.unchecked_transaction()?) };
                 let written = match input.mode {
                     CommitCaptureMode::CreateChildren => {
-                        write_items_create_children(db, store, items, input.target_parent_id, lang)?
+                        write_items_create_children(db, store, items, input.target_parent_id, input.target_platform_id, lang)?
                     }
                     CommitCaptureMode::BindExisting => {
                         let fallback_target = input.target_node_id.or(input.target_parent_id);
@@ -173,6 +173,7 @@ fn write_items_create_children(
     store: &CaptureStore,
     items: Vec<CaptureDraftItemDto>,
     target_parent_id: Option<i64>,
+    target_platform_id: Option<i64>,
     lang: Option<&str>,
 ) -> Result<Written> {
     let conn = db.connection()?;
@@ -221,7 +222,9 @@ fn write_items_create_children(
             title: if item.title.trim().is_empty() { item.suggested_title.clone() } else { item.title.clone() },
             condition_note: Some(item.condition_note.clone()),
             tags: Some(item.tags.clone()),
-        })?;
+        
+            platform_id: if parent_id.is_none() { target_platform_id } else { None },
+    })?;
         if item.content_kind == CaptureContentKind::PureImage {
             attach(db, &item, content, node.id)?;
             result.attached_image_count += 1;

@@ -32,6 +32,8 @@ fn create(db: &Database, parent_id: Option<i64>, title: &str) -> NodeSummary {
     db.create_node(CreateNodeInput {
         layout_columns: None,
         parent_id, title: title.into(), condition_note: None, tags: None, kind: None,
+    
+        platform_id: None,
     }).unwrap()
 }
 
@@ -43,6 +45,8 @@ fn create_parallel(db: &Database, parent_id: i64, title: &str) -> NodeSummary {
         condition_note: None,
         tags: None,
         kind: Some(NodeKind::Parallel),
+    
+        platform_id: None,
     }).unwrap()
 }
 
@@ -54,6 +58,8 @@ fn create_tagged(db: &Database, parent_id: Option<i64>, title: &str, tags: &[&st
         condition_note: None,
         tags: Some(tags.iter().map(|tag| (*tag).to_owned()).collect()),
         kind: None,
+    
+        platform_id: None,
     }).unwrap()
 }
 
@@ -84,10 +90,14 @@ fn node_layout_columns_validate_and_survive_updates_and_subtree_duplication() {
     let create_child = |layout_columns| db.create_node(CreateNodeInput {
         parent_id: Some(root.id), title: "Child".into(), kind: None, condition_note: None,
         tags: None, layout_columns: Some(layout_columns),
+    
+        platform_id: None,
     });
     let update_root = |layout_columns| db.update_node(UpdateNodeInput {
         id: root.id, title: None, kind: None, condition_note: Some("Updated".into()),
         tags: None, layout_columns,
+    
+        platform_id: None,
     });
     for invalid in [0, 3] {
         for error in [
@@ -143,7 +153,9 @@ fn batch_create_appends_nested_chapters_at_root_and_under_existing_parent() {
         let result = db.batch_create_nodes(BatchCreateNodesInput {
             parent_id,
             items: vec![batch_item("Chapter", 0), child, batch_item("Detail", 2), batch_item("Next", 0)],
-        }).unwrap();
+        
+        platform_id: None,
+    }).unwrap();
         assert_eq!(result.created_count, 4);
         assert!(result.warnings.is_empty());
         let nodes = db.list_nodes().unwrap();
@@ -166,6 +178,8 @@ fn batch_create_keeps_items_with_skipped_depths_as_siblings() {
     let result = db.batch_create_nodes(BatchCreateNodesInput {
         parent_id: None,
         items: vec![batch_item("Chapter", 0), batch_item("First", 2), batch_item("Second", 2)],
+    
+        platform_id: None,
     }).unwrap();
     let nodes = db.list_nodes().unwrap();
     for (sort_order, &id) in result.created_node_ids[1..].iter().enumerate() {
@@ -186,6 +200,8 @@ fn batch_create_converts_parallel_roots_and_keeps_parallel_children() {
     let result = db.batch_create_nodes(BatchCreateNodesInput {
         parent_id: None,
         items: vec![root, child],
+    
+        platform_id: None,
     }).unwrap();
     assert_eq!(result.warnings, ["「并列章节」位于根目录，已改为普通章节"]);
     let nodes = db.list_nodes().unwrap();
@@ -200,15 +216,21 @@ fn batch_create_rolls_back_on_blank_title_and_validates_nonempty_batch_parent() 
     let invalid = db.batch_create_nodes(BatchCreateNodesInput {
         parent_id: None,
         items: vec![batch_item("Valid first item", 0), batch_item(" \t ", 1)],
+    
+        platform_id: None,
     }).unwrap_err();
     assert_eq!(invalid.code, "INVALID_INPUT");
     assert!(db.list_nodes().unwrap().is_empty());
 
-    let empty = db.batch_create_nodes(BatchCreateNodesInput { parent_id: Some(100), items: vec![] }).unwrap();
+    let empty = db.batch_create_nodes(BatchCreateNodesInput { parent_id: Some(100), items: vec![],
+        platform_id: None,
+    }).unwrap();
     assert_eq!(empty.created_count, 0);
     assert!(empty.created_node_ids.is_empty() && empty.warnings.is_empty());
     assert!(db.batch_create_nodes(BatchCreateNodesInput {
         parent_id: Some(100), items: vec![batch_item("Missing parent", 0)],
+    
+        platform_id: None,
     }).is_err());
     assert!(db.list_nodes().unwrap().is_empty());
 }
@@ -223,15 +245,21 @@ fn chapter_crud_reorders_and_rejects_cycles() {
     let grandchild = create(&db, Some(child.id), "Grandchild");
     let error = db.move_node(MoveNodeInput {
         id: root.id, new_parent_id: Some(grandchild.id), new_sort_order: 0,
+    
+        new_platform_id: None,
     }).unwrap_err();
     assert_eq!(error.code, "NODE_CYCLE");
     let updated = db.update_node(UpdateNodeInput {
         layout_columns: None,
         id: child.id, title: Some("Updated".into()), condition_note: Some("condition".into()),
         tags: Some(vec!["tag".into()]), kind: None,
+    
+        platform_id: None,
     }).unwrap();
     assert_eq!(updated.tags, ["tag"]);
-    let reordered = db.move_node(MoveNodeInput { id: other.id, new_parent_id: None, new_sort_order: 0 }).unwrap();
+    let reordered = db.move_node(MoveNodeInput { id: other.id, new_parent_id: None, new_sort_order: 0,
+        new_platform_id: None,
+    }).unwrap();
     assert_eq!(reordered[0].id, other.id);
     let duplicates = db.duplicate_node(root.id, true).unwrap();
     let clone = duplicates.iter().find(|n| n.title == root.title && n.id != root.id).unwrap();
@@ -260,10 +288,14 @@ fn chapter_kind_can_change_on_children_and_rejects_parallel_roots() {
         condition_note: None,
         tags: None,
         kind: Some(NodeKind::Parallel),
+    
+        platform_id: None,
     }).unwrap_err();
     let update_kind = |id, kind| db.update_node(UpdateNodeInput {
         layout_columns: None,
         id, title: None, condition_note: None, tags: None, kind,
+    
+        platform_id: None,
     });
     let rejected_update = update_kind(root.id, Some(NodeKind::Parallel)).unwrap_err();
     for error in [rejected_create, rejected_update] {
@@ -316,7 +348,9 @@ fn moving_parallel_chapter_preserves_kind_under_parent_and_resets_at_root() {
     for (new_parent_id, expected) in [(Some(other.id), NodeKind::Parallel), (None, NodeKind::Normal)] {
         let chapters = db.move_node(MoveNodeInput {
             id: parallel.id, new_parent_id, new_sort_order: 0,
-        }).unwrap();
+        
+        new_platform_id: None,
+    }).unwrap();
         let moved = chapter_by_id(&chapters, parallel.id);
         assert_eq!(moved.parent_id, new_parent_id);
         assert_eq!(moved.kind, expected);
@@ -343,7 +377,9 @@ fn create_and_update_normalize_root_and_child_tags() {
             condition_note: None,
             tags: Some(tags.map(str::to_owned).to_vec()),
             kind: None,
-        }).unwrap();
+        
+        platform_id: None,
+    }).unwrap();
         assert_eq!(updated.tags, expected);
     }
 
@@ -354,6 +390,8 @@ fn create_and_update_normalize_root_and_child_tags() {
         condition_note: None,
         tags: None,
         kind: None,
+    
+        platform_id: None,
     }).unwrap();
     let chapters = db.list_nodes().unwrap();
     assert_eq!(chapter_by_id(&chapters, root.id).tags, ["zeta", "eta"]);
@@ -517,6 +555,8 @@ fn manual_assembly_preview_aggregates_ordered_chapters_and_reports_binding_issue
         parent_id: Some(container.id), title: "Alternative".into(),
         condition_note: Some("Uses alternative equipment".into()), tags: None,
         kind: Some(NodeKind::Parallel),
+    
+        platform_id: None,
     }).unwrap();
     let shared = assembly_variable(&db, "shared", "Model", "B");
     let preset_only = assembly_variable(&db, "preset_only", "Name", "A");
@@ -1009,7 +1049,9 @@ fn update_binding_changes_rule_mode_scope_variable_and_anchor_transactionally() 
 }
 
 fn legacy_schema() -> String {
-    let schema = SCHEMA[0].replace(",\n    layout_columns INTEGER NOT NULL DEFAULT 1 CHECK (layout_columns IN (1, 2))", "");
+    let schema = SCHEMA[0]
+        .replace(",\n    layout_columns INTEGER NOT NULL DEFAULT 1 CHECK (layout_columns IN (1, 2))", "")
+        .replace(",\n    platform_id INTEGER NULL REFERENCES platforms(id) ON DELETE CASCADE", "");
     format!("{schema}{}", FRAGMENTS_SCHEMA
         .replace("node_id INTEGER NOT NULL REFERENCES", "node_id INTEGER NOT NULL UNIQUE REFERENCES")
         .replace("    lang TEXT NOT NULL DEFAULT 'zh',\n", "")
@@ -1286,6 +1328,8 @@ fn backup_preserves_parallel_chapters_and_rejects_invalid_kinds() {
     let parallel = create_parallel(&db, root.id, "Alternative");
     db.update_node(UpdateNodeInput {
         id: parallel.id, layout_columns: Some(2), title: None, kind: None, condition_note: None, tags: None,
+    
+        platform_id: None,
     }).unwrap();
     let backup_path = dir.path().join("backup.zip");
     db.export_backup_zip(&backup_path).unwrap();
@@ -1716,6 +1760,8 @@ fn assembly_language_selection_reports_missing_and_used_fallbacks_in_requested_o
     let english = create(&db, None, "English");
     db.update_node(UpdateNodeInput {
         id: english.id, layout_columns: Some(2), title: None, kind: None, condition_note: None, tags: None,
+    
+        platform_id: None,
     }).unwrap();
     let missing = create(&db, None, "Empty");
     db.save_fragment(fallback.id, br"{\rtf1 Default content}", None, vec![], vec![]).unwrap();
@@ -1741,4 +1787,200 @@ fn assembly_language_selection_reports_missing_and_used_fallbacks_in_requested_o
         assert_eq!(rendered.chapters.iter().map(|c| c.layout_columns).collect::<Vec<_>>(),
             if enabled { vec![1, 2] } else { vec![2] });
     }
+}
+
+#[test]
+fn platform_crud_reorder_cross_platform_moves_and_safe_delete() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("platforms.db")).unwrap();
+    let initial = db.list_platforms().unwrap();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].name, "默认平台");
+    assert!(initial[0].is_default);
+    let default_id = initial[0].id;
+
+    // Cannot delete last remaining platform
+    assert!(db.delete_platform(DeletePlatformInput {
+        id: default_id,
+        migrate_to_platform_id: None,
+        delete_nodes: true,
+    }).is_err());
+
+    // Create two custom parallel platforms
+    let te = db.create_platform(CreatePlatformInput {
+        name: "TE系列平台".into(),
+        code: Some("TE".into()),
+        description: Some("出口主力平台".into()),
+        color: Some("violet".into()),
+        is_default: Some(false),
+    }).unwrap();
+    let tb = db.create_platform(CreatePlatformInput {
+        name: "TB系列平台".into(),
+        code: Some("TB".into()),
+        description: None,
+        color: Some("emerald".into()),
+        is_default: Some(false),
+    }).unwrap();
+
+    // Duplicate name and invalid color rejected
+    assert!(db.create_platform(CreatePlatformInput {
+        name: "TE系列平台".into(),
+        code: None,
+        description: None,
+        color: None,
+        is_default: None,
+    }).is_err());
+    assert!(db.create_platform(CreatePlatformInput {
+        name: "BadColor".into(),
+        code: None,
+        description: None,
+        color: Some("neon-pink".into()),
+        is_default: None,
+    }).is_err());
+
+    // Reorder platforms
+    let reordered = db.reorder_platforms(ReorderPlatformsInput {
+        platform_ids: vec![tb.id, default_id, te.id],
+    }).unwrap();
+    assert_eq!(reordered.iter().map(|p| p.id).collect::<Vec<_>>(), vec![tb.id, default_id, te.id]);
+
+    // Create chapters in separate parallel platforms and verify child inherits parent platform
+    let def_root = db.create_node(CreateNodeInput {
+        parent_id: None,
+        platform_id: Some(default_id),
+        kind: None,
+        layout_columns: None,
+        title: "前言".into(),
+        condition_note: None,
+        tags: None,
+    }).unwrap();
+    let te_root = db.create_node(CreateNodeInput {
+        parent_id: None,
+        platform_id: Some(te.id),
+        kind: None,
+        layout_columns: None,
+        title: "一、安全操作".into(),
+        condition_note: None,
+        tags: None,
+    }).unwrap();
+    let te_child = db.create_node(CreateNodeInput {
+        parent_id: Some(te_root.id),
+        platform_id: None,
+        kind: None,
+        layout_columns: None,
+        title: "1.1 启动前检查".into(),
+        condition_note: None,
+        tags: None,
+    }).unwrap();
+    assert_eq!(te_root.platform_id, te.id);
+    assert_eq!(te_child.platform_id, te.id);
+    // Reject explicit platform mismatch on child create
+    assert!(db.create_node(CreateNodeInput {
+        parent_id: Some(te_root.id),
+        platform_id: Some(tb.id),
+        kind: None,
+        layout_columns: None,
+        title: "Mismatch".into(),
+        condition_note: None,
+        tags: None,
+    }).is_err());
+
+    // Batch create into TB platform
+    let batch = db.batch_create_nodes(BatchCreateNodesInput {
+        parent_id: None,
+        platform_id: Some(tb.id),
+        items: vec![
+            BatchCreateNodeItemInput { title: "TB章1".into(), depth: 0, kind: None, tags: None, condition_note: None },
+            BatchCreateNodeItemInput { title: "TB节1.1".into(), depth: 1, kind: None, tags: None, condition_note: None },
+        ],
+    }).unwrap();
+    assert_eq!(batch.created_count, 2);
+    let nodes = db.list_nodes().unwrap();
+    assert!(batch.created_node_ids.iter().all(|id| nodes.iter().find(|n| n.id == *id).unwrap().platform_id == tb.id));
+
+    // Move TE subtree into TB platform via move_node
+    let after_move = db.move_node(MoveNodeInput {
+        id: te_root.id,
+        new_parent_id: None,
+        new_platform_id: Some(tb.id),
+        new_sort_order: 0,
+    }).unwrap();
+    assert_eq!(after_move.iter().find(|n| n.id == te_root.id).unwrap().platform_id, tb.id);
+    assert_eq!(after_move.iter().find(|n| n.id == te_child.id).unwrap().platform_id, tb.id);
+    assert_eq!(after_move.iter().find(|n| n.id == te_root.id).unwrap().sort_order, 0);
+
+    // Switch root platform via update_node back to TE (updates child too)
+    let updated = db.update_node(UpdateNodeInput {
+        id: te_root.id,
+        platform_id: Some(te.id),
+        kind: None,
+        layout_columns: None,
+        title: None,
+        condition_note: None,
+        tags: None,
+    }).unwrap();
+    assert_eq!(updated.platform_id, te.id);
+    assert_eq!(db.list_nodes().unwrap().iter().find(|n| n.id == te_child.id).unwrap().platform_id, te.id);
+
+    // Non-empty platform delete without strategy must fail
+    assert!(db.delete_platform(DeletePlatformInput {
+        id: te.id,
+        migrate_to_platform_id: None,
+        delete_nodes: false,
+    }).is_err());
+
+    // Delete TE with migration to default platform
+    let after_migrate = db.delete_platform(DeletePlatformInput {
+        id: te.id,
+        migrate_to_platform_id: Some(default_id),
+        delete_nodes: false,
+    }).unwrap();
+    assert!(!after_migrate.iter().any(|p| p.id == te.id));
+    let migrated_nodes = db.list_nodes().unwrap();
+    assert_eq!(migrated_nodes.iter().find(|n| n.id == te_root.id).unwrap().platform_id, default_id);
+    assert_eq!(migrated_nodes.iter().find(|n| n.id == te_child.id).unwrap().platform_id, default_id);
+    assert_eq!(migrated_nodes.iter().find(|n| n.id == def_root.id).unwrap().sort_order, 0);
+    assert_eq!(migrated_nodes.iter().find(|n| n.id == te_root.id).unwrap().sort_order, 1);
+
+    // Backup round-trip preserves multiple platforms
+    let backup_path = dir.path().join("platforms-backup.zip");
+    db.export_backup_zip(&backup_path).unwrap();
+    let mut restored = Database::open(&dir.path().join("restored.db")).unwrap();
+    restored.import_backup_zip(&backup_path).unwrap();
+    assert_eq!(restored.list_platforms().unwrap().len(), 2);
+
+    // Delete TB with cascade delete_nodes cleans up TB chapters
+    let remaining = db.delete_platform(DeletePlatformInput {
+        id: tb.id,
+        migrate_to_platform_id: None,
+        delete_nodes: true,
+    }).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert!(db.list_nodes().unwrap().iter().all(|n| n.platform_id == default_id));
+}
+
+#[test]
+fn legacy_database_without_platforms_migrates_idempotently() {
+    let dir = TestDir::new();
+    let db_path = dir.path().join("legacy-no-platform.db");
+    {
+        let db = Database::open(&db_path).unwrap();
+        create(&db, None, "Legacy Root");
+    }
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DROP INDEX IF EXISTS idx_nodes_platform_parent_sort;
+             ALTER TABLE nodes DROP COLUMN platform_id;
+             DROP TABLE platforms;",
+        ).unwrap();
+    }
+    let reopened = Database::open(&db_path).unwrap();
+    let platforms = reopened.list_platforms().unwrap();
+    assert_eq!(platforms.len(), 1);
+    assert_eq!(platforms[0].name, "默认平台");
+    assert_eq!(platforms[0].node_count, 1);
+    let nodes = reopened.list_nodes().unwrap();
+    assert_eq!(nodes[0].platform_id, platforms[0].id);
 }

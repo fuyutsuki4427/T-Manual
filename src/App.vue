@@ -25,14 +25,18 @@ import type {
   ContinuousCaptureStateDto,
   CopyQueueItem,
   CreateNodeInput,
+  CreatePlatformInput,
+  DeletePlatformInput,
   FragmentDetail,
   LanguageDto,
   MatchHighlightDto,
   NodeSummary,
+  PlatformDto,
   PresetDto,
   RenderPreviewResult,
   UpdateBindingInput,
   UpdateNodeInput,
+  UpdatePlatformInput,
   UpsertLanguageInput,
   LayoutColumns,
   UpsertVariableInput,
@@ -55,6 +59,7 @@ import ConfirmModal from './components/ConfirmModal.vue';
 import ContinuousCaptureWorkbench from './components/ContinuousCaptureWorkbench.vue';
 import TocImportModal from './components/TocImportModal.vue';
 import LanguageManagerModal from './components/LanguageManagerModal.vue';
+import PlatformManagerModal from './components/PlatformManagerModal.vue';
 
 const props = defineProps<{ workspaceId?: string; suspended?: boolean }>();
 const emit = defineEmits<{ 'open-workspace': [id: string]; 'close-workspace': [] }>();
@@ -67,9 +72,11 @@ provideWorkspaceApi(computed(() => api));
 const appInfo = ref<AppInfo | null>(null);
 const { wordPageLayout } = useWordPageLayout();
 const nodes = ref<NodeSummary[]>([]);
+const platforms = ref<PlatformDto[]>([]);
 const variables = ref<VariableDefDto[]>([]);
 const presets = ref<PresetDto[]>([]);
 const languages = ref<LanguageDto[]>([]);
+const activePlatformId = ref<number | null>(null);
 
 const ACTIVE_LANG_STORAGE_KEY = 't-manual:active-lang:v1';
 function loadSavedLang(): string {
@@ -117,7 +124,10 @@ const presetModalOpen = ref(false);
 const backupModalOpen = ref(false);
 const captureWorkbenchOpen = ref(false);
 const tocImportModalOpen = ref(false);
+const tocImportInitialPlatformId = ref<number | null>(null);
 const languageModalOpen = ref(false);
+const platformModalOpen = ref(false);
+const platformEditId = ref<number | null>(null);
 const continuousCaptureState = ref<ContinuousCaptureStateDto | null>(null);
 let unlistenCaptureUpdated: UnlistenFn | null = null;
 let unlistenCaptureOpenWorkbench: UnlistenFn | null = null;
@@ -301,17 +311,23 @@ async function refreshGlobalState() {
   if (langList.length > 0 && !langList.some((l) => l.code === activeLang.value)) {
     activeLang.value = langList.find((l) => l.isDefault)?.code ?? langList[0].code;
   }
-  const [info, nodeList, varList, presetList] = await Promise.all([
+  const [info, platformList, nodeList, varList, presetList] = await Promise.all([
     api.getAppInfo(),
+    api.listPlatforms(),
     api.listNodes(activeLang.value),
     api.listVariables(),
     api.listPresets(),
   ]);
   appInfo.value = info;
+  platforms.value = platformList;
   nodes.value = nodeList;
   variables.value = varList;
   presets.value = presetList;
   project.refreshTasks();
+
+  if (activePlatformId.value !== null && !platformList.some((p) => p.id === activePlatformId.value)) {
+    activePlatformId.value = null;
+  }
 
   if (activePresetId.value !== null && !presetList.some((p) => p.id === activePresetId.value)) {
     activePresetId.value = presetList[0]?.id ?? null;
@@ -477,6 +493,63 @@ watch(activePresetId, () => {
   refreshRenderPreview();
 }, { flush: 'sync' });
 
+// ==================== Platform Actions ====================
+
+function openPlatformManager(editId?: number | null) {
+  platformEditId.value = editId ?? null;
+  platformModalOpen.value = true;
+}
+
+function openTocImportModal(platformId?: number | null) {
+  tocImportInitialPlatformId.value = platformId ?? activePlatformId.value;
+  tocImportModalOpen.value = true;
+}
+
+async function handleCreatePlatform(input: CreatePlatformInput) {
+  try {
+    const created = await api.createPlatform(input);
+    await refreshGlobalState();
+    notify(`已创建平台文件夹「${created.name}」`, 'success');
+  } catch (err) {
+    notify(`创建平台失败：${formatError(err)}`, 'error');
+  }
+}
+
+async function handleUpdatePlatform(input: UpdatePlatformInput) {
+  try {
+    const updated = await api.updatePlatform(input);
+    await refreshGlobalState();
+    notify(`平台「${updated.name}」已更新`, 'success');
+  } catch (err) {
+    notify(`更新平台失败：${formatError(err)}`, 'error');
+  }
+}
+
+async function handleReorderPlatforms(platformIds: number[]) {
+  try {
+    platforms.value = await api.reorderPlatforms({ platformIds });
+  } catch (err) {
+    notify(`调整平台顺序失败：${formatError(err)}`, 'error');
+  }
+}
+
+async function handleDeletePlatform(input: DeletePlatformInput) {
+  try {
+    if (workspaceId && !(await project.flush())) return;
+    await api.deletePlatform(input);
+    if (activePlatformId.value === input.id) {
+      activePlatformId.value = null;
+    }
+    await refreshGlobalState();
+    notify(
+      input.migrateToPlatformId != null ? '章节已迁移并删除原平台' : '平台文件夹已删除',
+      'info'
+    );
+  } catch (err) {
+    notify(`删除平台失败：${formatError(err)}`, 'error');
+  }
+}
+
 // ==================== Tree Actions ====================
 
 async function handleCreateNode(input: CreateNodeInput) {
@@ -520,10 +593,15 @@ async function handleUpdateNodeColumns(payload: { nodeId: number; layoutColumns:
   }
 }
 
-async function handleMoveNode(payload: { id: number; newParentId: number | null; newSortOrder: number }) {
+async function handleMoveNode(payload: { id: number; newParentId: number | null; newPlatformId?: number | null; newSortOrder: number }) {
   try {
     await api.moveNode(payload);
-    nodes.value = await api.listNodes(activeLang.value);
+    const [platformList, nodeList] = await Promise.all([
+      api.listPlatforms(),
+      api.listNodes(activeLang.value),
+    ]);
+    platforms.value = platformList;
+    nodes.value = nodeList;
   } catch (err) {
     notify(`移动节点失败：${formatError(err)}`, 'error');
   }
@@ -1101,6 +1179,21 @@ async function handleQuickOpenWord() {
 
 // ==================== Ordered Copy Queue ====================
 
+function buildCopyQueueItem(node: NodeSummary): CopyQueueItem {
+  const showPlatform = platforms.value.length > 1;
+  const platform = showPlatform ? platforms.value.find((p) => p.id === node.platformId) : null;
+  return {
+    nodeId: node.id,
+    title: node.title,
+    conditionNote: node.conditionNote,
+    platformId: platform?.id,
+    platformName: platform ? (platform.code || platform.name) : undefined,
+    platformColor: platform?.color,
+    copied: false,
+    lastCopiedAt: null,
+  };
+}
+
 function handleEnqueueNodes(nodeIds: number[]) {
   const existingSet = new Set(copyQueue.value.map((i) => i.nodeId));
   let added = 0;
@@ -1108,13 +1201,7 @@ function handleEnqueueNodes(nodeIds: number[]) {
     if (existingSet.has(id)) continue;
     const node = nodes.value.find((n) => n.id === id);
     if (node && node.hasFragment) {
-      copyQueue.value.push({
-        nodeId: node.id,
-        title: node.title,
-        conditionNote: node.conditionNote,
-        copied: false,
-        lastCopiedAt: null,
-      });
+      copyQueue.value.push(buildCopyQueueItem(node));
       added++;
     }
   }
@@ -1138,13 +1225,7 @@ function handleReplaceCopyQueueFromAssembly(nodeIds: number[]) {
     seen.add(id);
     const node = nodes.value.find((n) => n.id === id);
     if (node && node.hasFragment) {
-      nextQueue.push({
-        nodeId: node.id,
-        title: node.title,
-        conditionNote: node.conditionNote,
-        copied: false,
-        lastCopiedAt: null,
-      });
+      nextQueue.push(buildCopyQueueItem(node));
     }
   }
   copyQueue.value = nextQueue;
@@ -1558,17 +1639,21 @@ onBeforeUnmount(() => {
         @update-gap-note="project.editGap"
         @delete-gap-note="project.deleteNote"
         @create-node-from-gap="project.insertChapter"
-        @open-toc-import="tocImportModalOpen = true"
+        @open-toc-import="openTocImportModal(null)"
       />
       <ChapterTree
         v-else-if="!workspaceId"
         ref="treeRef"
         :style="{ width: `${panelWidths.left}px` }"
         :nodes="nodes"
+        :platforms="platforms"
+        :active-platform-id="activePlatformId"
         :selected-node-id="selectedNodeId"
         :languages="languages"
         :active-lang="activeLang"
         @select="selectedNodeId = $event"
+        @select-platform="activePlatformId = $event"
+        @open-platform-manager="openPlatformManager"
         @create-node="handleCreateNode"
         @update-node="handleUpdateNode"
         @move-node="handleMoveNode"
@@ -1578,7 +1663,7 @@ onBeforeUnmount(() => {
         @rename-tag="handleRenameTag"
         @delete-tag="handleDeleteTag"
         @modal-open-change="treeModalOpen = $event"
-        @open-toc-import="tocImportModalOpen = true"
+        @open-toc-import="openTocImportModal"
       />
 
       <!-- Left / Center Resizable Splitter -->
@@ -1613,8 +1698,9 @@ onBeforeUnmount(() => {
           :render-preview="renderPreview"
           :rebind-target-binding-id="rebindTargetBindingId"
           :loading="loading"
-          :editor-active="activeView === 'editor' && !presetModalOpen && !backupModalOpen && !confirmState.open && !queueOpen && !treeModalOpen && !tocImportModalOpen && !languageModalOpen"
+          :editor-active="activeView === 'editor' && !presetModalOpen && !backupModalOpen && !confirmState.open && !queueOpen && !treeModalOpen && !tocImportModalOpen && !languageModalOpen && !platformModalOpen"
           :languages="languages"
+          :platforms="platforms"
           :active-lang="activeLang"
           :reference-fragment="referenceFragment"
           @capture-clipboard="handleCaptureClipboard"
@@ -1687,6 +1773,7 @@ onBeforeUnmount(() => {
       :active-preset-id="activePresetId"
       :overrides="overrides"
       :languages="languages"
+      :platforms="platforms"
       :active-lang="activeLang"
       @change-preset="activePresetId = $event"
       @change-lang="handleSelectLang"
@@ -1754,6 +1841,8 @@ onBeforeUnmount(() => {
       :existing-nodes="nodes"
       :selected-node-id="selectedNodeId"
       :languages="languages"
+      :platforms="platforms"
+      :active-platform-id="activePlatformId"
       :active-lang="activeLang"
       @close="captureWorkbenchOpen = false"
       @state-changed="continuousCaptureState = $event"
@@ -1771,11 +1860,24 @@ onBeforeUnmount(() => {
       @select="handleSelectLang($event); languageModalOpen = false"
     />
 
+    <PlatformManagerModal
+      :open="platformModalOpen"
+      :platforms="platforms"
+      :initial-edit-id="platformEditId"
+      @close="platformModalOpen = false"
+      @create="handleCreatePlatform"
+      @update="handleUpdatePlatform"
+      @reorder="handleReorderPlatforms"
+      @delete="handleDeletePlatform"
+    />
+
     <TocImportModal
       :open="tocImportModalOpen"
       :target="api.target"
       :existing-nodes="nodes"
       :selected-node-id="selectedNodeId"
+      :platforms="platforms"
+      :initial-platform-id="tocImportInitialPlatformId"
       @close="tocImportModalOpen = false"
       @imported="handleTocImported"
       @notify="notify($event.text, $event.kind)"

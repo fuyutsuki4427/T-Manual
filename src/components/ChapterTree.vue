@@ -6,11 +6,13 @@ import {
   CornerDownRight,
   Eye,
   EyeOff,
+  FolderKanban,
   FolderPlus,
   GitBranch,
   GripVertical,
   ListChecks,
   ListTree,
+  Plus,
   Search,
   SlidersHorizontal,
   Tag,
@@ -22,18 +24,23 @@ import type {
   LayoutColumns,
   NodeKind,
   NodeSummary,
+  PlatformDto,
   TreeNode,
   UpdateNodeInput,
 } from '../types/api';
+import { getPlatformTheme } from '../utils/platforms';
 import { normalizeLayoutColumns } from '../utils/wordLayout';
 import { normalizeTags, tagBadgeStyle } from '../utils/tags';
 import TreeNodeItem from './TreeNodeItem.vue';
 import ChapterNodeModal, { type ChapterNodeModalInitial } from './tree/ChapterNodeModal.vue';
 import ChapterQuickTagModal from './tree/ChapterQuickTagModal.vue';
 import GlobalTagManagerModal from './tree/GlobalTagManagerModal.vue';
+import PlatformFolderCard from './tree/PlatformFolderCard.vue';
 
 const props = defineProps<{
   nodes: NodeSummary[];
+  platforms: PlatformDto[];
+  activePlatformId: number | null;
   selectedNodeId: number | null;
   languages?: LanguageDto[];
   activeLang?: string;
@@ -41,22 +48,57 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'select', id: number): void;
+  (e: 'select-platform', platformId: number | null): void;
+  (e: 'open-platform-manager', editPlatformId?: number | null): void;
   (e: 'create-node', input: CreateNodeInput): void;
   (e: 'update-node', input: UpdateNodeInput): void;
-  (e: 'move-node', payload: { id: number; newParentId: number | null; newSortOrder: number }): void;
+  (e: 'move-node', payload: { id: number; newParentId: number | null; newPlatformId?: number | null; newSortOrder: number }): void;
   (e: 'duplicate-node', id: number, includeChildren: boolean): void;
   (e: 'delete-node', id: number): void;
   (e: 'enqueue-nodes', nodeIds: number[]): void;
   (e: 'rename-tag', oldTag: string, newTag: string): void;
   (e: 'delete-tag', tag: string): void;
   (e: 'modal-open-change', open: boolean): void;
-  (e: 'open-toc-import'): void;
+  (e: 'open-toc-import', platformId?: number | null): void;
 }>();
 
 const LONG_PRESS_MS = 250;
 const MOVE_CANCEL_PX = 6;
 const AUTO_EXPAND_MS = 550;
 const SIDEBAR_TAG_PREFS_KEY = 't-manual:sidebar-tag-prefs:v1';
+const COLLAPSED_PLATFORMS_KEY = 't-manual:collapsed-platforms:v1';
+
+function loadCollapsedPlatforms(): number[] {
+  try {
+    const raw = window.localStorage.getItem(COLLAPSED_PLATFORMS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((id): id is number => typeof id === 'number') : [];
+  } catch {
+    return [];
+  }
+}
+
+const collapsedPlatformIds = reactive(new Set<number>(loadCollapsedPlatforms()));
+
+function saveCollapsedPlatforms() {
+  try {
+    window.localStorage.setItem(COLLAPSED_PLATFORMS_KEY, JSON.stringify(Array.from(collapsedPlatformIds)));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function togglePlatformExpand(platformId: number) {
+  if (collapsedPlatformIds.has(platformId)) collapsedPlatformIds.delete(platformId);
+  else collapsedPlatformIds.add(platformId);
+  saveCollapsedPlatforms();
+}
+
+function isPlatformExpanded(platformId: number): boolean {
+  if (props.activePlatformId === platformId) return true;
+  return !collapsedPlatformIds.has(platformId);
+}
 
 function loadTagPrefs(): { filterExpanded: boolean; showNodeTags: boolean } {
   try {
@@ -97,8 +139,9 @@ const treeScrollRef = ref<HTMLElement | null>(null);
 
 // Long-press pointer drag state
 type DropTarget =
-  | { type: 'node'; targetId: number; targetTitle: string; position: 'before' | 'inside' | 'after' }
-  | { type: 'root-end' };
+  | { type: 'node'; targetId: number; targetTitle: string; targetPlatformId: number; position: 'before' | 'inside' | 'after' }
+  | { type: 'platform-inside'; platformId: number; platformName: string }
+  | { type: 'platform-end'; platformId: number; platformName: string };
 
 const pressingNodeId = ref<number | null>(null);
 const dragState = reactive({
@@ -116,6 +159,7 @@ let pressCandidate: TreeNode | null = null;
 let longPressTimer: ReturnType<typeof setTimeout> | null = null;
 let autoExpandTimer: ReturnType<typeof setTimeout> | null = null;
 let autoExpandNodeId: number | null = null;
+let autoExpandPlatformId: number | null = null;
 let autoScrollRaf: number | null = null;
 let blockedTargetIds = new Set<number>();
 let suppressedClickUntil = 0;
@@ -273,6 +317,66 @@ function filterTree(
 
 const visibleTree = computed(() => filterTree(treeRoots.value, searchQuery.value.trim().toLowerCase()));
 
+const defaultPlatformId = computed(
+  () => props.platforms.find((p) => p.isDefault)?.id ?? props.platforms[0]?.id ?? null,
+);
+
+const platformById = computed(() => {
+  const map = new Map<number, PlatformDto>();
+  for (const p of props.platforms) map.set(p.id, p);
+  return map;
+});
+
+function countTreeNodes(list: TreeNode[]): number {
+  let count = 0;
+  for (const item of list) {
+    count += 1 + countTreeNodes(item.children);
+  }
+  return count;
+}
+
+const totalNodeCountByPlatform = computed(() => {
+  const counts = new Map<number, number>();
+  const fallbackId = defaultPlatformId.value;
+  for (const n of props.nodes) {
+    const pid = platformById.value.has(n.platformId) ? n.platformId : (fallbackId ?? n.platformId);
+    counts.set(pid, (counts.get(pid) ?? 0) + 1);
+  }
+  return counts;
+});
+
+const displayedPlatforms = computed<PlatformDto[]>(() => {
+  if (props.activePlatformId !== null) {
+    const match = props.platforms.find((p) => p.id === props.activePlatformId);
+    if (match) return [match];
+  }
+  return props.platforms;
+});
+
+const platformGroups = computed(() => {
+  const fallbackId = defaultPlatformId.value;
+  const visibleByPlatform = new Map<number, TreeNode[]>();
+  for (const root of visibleTree.value) {
+    const pid = platformById.value.has(root.platformId) ? root.platformId : (fallbackId ?? root.platformId);
+    const list = visibleByPlatform.get(pid) ?? [];
+    list.push(root);
+    visibleByPlatform.set(pid, list);
+  }
+  return displayedPlatforms.value.map((platform) => {
+    const roots = visibleByPlatform.get(platform.id) ?? [];
+    return {
+      platform,
+      roots,
+      totalCount: totalNodeCountByPlatform.value.get(platform.id) ?? 0,
+      visibleCount: countTreeNodes(roots),
+    };
+  });
+});
+
+const totalVisibleNodes = computed(() =>
+  platformGroups.value.reduce((sum, g) => sum + g.visibleCount, 0),
+);
+
 const dropTargetNodeId = computed(() =>
   dropTarget.value?.type === 'node' ? dropTarget.value.targetId : null
 );
@@ -281,17 +385,21 @@ const dropTargetPosition = computed(() =>
 );
 
 const dragHintText = computed(() => {
-  if (!dropTarget.value) return '拖至左侧章节目录松手放置（Esc 取消）';
-  if (dropTarget.value.type === 'root-end') {
-    const source = dragState.sourceId !== null ? nodeById.value.get(dragState.sourceId) : null;
-    return source?.kind === 'parallel'
-      ? '移至根目录末尾（转为常规根章节）'
-      : '移至根目录末尾';
+  if (!dropTarget.value) return '拖至任意平台文件夹或章节松手放置（Esc 取消）';
+  const source = dragState.sourceId !== null ? nodeById.value.get(dragState.sourceId) : null;
+  if (dropTarget.value.type === 'platform-inside' || dropTarget.value.type === 'platform-end') {
+    const suffix = source?.kind === 'parallel' ? '（转为常规根章节）' : '';
+    return `移入「${dropTarget.value.platformName}」根目录${suffix}`;
   }
   const name = dropTarget.value.targetTitle;
-  if (dropTarget.value.position === 'before') return `插到「${name}」上方`;
-  if (dropTarget.value.position === 'after') return `插到「${name}」下方`;
-  return `放入「${name}」作为下一级章节`;
+  const targetPlatform = platformById.value.get(dropTarget.value.targetPlatformId);
+  const crossHint =
+    source && targetPlatform && source.platformId !== targetPlatform.id
+      ? `（跨平台至 ${targetPlatform.name}）`
+      : '';
+  if (dropTarget.value.position === 'before') return `插到「${name}」上方${crossHint}`;
+  if (dropTarget.value.position === 'after') return `插到「${name}」下方${crossHint}`;
+  return `放入「${name}」作为下一级章节${crossHint}`;
 });
 
 function collectSubtreeIds(rootId: number): Set<number> {
@@ -315,6 +423,7 @@ function clearAutoExpand() {
     autoExpandTimer = null;
   }
   autoExpandNodeId = null;
+  autoExpandPlatformId = null;
 }
 
 function scheduleAutoExpand(nodeId: number) {
@@ -326,6 +435,19 @@ function scheduleAutoExpand(nodeId: number) {
     expandedIds.add(nodeId);
     autoExpandTimer = null;
     autoExpandNodeId = null;
+  }, AUTO_EXPAND_MS);
+}
+
+function scheduleAutoExpandPlatform(platformId: number) {
+  if (autoExpandPlatformId === platformId) return;
+  clearAutoExpand();
+  if (isPlatformExpanded(platformId)) return;
+  autoExpandPlatformId = platformId;
+  autoExpandTimer = setTimeout(() => {
+    collapsedPlatformIds.delete(platformId);
+    saveCollapsedPlatforms();
+    autoExpandTimer = null;
+    autoExpandPlatformId = null;
   }, AUTO_EXPAND_MS);
 }
 
@@ -388,13 +510,46 @@ function updateDropTarget(clientX: number, clientY: number) {
     return;
   }
 
-  const rows = Array.from(container.querySelectorAll<HTMLElement>('[data-tree-row-id]'));
-  if (rows.length === 0) {
-    dropTarget.value = null;
-    clearAutoExpand();
-    return;
+  // 1. Check platform folder headers (cross-platform drop into platform root)
+  const platformHeaders = Array.from(container.querySelectorAll<HTMLElement>('[data-platform-drop-id]'));
+  for (const header of platformHeaders) {
+    const r = header.getBoundingClientRect();
+    if (clientY >= r.top && clientY <= r.bottom) {
+      const platformId = Number(header.dataset.platformDropId);
+      const platform = platformById.value.get(platformId);
+      if (platform) {
+        scheduleAutoExpandPlatform(platformId);
+        dropTarget.value = {
+          type: 'platform-inside',
+          platformId,
+          platformName: platform.name,
+        };
+        return;
+      }
+    }
   }
 
+  // 2. Check platform end / empty drop zones
+  const platformEnds = Array.from(container.querySelectorAll<HTMLElement>('[data-platform-end-id]'));
+  for (const zone of platformEnds) {
+    const r = zone.getBoundingClientRect();
+    if (clientY >= r.top && clientY <= r.bottom) {
+      const platformId = Number(zone.dataset.platformEndId);
+      const platform = platformById.value.get(platformId);
+      if (platform) {
+        clearAutoExpand();
+        dropTarget.value = {
+          type: 'platform-end',
+          platformId,
+          platformName: platform.name,
+        };
+        return;
+      }
+    }
+  }
+
+  // 3. Check individual chapter rows
+  const rows = Array.from(container.querySelectorAll<HTMLElement>('[data-tree-row-id]'));
   let matchedRow: HTMLElement | null = null;
   let matchedRect: DOMRect | null = null;
   for (const row of rows) {
@@ -432,32 +587,25 @@ function updateDropTarget(clientX: number, clientY: number) {
       type: 'node',
       targetId: rowId,
       targetTitle: targetNode.title,
+      targetPlatformId: targetNode.platformId,
       position,
     };
     return;
   }
 
   clearAutoExpand();
-  const firstRow = rows[0];
-  const lastRow = rows[rows.length - 1];
-  const firstRect = firstRow.getBoundingClientRect();
-  const lastRect = lastRow.getBoundingClientRect();
-
-  if (clientY < firstRect.top) {
-    const firstId = Number(firstRow.dataset.treeRowId);
-    const firstNode = nodeById.value.get(firstId);
-    if (firstNode && !blockedTargetIds.has(firstId)) {
+  const lastGroup = platformGroups.value[platformGroups.value.length - 1];
+  if (lastGroup) {
+    const cards = Array.from(container.querySelectorAll<HTMLElement>('[data-platform-card-id]'));
+    const lastCard = cards[cards.length - 1];
+    if (lastCard && clientY > lastCard.getBoundingClientRect().bottom) {
       dropTarget.value = {
-        type: 'node',
-        targetId: firstId,
-        targetTitle: firstNode.title,
-        position: 'before',
+        type: 'platform-end',
+        platformId: lastGroup.platform.id,
+        platformName: lastGroup.platform.name,
       };
       return;
     }
-  } else if (clientY > lastRect.bottom) {
-    dropTarget.value = { type: 'root-end' };
-    return;
   }
 
   dropTarget.value = null;
@@ -489,13 +637,16 @@ function commitDrop() {
   const target = dropTarget.value;
   if (sourceId === null || !target) return;
 
-  if (target.type === 'root-end') {
+  if (target.type === 'platform-inside' || target.type === 'platform-end') {
+    collapsedPlatformIds.delete(target.platformId);
+    saveCollapsedPlatforms();
     const rootSiblings = props.nodes
-      .filter((n) => n.parentId === null && n.id !== sourceId)
+      .filter((n) => n.parentId === null && n.platformId === target.platformId && n.id !== sourceId)
       .sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
     emit('move-node', {
       id: sourceId,
       newParentId: null,
+      newPlatformId: target.platformId,
       newSortOrder: rootSiblings.length,
     });
     return;
@@ -512,17 +663,24 @@ function commitDrop() {
     emit('move-node', {
       id: sourceId,
       newParentId: targetNode.id,
+      newPlatformId: targetNode.platformId,
       newSortOrder: childCount,
     });
   } else {
     const siblings = props.nodes
-      .filter((n) => n.parentId === targetNode.parentId && n.id !== sourceId)
+      .filter(
+        (n) =>
+          n.parentId === targetNode.parentId &&
+          n.platformId === targetNode.platformId &&
+          n.id !== sourceId
+      )
       .sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
     const idx = siblings.findIndex((n) => n.id === targetNode.id);
     const newOrder = target.position === 'before' ? Math.max(0, idx) : idx + 1;
     emit('move-node', {
       id: sourceId,
       newParentId: targetNode.parentId,
+      newPlatformId: targetNode.platformId,
       newSortOrder: newOrder,
     });
   }
@@ -678,12 +836,19 @@ function resetAllFilters() {
   selectedTags.clear();
 }
 
-function openCreateModal(parentId: number | null, kind: NodeKind = 'normal') {
+function openCreateModal(parentId: number | null, kind: NodeKind = 'normal', platformId?: number | null) {
   closeAddMenu();
+  const parentNode = parentId !== null ? nodeById.value.get(parentId) : null;
+  const resolvedPlatformId =
+    parentNode?.platformId ??
+    platformId ??
+    props.activePlatformId ??
+    defaultPlatformId.value;
   modalInitial.value = {
     mode: 'create',
     id: 0,
     parentId,
+    platformId: resolvedPlatformId,
     kind: parentId === null ? 'normal' : kind,
     layoutColumns: 1,
     title: '',
@@ -699,6 +864,7 @@ function openEditModal(node: TreeNode) {
     mode: 'edit',
     id: node.id,
     parentId: node.parentId,
+    platformId: node.platformId,
     kind: node.parentId === null ? 'normal' : node.kind,
     layoutColumns: normalizeLayoutColumns(node.layoutColumns),
     title: node.title,
@@ -712,6 +878,7 @@ function handleNodeModalSubmit(payload: {
   mode: 'create' | 'edit';
   id: number;
   parentId: number | null;
+  platformId: number | null;
   kind: NodeKind;
   layoutColumns: LayoutColumns;
   title: string;
@@ -720,8 +887,13 @@ function handleNodeModalSubmit(payload: {
 }) {
   if (payload.mode === 'create') {
     if (payload.parentId !== null) expandedIds.add(payload.parentId);
+    if (payload.platformId !== null) {
+      collapsedPlatformIds.delete(payload.platformId);
+      saveCollapsedPlatforms();
+    }
     emit('create-node', {
       parentId: payload.parentId,
+      platformId: payload.parentId === null ? payload.platformId : undefined,
       kind: payload.kind,
       layoutColumns: payload.layoutColumns,
       title: payload.title,
@@ -731,6 +903,7 @@ function handleNodeModalSubmit(payload: {
   } else {
     emit('update-node', {
       id: payload.id,
+      platformId: payload.parentId === null ? payload.platformId : undefined,
       kind: payload.kind,
       layoutColumns: payload.layoutColumns,
       title: payload.title,
@@ -776,7 +949,7 @@ function handleDelete(node: TreeNode) {
 }
 
 function enqueueSelected() {
-  // Collect checked IDs in tree traversal order!
+  // Collect checked IDs in platform -> tree traversal order!
   const ordered: number[] = [];
   function walk(list: TreeNode[]) {
     for (const n of list) {
@@ -784,7 +957,9 @@ function enqueueSelected() {
       walk(n.children);
     }
   }
-  walk(treeRoots.value);
+  for (const group of platformGroups.value) {
+    walk(group.roots);
+  }
   if (ordered.length > 0) {
     emit('enqueue-nodes', ordered);
     checkedIds.clear();
@@ -822,7 +997,7 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
             type="button"
             class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-blue-700"
             title="粘贴目录文本，自动清理点线与页码并批量生成章节树"
-            @click="emit('open-toc-import')"
+            @click="emit('open-toc-import', activePlatformId)"
           >
             <ListTree class="h-3.5 w-3.5 shrink-0" />
             导入目录
@@ -830,10 +1005,80 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
           <button
             type="button"
             class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-blue-600 px-2 py-1 text-xs font-medium text-white hover:bg-blue-700"
-            @click="openCreateModal(null)"
+            @click="openCreateModal(null, 'normal', activePlatformId)"
           >
             <FolderPlus class="h-3.5 w-3.5 shrink-0" />
             新建章
+          </button>
+        </div>
+      </div>
+
+      <!-- Platform Switcher & Quick Management Strip -->
+      <div class="rounded-xl border border-slate-200/85 bg-slate-50/80 p-2 space-y-1.5">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex min-w-0 items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+            <FolderKanban class="h-3.5 w-3.5 shrink-0 text-blue-600" />
+            <span class="truncate">平台文件夹</span>
+            <span class="rounded-full bg-white px-1.5 py-0 text-[10px] font-bold text-slate-500 ring-1 ring-slate-200/80">
+              {{ platforms.length }}
+            </span>
+          </div>
+          <button
+            type="button"
+            class="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-blue-200/90 bg-white px-1.5 py-0.5 text-[10.5px] font-semibold text-blue-700 shadow-2xs transition-colors hover:border-blue-300 hover:bg-blue-50"
+            title="新建、排序或自定义平台文件夹"
+            @click="emit('open-platform-manager', null)"
+          >
+            <Plus class="h-3 w-3" />
+            管理平台
+          </button>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-1">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-semibold transition-all"
+            :class="
+              activePlatformId === null
+                ? 'border-slate-800 bg-slate-800 text-white shadow-2xs'
+                : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:bg-slate-100/70'
+            "
+            title="并行展开全部平台文件夹"
+            @click="emit('select-platform', null)"
+          >
+            全部
+            <span
+              class="rounded px-1 text-[9.5px] font-bold tabular-nums"
+              :class="activePlatformId === null ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500'"
+            >
+              {{ nodes.length }}
+            </span>
+          </button>
+
+          <button
+            v-for="platform in platforms"
+            :key="platform.id"
+            type="button"
+            class="inline-flex max-w-[140px] items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-medium transition-all"
+            :class="
+              activePlatformId === platform.id
+                ? getPlatformTheme(platform.color).pillActive
+                : getPlatformTheme(platform.color).pillIdle
+            "
+            :title="`${platform.name}${platform.description ? ' · ' + platform.description : ''}（点击聚焦，再次点击显示全部）`"
+            @click="emit('select-platform', activePlatformId === platform.id ? null : platform.id)"
+          >
+            <span
+              class="h-1.5 w-1.5 shrink-0 rounded-full"
+              :class="activePlatformId === platform.id ? 'bg-white' : getPlatformTheme(platform.color).dot"
+            />
+            <span class="truncate">{{ platform.code || platform.name }}</span>
+            <span
+              class="shrink-0 text-[9.5px] font-semibold tabular-nums"
+              :class="activePlatformId === platform.id ? 'opacity-90' : 'text-slate-400'"
+            >
+              {{ totalNodeCountByPlatform.get(platform.id) ?? 0 }}
+            </span>
           </button>
         </div>
       </div>
@@ -1030,23 +1275,14 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
       </button>
     </div>
 
-    <!-- Tree List -->
-    <div ref="treeScrollRef" class="flex-1 overflow-x-hidden overflow-y-auto p-2 space-y-0.5" @scroll="closeAddMenu">
+    <!-- Platform Mega-Folder Tree List -->
+    <div ref="treeScrollRef" class="flex-1 overflow-x-hidden overflow-y-auto bg-slate-50/45 p-2 space-y-2.5" @scroll="closeAddMenu">
       <div
-        v-if="visibleTree.length === 0"
-        class="flex flex-col items-center justify-center py-14 text-center text-xs text-slate-400"
+        v-if="hasActiveFilters && totalVisibleNodes === 0"
+        class="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 bg-white py-10 text-center text-xs text-slate-400"
       >
         <p class="mb-2">暂无匹配的章节模板</p>
         <button
-          v-if="nodes.length === 0"
-          type="button"
-          class="rounded-md bg-blue-600 px-3 py-1.5 text-white hover:bg-blue-700"
-          @click="openCreateModal(null)"
-        >
-          + 创建第一个章节
-        </button>
-        <button
-          v-else-if="hasActiveFilters"
           type="button"
           class="rounded-md border border-slate-200 bg-white px-3 py-1.5 text-slate-600 hover:bg-slate-50"
           @click="resetAllFilters"
@@ -1054,51 +1290,66 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
           清除搜索与筛选条件
         </button>
       </div>
-      <TreeNodeItem
-        v-for="root in visibleTree"
-        :key="root.id"
-        :node="root"
-        :depth="0"
-        :selected-node-id="selectedNodeId"
-        :expanded-ids="expandedIds"
-        :select-mode="selectMode"
-        :checked-ids="checkedIds"
-        :active-tags="selectedTags"
-        :show-node-tags="showNodeTags"
-        :pressing-node-id="pressingNodeId"
-        :dragged-node-id="dragState.active ? dragState.sourceId : null"
-        :drop-target-node-id="dropTargetNodeId"
-        :drop-target-position="dropTargetPosition"
-        :languages="languages"
-        :active-lang="activeLang"
-        @select="handleSelectNode"
-        @toggle-expand="toggleExpand"
-        @toggle-check="toggleCheck"
-        @open-add-menu="openAddMenu"
-        @manage-tags="openTagEditor"
-        @edit-node="openEditModal"
-        @duplicate-node="handleDuplicate"
-        @delete-node="handleDelete"
-        @row-pointer-down="handleRowPointerDown"
-      />
 
-      <!-- Root-level drop target hint at list bottom -->
-      <div
-        v-if="dragState.active && visibleTree.length > 0"
-        class="mt-2 rounded-md border border-dashed px-2.5 py-2 text-center text-[11px] transition-colors"
-        :class="
-          dropTarget?.type === 'root-end'
-            ? 'border-blue-500 bg-blue-50 font-medium text-blue-700'
-            : 'border-slate-200 text-slate-400'
+      <PlatformFolderCard
+        v-for="group in platformGroups"
+        :key="group.platform.id"
+        :platform="group.platform"
+        :expanded="
+          hasActiveFilters && group.visibleCount > 0
+            ? true
+            : isPlatformExpanded(group.platform.id)
         "
+        :total-count="group.totalCount"
+        :visible-count="group.visibleCount"
+        :has-active-filters="hasActiveFilters"
+        :show-count-ratio="hasActiveFilters"
+        :is-focused="activePlatformId === group.platform.id"
+        :is-drag-active="dragState.active"
+        :is-drop-inside="
+          dropTarget?.type === 'platform-inside' && dropTarget.platformId === group.platform.id
+        "
+        :is-drop-end="
+          dropTarget?.type === 'platform-end' && dropTarget.platformId === group.platform.id
+        "
+        @toggle-expand="togglePlatformExpand"
+        @create-chapter="openCreateModal(null, 'normal', $event)"
+        @import-toc="emit('open-toc-import', $event)"
+        @edit-platform="emit('open-platform-manager', $event)"
       >
-        {{ dropTarget?.type === 'root-end' ? '松手移至根目录末尾' : '拖到此处可移至根目录末尾' }}
-      </div>
+        <TreeNodeItem
+          v-for="root in group.roots"
+          :key="root.id"
+          :node="root"
+          :depth="0"
+          :selected-node-id="selectedNodeId"
+          :expanded-ids="expandedIds"
+          :select-mode="selectMode"
+          :checked-ids="checkedIds"
+          :active-tags="selectedTags"
+          :show-node-tags="showNodeTags"
+          :pressing-node-id="pressingNodeId"
+          :dragged-node-id="dragState.active ? dragState.sourceId : null"
+          :drop-target-node-id="dropTargetNodeId"
+          :drop-target-position="dropTargetPosition"
+          :languages="languages"
+          :active-lang="activeLang"
+          @select="handleSelectNode"
+          @toggle-expand="toggleExpand"
+          @toggle-check="toggleCheck"
+          @open-add-menu="openAddMenu"
+          @manage-tags="openTagEditor"
+          @edit-node="openEditModal"
+          @duplicate-node="handleDuplicate"
+          @delete-node="handleDelete"
+          @row-pointer-down="handleRowPointerDown"
+        />
+      </PlatformFolderCard>
     </div>
 
     <!-- Footer Hint -->
-    <div class="border-t border-slate-100 px-3 py-2 text-[11px] text-slate-400">
-      长按章节可拖拽排序，或拖入其他章节成为子标题
+    <div class="border-t border-slate-100 bg-white px-3 py-2 text-[11px] text-slate-400">
+      长按章节可拖拽排序、嵌套，或跨平台拖入其他平台文件夹
     </div>
 
     <!-- Floating Drag Ghost -->
@@ -1159,6 +1410,7 @@ defineExpose({ expandAll, toggleTagFilter, openTagEditor });
       :open="modalOpen"
       :initial="modalInitial"
       :all-tag-stats="allTagStats"
+      :platforms="platforms"
       @close="modalOpen = false"
       @submit="handleNodeModalSubmit"
     />

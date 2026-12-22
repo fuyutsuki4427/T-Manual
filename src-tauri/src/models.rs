@@ -169,7 +169,30 @@ pub struct CommitCaptureSessionInput {
     pub target_node_id: Option<i64>,
     pub item_ids: Option<Vec<String>>,
     pub clear_committed: Option<bool>,
+    #[serde(default)]
+    pub target_platform_id: Option<i64>,
 }
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformDto {
+    pub id: i64, pub name: String, pub code: String, pub description: String, pub color: String,
+    pub sort_order: i64, pub is_default: bool, pub node_count: i64, pub root_node_count: i64,
+    pub fragment_count: i64, pub created_at: String, pub updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatePlatformInput { pub name: String, pub code: Option<String>, pub description: Option<String>, pub color: Option<String>, pub is_default: Option<bool> }
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePlatformInput { pub id: i64, pub name: Option<String>, pub code: Option<String>, pub description: Option<String>, pub color: Option<String>, pub is_default: Option<bool> }
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReorderPlatformsInput { pub platform_ids: Vec<i64> }
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletePlatformInput { pub id: i64, pub migrate_to_platform_id: Option<i64>, #[serde(default)] pub delete_nodes: bool }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -429,6 +452,7 @@ pub struct NodeSummary {
     pub available_langs: Vec<String>,
     pub id: i64,
     pub parent_id: Option<i64>,
+    pub platform_id: i64,
     pub kind: NodeKind,
     pub layout_columns: i64,
     pub sort_order: i64,
@@ -460,6 +484,8 @@ pub struct CreateNodeInput {
     pub title: String,
     pub condition_note: Option<String>,
     pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub platform_id: Option<i64>,
 }
 
 fn default_true() -> bool {
@@ -527,6 +553,8 @@ pub struct BatchCreateNodeItemInput {
 pub struct BatchCreateNodesInput {
     pub parent_id: Option<i64>,
     pub items: Vec<BatchCreateNodeItemInput>,
+    #[serde(default)]
+    pub platform_id: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -547,6 +575,8 @@ pub struct UpdateNodeInput {
     pub title: Option<String>,
     pub condition_note: Option<String>,
     pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub platform_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -555,6 +585,8 @@ pub struct MoveNodeInput {
     pub id: i64,
     pub new_parent_id: Option<i64>,
     pub new_sort_order: i64,
+    #[serde(default)]
+    pub new_platform_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]

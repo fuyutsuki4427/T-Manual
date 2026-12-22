@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { reactive, watch } from 'vue';
-import { Columns2, CornerDownRight, GitBranch, Plus, X } from 'lucide-vue-next';
-import type { LayoutColumns, NodeKind } from '../../types/api';
+import { computed, reactive, watch } from 'vue';
+import { Columns2, CornerDownRight, Folder, GitBranch, Plus, X } from 'lucide-vue-next';
+import type { LayoutColumns, NodeKind, PlatformDto } from '../../types/api';
+import { getPlatformTheme } from '../../utils/platforms';
 import { normalizeTags, parseTagInput, tagBadgeStyle } from '../../utils/tags';
 import { normalizeLayoutColumns } from '../../utils/wordLayout';
 
@@ -9,6 +10,7 @@ export interface ChapterNodeModalInitial {
   mode: 'create' | 'edit';
   id: number;
   parentId: number | null;
+  platformId: number | null;
   kind: NodeKind;
   layoutColumns: LayoutColumns;
   title: string;
@@ -20,6 +22,7 @@ const props = defineProps<{
   open: boolean;
   initial: ChapterNodeModalInitial | null;
   allTagStats: { name: string; count: number }[];
+  platforms?: PlatformDto[];
 }>();
 
 const emit = defineEmits<{
@@ -28,6 +31,7 @@ const emit = defineEmits<{
     mode: 'create' | 'edit';
     id: number;
     parentId: number | null;
+    platformId: number | null;
     kind: NodeKind;
     layoutColumns: LayoutColumns;
     title: string;
@@ -40,6 +44,7 @@ const form = reactive({
   mode: 'create' as 'create' | 'edit',
   id: 0,
   parentId: null as number | null,
+  platformId: null as number | null,
   kind: 'normal' as NodeKind,
   layoutColumns: 1 as LayoutColumns,
   title: '',
@@ -48,6 +53,14 @@ const form = reactive({
   tagDraft: '',
 });
 
+const defaultPlatformId = computed(
+  () => props.platforms?.find((p) => p.isDefault)?.id ?? props.platforms?.[0]?.id ?? null,
+);
+
+const inheritedPlatform = computed(
+  () => props.platforms?.find((p) => p.id === form.platformId) ?? null,
+);
+
 watch(
   [() => props.open, () => props.initial],
   ([isOpen, init]) => {
@@ -55,6 +68,7 @@ watch(
     form.mode = init.mode;
     form.id = init.id;
     form.parentId = init.parentId;
+    form.platformId = init.platformId ?? defaultPlatformId.value;
     form.kind = init.parentId === null ? 'normal' : init.kind;
     form.layoutColumns = normalizeLayoutColumns(init.layoutColumns);
     form.title = init.title;
@@ -89,6 +103,7 @@ function submit() {
     mode: form.mode,
     id: form.id,
     parentId: form.parentId,
+    platformId: form.platformId,
     kind: form.parentId === null ? 'normal' : form.kind,
     layoutColumns: normalizeLayoutColumns(form.layoutColumns),
     title,
@@ -123,6 +138,54 @@ function submit() {
       </div>
 
       <form class="space-y-3.5" @submit.prevent="submit">
+        <!-- Platform Selection (root chapter) or Read-Only Badge (child chapter) -->
+        <div v-if="platforms && platforms.length > 0">
+          <template v-if="form.parentId === null">
+            <label class="mb-1.5 block text-xs font-medium text-slate-700">所属平台文件夹</label>
+            <div class="grid grid-cols-2 gap-1.5 max-h-28 overflow-y-auto pr-0.5">
+              <button
+                v-for="platform in platforms"
+                :key="platform.id"
+                type="button"
+                class="flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-all"
+                :class="
+                  form.platformId === platform.id
+                    ? `${getPlatformTheme(platform.color).cardBorderActive} bg-slate-50/90 ring-1 ring-blue-200`
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                "
+                @click="form.platformId = platform.id"
+              >
+                <span class="h-2.5 w-2.5 shrink-0 rounded-full" :class="getPlatformTheme(platform.color).dot" />
+                <span class="min-w-0 flex-1 truncate font-semibold text-slate-800">{{ platform.name }}</span>
+                <span
+                  v-if="platform.code"
+                  class="shrink-0 rounded px-1 py-0 text-[9px] font-bold ring-1"
+                  :class="getPlatformTheme(platform.color).codeBadge"
+                >
+                  {{ platform.code }}
+                </span>
+              </button>
+            </div>
+            <p v-if="form.mode === 'edit'" class="mt-1 text-[10px] text-slate-400">
+              切换平台后，该根章节及其全部下级子章节会一并移入目标平台
+            </p>
+          </template>
+          <div
+            v-else-if="inheritedPlatform"
+            class="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-1.5 text-[11px] text-slate-600"
+          >
+            <Folder class="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            <span>所属平台（跟随父章节）：</span>
+            <span
+              class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold ring-1"
+              :class="getPlatformTheme(inheritedPlatform.color).softSurface"
+            >
+              <span class="h-1.5 w-1.5 rounded-full" :class="getPlatformTheme(inheritedPlatform.color).dot" />
+              {{ inheritedPlatform.name }}
+            </span>
+          </div>
+        </div>
+
         <div v-if="form.parentId !== null">
           <label class="mb-1.5 block text-xs font-medium text-slate-700">章节类型</label>
           <div class="grid grid-cols-2 gap-2">

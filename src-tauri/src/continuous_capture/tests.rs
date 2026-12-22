@@ -33,6 +33,8 @@ fn new_node(db: &Database, title: &str) -> i64 {
         title: title.into(),
         condition_note: None,
         tags: None,
+    
+        platform_id: None,
     }).unwrap().id
 }
 
@@ -197,6 +199,8 @@ fn commit_fixture(preassembly: bool) {
         target_node_id: None,
         item_ids: None,
         clear_committed: Some(true),
+    
+        target_platform_id: None,
     }).unwrap();
     let [root, nested, leaf, image_chapter] = result.created_node_ids.as_slice() else { panic!("expected four nodes") };
     let node = |id| result.nodes.iter().find(|node| node.id == id).unwrap();
@@ -229,6 +233,8 @@ fn commit_fixture(preassembly: bool) {
         target_node_id: None,
         item_ids: Some(retained),
         clear_committed: Some(false),
+    
+        target_platform_id: None,
     }).unwrap();
     let [chapter, child] = result.created_node_ids.as_slice() else { panic!("expected two nodes") };
     let node = |id| result.nodes.iter().find(|node| node.id == id).unwrap();
@@ -283,6 +289,8 @@ fn a_failed_staging_clear_rolls_back_the_workspace_write() {
         target_node_id: None,
         item_ids: None,
         clear_committed: Some(true),
+    
+        target_platform_id: None,
     });
     assert!(commit().unwrap_err().message.contains("test staging failure"));
     assert!(state.with_db_read(&WorkspaceTarget::Master, Database::list_nodes).unwrap().is_empty());
@@ -333,6 +341,8 @@ fn commit_preserves_siblings_across_skipped_depth_levels() {
         target_node_id: None,
         item_ids: None,
         clear_committed: Some(true),
+    
+        target_platform_id: None,
     }).unwrap();
     let [top_id, a_id, b_id] = result.created_node_ids.as_slice() else { panic!("expected 3 nodes") };
     let node = |id| result.nodes.iter().find(|n| n.id == id).unwrap();
@@ -363,6 +373,8 @@ fn bind_existing_single_item_writes_multilingual_slot_without_creating_child() {
         target_node_id: Some(symbols_id),
         item_ids: Some(vec![en_id]),
         clear_committed: Some(true),
+    
+        target_platform_id: None,
     }).unwrap();
 
     assert!(result.created_node_ids.is_empty());
@@ -425,6 +437,8 @@ fn bind_existing_multi_item_batch_assignments_overwrite_and_attach_image() {
         target_node_id: None,
         item_ids: None,
         clear_committed: Some(true),
+    
+        target_platform_id: None,
     }).unwrap();
 
     assert!(result.created_node_ids.is_empty());
@@ -465,6 +479,8 @@ fn bind_existing_rejects_unbound_duplicate_and_missing_targets_without_clearing(
         target_node_id: Some(node_a),
         item_ids: None,
         clear_committed: Some(true),
+    
+        target_platform_id: None,
     }).unwrap_err();
     assert!(err.message.contains("指定目标章节"));
     assert_eq!(state.capture.get_state(&state, None).unwrap().items.len(), 2);
@@ -494,6 +510,8 @@ fn bind_existing_rejects_unbound_duplicate_and_missing_targets_without_clearing(
         target_node_id: None,
         item_ids: None,
         clear_committed: Some(true),
+    
+        target_platform_id: None,
     }).unwrap_err();
     assert!(err.message.contains("同一个目标章节"));
     assert_eq!(state.capture.get_state(&state, None).unwrap().items.len(), 2);
@@ -526,6 +544,8 @@ fn bind_existing_rejects_unbound_duplicate_and_missing_targets_without_clearing(
         target_node_id: None,
         item_ids: Some(vec![id1]),
         clear_committed: Some(true),
+    
+        target_platform_id: None,
     }).unwrap_err();
     assert!(err.message.contains("不存在或已被删除"));
     assert_eq!(state.capture.get_state(&state, None).unwrap().items.len(), 2);
@@ -599,6 +619,8 @@ fn bind_existing_ignores_cross_workspace_binding_and_preserves_unselected_explic
         target_node_id: None,
         item_ids: Some(vec![id1.clone()]),
         clear_committed: Some(true),
+    
+        target_platform_id: None,
     }).unwrap_err();
     assert!(err.message.contains("请选择要写入的目标章节"));
 
@@ -611,6 +633,8 @@ fn bind_existing_ignores_cross_workspace_binding_and_preserves_unselected_explic
         target_node_id: Some(pre_node),
         item_ids: Some(vec![img_id.clone()]),
         clear_committed: Some(true),
+    
+        target_platform_id: None,
     }).unwrap();
     assert_eq!(img_res.attached_image_count, 0);
     assert_eq!(img_res.skipped_count, 1);

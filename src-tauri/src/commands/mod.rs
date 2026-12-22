@@ -106,6 +106,17 @@ pub fn list_nodes(state: State<'_, AppState>, target: WorkspaceTarget, lang: Opt
 }
 
 #[tauri::command]
+pub fn list_platforms(state: State<'_, AppState>, target: WorkspaceTarget) -> Result<Vec<PlatformDto>> { state.with_db_read(&target, |db| db.list_platforms()) }
+#[tauri::command]
+pub fn create_platform(state: State<'_, AppState>, target: WorkspaceTarget, input: CreatePlatformInput) -> Result<PlatformDto> { state.with_db_write(&target, |db| db.create_platform(input)) }
+#[tauri::command]
+pub fn update_platform(state: State<'_, AppState>, target: WorkspaceTarget, input: UpdatePlatformInput) -> Result<PlatformDto> { state.with_db_write(&target, |db| db.update_platform(input)) }
+#[tauri::command]
+pub fn reorder_platforms(state: State<'_, AppState>, target: WorkspaceTarget, input: ReorderPlatformsInput) -> Result<Vec<PlatformDto>> { state.with_db_write(&target, |db| db.reorder_platforms(input)) }
+#[tauri::command]
+pub fn delete_platform(state: State<'_, AppState>, target: WorkspaceTarget, input: DeletePlatformInput) -> Result<Vec<PlatformDto>> { state.with_db_write(&target, |db| db.delete_platform(input)) }
+
+#[tauri::command]
 pub fn list_languages(state: State<'_, AppState>, target: WorkspaceTarget) -> Result<Vec<LanguageDto>> {
     state.with_db_read(&target, |db| db.list_languages())
 }
