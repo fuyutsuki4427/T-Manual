@@ -7,7 +7,7 @@ use crate::rtf::{self, ExtractedPicture};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, State, WebviewWindow};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 
 pub mod preassembly;
 pub mod continuous_capture;
@@ -16,10 +16,21 @@ pub struct AppState {
     master: Arc<Mutex<Database>>,
     pub(crate) workspaces: Mutex<HashMap<String, Arc<Mutex<Database>>>>,
     pub(crate) workspace_operations: Mutex<()>,
-    pub(crate) pictures: Mutex<VecDeque<(String, Arc<Vec<ExtractedPicture>>)>>,
+    pictures: Mutex<VecDeque<(String, Arc<Vec<ExtractedPicture>>)>>,
     pub(crate) data_dir: PathBuf,
     pub(crate) capture: Arc<crate::continuous_capture::ContinuousCaptureManager>,
     db_path: PathBuf,
+}
+
+// Keep long SQLite and package operations off the window event loop. Acquire
+// workspace locks in the worker, never across the await point.
+async fn run_blocking<T: Send + 'static>(
+    app: AppHandle,
+    task: impl FnOnce(&AppState) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tauri::async_runtime::spawn_blocking(move || task(&app.state::<AppState>()))
+        .await
+        .map_err(|error| AppError::new("WORKER_ERROR", format!("后台任务异常中止：{error}")))?
 }
 
 impl AppState {
@@ -74,19 +85,37 @@ impl AppState {
 
     fn fragment_pictures(&self, target: &WorkspaceTarget, hash: &str, raw: &[u8]) -> Arc<Vec<ExtractedPicture>> {
         let cache_key = format!("{}:{hash}", target.cache_key());
-        const CACHE_CAPACITY: usize = 16;
-        let Ok(mut cache) = self.pictures.lock() else {
+        const MAX_CHAPTERS: usize = 16;
+        const MAX_PICTURE_BYTES: usize = 64 * 1024 * 1024;
+        let Ok(cache) = self.pictures.lock() else {
             return Arc::new(rtf::extract_pictures(raw));
         };
         if let Some((_, pictures)) = cache.iter().find(|(key, _)| key == &cache_key) {
             return Arc::clone(pictures);
         }
+        drop(cache);
         let pictures = Arc::new(rtf::extract_pictures(raw));
-        if cache.len() == CACHE_CAPACITY {
-            cache.pop_front();
+        let size = |items: &[ExtractedPicture]| items.iter().map(|p| p.data.capacity()).sum::<usize>();
+        let bytes = size(&pictures);
+        if bytes > MAX_PICTURE_BYTES {
+            return pictures;
+        }
+        let Ok(mut cache) = self.pictures.lock() else { return pictures };
+        cache.retain(|(key, _)| key != &cache_key);
+        let mut retained = cache.iter().map(|(_, items)| size(items)).sum::<usize>();
+        while cache.len() >= MAX_CHAPTERS || retained + bytes > MAX_PICTURE_BYTES {
+            let Some((_, oldest)) = cache.pop_front() else { break };
+            retained -= size(&oldest);
         }
         cache.push_back((cache_key, Arc::clone(&pictures)));
         pictures
+    }
+
+    pub(crate) fn clear_pictures(&self, target: &WorkspaceTarget) {
+        let prefix = format!("{}:", target.cache_key());
+        if let Ok(mut cache) = self.pictures.lock() {
+            cache.retain(|(key, _)| !key.starts_with(&prefix));
+        }
     }
 }
 
@@ -96,8 +125,8 @@ pub fn get_app_info(app: AppHandle, state: State<'_, AppState>) -> Result<AppInf
 }
 
 #[tauri::command]
-pub fn compact_database(state: State<'_, AppState>) -> Result<CompactResult> {
-    state.with_db_read(&WorkspaceTarget::Master, |db| db.compact_database())
+pub async fn compact_database(app: AppHandle) -> Result<CompactResult> {
+    run_blocking(app, |state| state.with_db_read(&WorkspaceTarget::Master, Database::compact_database)).await
 }
 
 #[tauri::command]
@@ -414,8 +443,8 @@ pub fn preview_rendered_fragment(
 }
 
 #[tauri::command]
-pub fn preview_manual_assembly(
-    state: State<'_, AppState>,
+pub async fn preview_manual_assembly(
+    app: AppHandle,
     target: WorkspaceTarget,
     node_ids: Vec<i64>,
     lang: Option<String>,
@@ -423,9 +452,11 @@ pub fn preview_manual_assembly(
     preset_id: Option<i64>,
     overrides: Option<VariableValues>,
 ) -> Result<ManualAssemblyPreviewResult> {
-    state.with_db_read(&target, |db| db.preview_manual_assembly_for_lang(
-        &node_ids, lang.as_deref(), fallback_to_default_lang.unwrap_or(false), preset_id, overrides.as_ref(),
-    ))
+    run_blocking(app, move |state| {
+        state.with_db_read(&target, |db| db.preview_manual_assembly_for_lang(
+            &node_ids, lang.as_deref(), fallback_to_default_lang.unwrap_or(false), preset_id, overrides.as_ref(),
+        ))
+    }).await
 }
 
 fn publish(window: &WebviewWindow, bytes: &mut Vec<u8>) -> Result<()> {
@@ -441,6 +472,7 @@ fn publish(window: &WebviewWindow, bytes: &mut Vec<u8>) -> Result<()> {
 }
 
 #[tauri::command]
+#[expect(clippy::too_many_arguments, reason = "Tauri exposes each named argument in the existing flat IPC contract")]
 pub fn copy_rendered_fragment_to_clipboard(
     state: State<'_, AppState>,
     target: WorkspaceTarget,
@@ -459,6 +491,7 @@ pub fn copy_rendered_fragment_to_clipboard(
 }
 
 #[tauri::command]
+#[expect(clippy::too_many_arguments, reason = "Tauri exposes each named argument in the existing flat IPC contract")]
 pub async fn export_rendered_fragment_to_word(
     state: State<'_, AppState>,
     target: WorkspaceTarget,
@@ -504,6 +537,7 @@ pub async fn export_rendered_fragment_to_word(
 }
 
 #[tauri::command]
+#[expect(clippy::too_many_arguments, reason = "Tauri exposes each named argument in the existing flat IPC contract")]
 pub async fn quick_open_fragment_in_word(
     state: State<'_, AppState>,
     target: WorkspaceTarget,
@@ -551,6 +585,7 @@ pub async fn quick_open_fragment_in_word(
 }
 
 #[tauri::command]
+#[expect(clippy::too_many_arguments, reason = "Tauri exposes each named argument in the existing flat IPC contract")]
 pub async fn export_assembled_manual_to_word(
     state: State<'_, AppState>,
     target: WorkspaceTarget,
@@ -581,6 +616,7 @@ pub async fn export_assembled_manual_to_word(
         )
     })?;
     tauri::async_runtime::spawn_blocking(move || {
+        rendered.ensure_complete()?;
         let chapters: Vec<_> = rendered.chapters.iter().map(|chapter| word_export::ExportChapter {
             rtf: &chapter.rtf,
             layout_columns: chapter.layout_columns,
@@ -674,8 +710,9 @@ pub fn delete_binding(state: State<'_, AppState>, target: WorkspaceTarget, bindi
 #[tauri::command]
 pub fn rebind_stale_binding(
     state: State<'_, AppState>, target: WorkspaceTarget, binding_id: i64, segment_id: i64, char_start: usize, char_end: usize,
+    expected_content_hash: Option<String>,
 ) -> Result<VariableBindingDto> {
-    state.with_db_write(&target, |db| db.rebind_stale_binding(binding_id, segment_id, char_start, char_end))
+    state.with_db_write(&target, |db| db.rebind_stale_binding(binding_id, segment_id, char_start, char_end, expected_content_hash.as_deref()))
 }
 
 #[tauri::command]
@@ -708,17 +745,33 @@ pub fn set_preset_values(state: State<'_, AppState>, target: WorkspaceTarget, pr
 }
 
 #[tauri::command]
+pub fn patch_preset_values(
+    state: State<'_, AppState>, target: WorkspaceTarget, preset_id: i64, values: VariableValues,
+) -> Result<PresetDto> {
+    state.with_db_write(&target, |db| db.patch_preset_values(preset_id, values))
+}
+
+#[tauri::command]
 pub fn delete_preset(state: State<'_, AppState>, target: WorkspaceTarget, id: i64) -> Result<()> {
-    state.with_db_write(&target, |db| db.delete_preset(id))
+    state.with_db_write(&target, |db| match target {
+        WorkspaceTarget::Master => db.delete_preset(id),
+        WorkspaceTarget::Preassembly { .. } => db.delete_preassembly_preset(id),
+    })
 }
 
 #[tauri::command]
-pub fn export_backup_zip(state: State<'_, AppState>, target_path: String) -> Result<BackupResult> {
-    state.with_db_read(&WorkspaceTarget::Master, |db| db.export_backup_zip(Path::new(&target_path)))
+pub async fn export_backup_zip(app: AppHandle, target_path: String) -> Result<BackupResult> {
+    run_blocking(app, move |state| {
+        state.with_db_read(&WorkspaceTarget::Master, |db| db.export_backup_zip(Path::new(&target_path)))
+    }).await
 }
 
 #[tauri::command]
-pub fn import_backup_zip(state: State<'_, AppState>, zip_path: String) -> Result<BackupResult> {
-    let mut db = state.master.lock().map_err(|_| AppState::database_lock_error())?;
-    db.import_backup_zip(Path::new(&zip_path))
+pub async fn import_backup_zip(app: AppHandle, zip_path: String) -> Result<BackupResult> {
+    run_blocking(app, move |state| {
+        let mut db = state.master.lock().map_err(|_| AppState::database_lock_error())?;
+        let restored = db.import_backup_zip(Path::new(&zip_path))?;
+        state.clear_pictures(&WorkspaceTarget::Master);
+        Ok(restored)
+    }).await
 }

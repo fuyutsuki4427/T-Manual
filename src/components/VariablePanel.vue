@@ -107,13 +107,15 @@ function isOverridden(variableId: number): boolean {
 
 const hasConflicts = computed(() => (props.renderPreview?.conflicts.length ?? 0) > 0);
 const hasUnresolved = computed(() => (props.renderPreview?.unresolvedBindings.length ?? 0) > 0);
+const outputDisabled = computed(() => props.copying || props.exporting || props.quickOpening ||
+  !props.renderPreview || !props.fragment?.rtfMeta.editable || hasConflicts.value);
 
 // Collapsible warnings (collapsed by default so formatting-run tips never hijack the panel)
 const warningsExpanded = ref(false);
 const decoupledSectionExpanded = ref(false);
 
 watch(
-  () => props.fragment?.id,
+  [() => props.fragment?.id, () => props.fragment?.contentHash],
   () => {
     warningsExpanded.value = false;
     decoupledSectionExpanded.value = false;
@@ -489,7 +491,7 @@ function submitEditModal() {
         >
           <div class="flex items-center gap-1.5 font-semibold">
             <AlertTriangle class="h-4 w-4 shrink-0 text-amber-600" />
-            {{ renderPreview!.unresolvedBindings.length }} 个绑定未匹配或已失效
+            {{ renderPreview!.unresolvedBindings.length }} 项参数为空、未匹配或已失效
           </div>
           <div
             v-for="u in renderPreview!.unresolvedBindings"
@@ -770,8 +772,10 @@ function submitEditModal() {
     <div v-if="fragment" class="border-t border-slate-200 bg-slate-50 p-3.5 space-y-2">
       <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] text-slate-500">
         <span class="min-w-0">
-          预计替换
-          <strong class="text-slate-800">{{ renderPreview?.replacedCount ?? 0 }}</strong> 处
+          <template v-if="renderPreview">
+            预计替换 <strong class="text-slate-800">{{ renderPreview.replacedCount }}</strong> 处
+          </template>
+          <template v-else>等待参数核对</template>
           <template v-if="(renderPreview?.shapeReplacedCount ?? 0) > 0">
             （含 <strong class="text-indigo-700">{{ renderPreview!.shapeReplacedCount }}</strong> 处组合图标注）
           </template>
@@ -783,7 +787,7 @@ function submitEditModal() {
         <button
           type="button"
           class="inline-flex min-w-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-emerald-600 px-2.5 py-2.5 text-xs font-medium text-white shadow-sm hover:bg-emerald-700 disabled:opacity-40"
-          :disabled="exporting || quickOpening || copying || hasConflicts"
+          :disabled="outputDisabled"
           title="选择保存路径，将当前章节成品导出为 Word/RTF 文件"
           @click="emit('export-word')"
         >
@@ -795,7 +799,7 @@ function submitEditModal() {
         <button
           type="button"
           class="inline-flex min-w-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-teal-600 px-2.5 py-2.5 text-xs font-medium text-white shadow-sm hover:bg-teal-700 disabled:opacity-40"
-          :disabled="quickOpening || exporting || copying || hasConflicts"
+          :disabled="outputDisabled"
           title="生成临时 Word 文件并立即打开显示当前章节，下次点击时自动删除已关闭的旧临时文件"
           @click="emit('quick-open-word')"
         >
@@ -808,7 +812,7 @@ function submitEditModal() {
       <button
         type="button"
         class="inline-flex w-full items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-blue-600 px-3 py-2.5 text-[13px] font-medium text-white shadow-sm hover:bg-blue-700 disabled:opacity-40"
-        :disabled="copying || exporting || quickOpening || hasConflicts"
+        :disabled="outputDisabled"
         @click="emit('copy-rendered', false)"
       >
         <ClipboardCopy class="h-4 w-4 shrink-0" />
@@ -820,10 +824,10 @@ function submitEditModal() {
           v-if="hasUnresolved && !hasConflicts"
           type="button"
           class="min-w-[136px] flex-1 whitespace-nowrap rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100"
-          :disabled="copying || exporting || quickOpening"
+          :disabled="outputDisabled"
           @click="emit('copy-rendered', true)"
         >
-          忽略失效项强行复制
+          保留未解决项原文并复制
         </button>
         <button
           type="button"

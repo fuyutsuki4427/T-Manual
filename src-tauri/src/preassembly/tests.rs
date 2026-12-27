@@ -31,7 +31,8 @@ fn variable(db: &Database, key: &str) -> VariableDefDto {
 
 fn binding(db: &Database, fragment: i64, variable: i64, source: &str, exact: bool) -> i64 {
     db.create_binding(CreateBindingInput {
-        fragment_id: fragment, variable_id: variable,
+        expected_content_hash: None, new_variable: None,
+        fragment_id: fragment, variable_id: Some(variable),
         mode: if exact { BindingMode::ExactOccurrence } else { BindingMode::GlobalText },
         source_text: source.into(), scope: BindingScope::All,
         segment_id: exact.then_some(0), char_start: exact.then_some(0), char_end: exact.then_some(5),
@@ -103,7 +104,8 @@ impl Fixture {
         let exact = binding(&db, fragment, var_id, "exact", true);
         // The unchecked ancestor's exact binding must be filtered with its RTF.
         db.create_binding(CreateBindingInput {
-            fragment_id: root_fragment, variable_id: var_id, mode: BindingMode::ExactOccurrence,
+            expected_content_hash: None, new_variable: None,
+            fragment_id: root_fragment, variable_id: Some(var_id), mode: BindingMode::ExactOccurrence,
             source_text: "ancestor".into(), scope: BindingScope::All,
             segment_id: Some(0), char_start: Some(0), char_end: Some(8),
         }).unwrap();
@@ -286,7 +288,7 @@ fn autosave_reexport_and_dirty_snapshot_tracking() {
     let id = &imported.workspace_id;
     let edited = f.state.with_workspace(id, |db| {
         db.update_preassembly_meta(UpdatePreassemblyMetaInput {
-            title: Some("Revised handbook".into()), active_preset_id: None, update_active_preset: true,
+            overrides: None, title: Some("Revised handbook".into()), active_preset_id: None, update_active_preset: true,
         })?;
         db.set_preassembly_overrides(VariableValues::from([(f.var_id.to_string(), "revision override".into())]))?;
         let done = db.set_preassembly_node_task(f.first, Some(false), Some("done".into()))?;
@@ -471,7 +473,7 @@ fn duplicate_import_reuses_local_edits_and_forced_copy_stays_independent() {
     let f = Fixture::new();
     let first = f.import();
     f.state.with_workspace(&first.workspace_id, |db| db.update_preassembly_meta(UpdatePreassemblyMetaInput {
-        title: Some("Local edits".into()), active_preset_id: None, update_active_preset: false,
+        overrides: None, title: Some("Local edits".into()), active_preset_id: None, update_active_preset: false,
     })).unwrap();
     let again = f.import();
     assert_eq!(again.workspace_id, first.workspace_id);
@@ -531,12 +533,42 @@ fn draft_and_invalid_mutations_leave_persistent_data_consistent() {
         assert!(db.set_preassembly_overrides(VariableValues::from([
             (f.var_id.to_string(), "would replace existing override".into()), (i64::MAX.to_string(), "missing".into()),
         ])).is_err());
+        assert!(db.update_preassembly_meta(UpdatePreassemblyMetaInput {
+            title: Some("partial change".into()), active_preset_id: None, update_active_preset: true,
+            overrides: Some(VariableValues::from([(i64::MAX.to_string(), "missing".into())])),
+        }).is_err());
+        let unchanged = db.preassembly_summary()?;
+        assert_eq!(unchanged.active_preset_id, workspace.active_preset_id);
+        assert_eq!(unchanged.title, workspace.title);
+        assert_eq!(unchanged.local_revision, workspace.local_revision);
         assert!(db.set_preassembly_node_task(f.first, None, Some("invalid".into())).is_err());
         assert!(db.delete_preassembly_note("unknown").is_err());
         let state = db.preassembly_state(false)?;
         assert_eq!(state.summary.local_revision, workspace.local_revision);
         assert_eq!(state.overrides[&f.var_id.to_string()], "one-off");
         assert_eq!(state.notes.len(), 3);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn deleting_the_active_project_preset_clears_only_its_temporary_values() {
+    let f = Fixture::new();
+    let workspace = f.import();
+    let target = WorkspaceTarget::Preassembly { id: workspace.workspace_id };
+    f.state.with_db_write(&target, |db| {
+        let spare = db.create_preset("Unused preset".into(), None, None)?;
+        db.delete_preassembly_preset(spare.id)?;
+        let view = db.preassembly_details(false)?;
+        assert_eq!(view.summary.active_preset_id, Some(f.preset_id));
+        assert_eq!(view.overrides[&f.var_id.to_string()], "one-off");
+        db.delete_preassembly_preset(f.preset_id)
+    }).unwrap();
+    f.state.with_db_read(&target, |db| {
+        let view = db.preassembly_details(false)?;
+        assert_eq!(view.summary.active_preset_id, None);
+        assert!(view.overrides.is_empty());
+        assert_eq!(view.summary.local_revision, workspace.local_revision + 1);
         Ok(())
     }).unwrap();
 }
@@ -567,6 +599,11 @@ fn multilingual_package_round_trip_preserves_custom_languages_and_fragments() {
         let view = db.preassembly_state_for_lang(false, Some("de"))?;
         assert_eq!(view.nodes[0].available_langs, ["zh", "en", "de"]);
         assert_eq!(view.nodes[0].plain_preview, "Deutsch");
+        let details = db.preassembly_details(false)?;
+        assert!(details.nodes.is_empty());
+        assert_eq!(details.summary.total_node_count, 1);
+        assert_eq!(details.node_tasks[0].node_id, node);
+        assert_eq!(details.summary.last_opened_at, view.summary.last_opened_at);
         let german = db.list_languages()?.into_iter().find(|l| l.code == "de").unwrap();
         assert_eq!((german.name.as_str(), german.short_label.as_str(), german.sort_order, german.fragment_count),
             ("Deutsch", "DE", 2, 1));
@@ -722,4 +759,24 @@ fn preassembly_export_and_import_only_non_default_platform_preserves_platform_an
         assert_eq!(nodes[0].platform_id, custom.id);
         Ok(())
     }).unwrap();
+}
+
+#[test]
+fn package_rejects_wrong_image_identity_and_language_aliases_before_installation() {
+    let f = Fixture::new();
+    for case in ["parallelImages", "previewAssets", "language"] {
+        let mut entries = zip_entries(&f.path);
+        edit_package_document(&mut entries, |document| {
+            if case == "language" {
+                document["fragments"][0]["lang"] = json!(" ZH ");
+            } else {
+                assert!(document[case][0]["contentHash"].is_string());
+                document[case][0]["contentHash"] = json!("a".repeat(64));
+            }
+        });
+        let path = f.path.with_file_name(format!("{case}.tmpre"));
+        write_zip(&path, &entries);
+        assert!(f.state.import_preassembly_package(&path, true).is_err(), "{case}");
+        assert!(f.state.list_preassembly_workspaces().unwrap().is_empty());
+    }
 }

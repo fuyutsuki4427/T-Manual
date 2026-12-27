@@ -245,9 +245,10 @@ const bindModalOpen = ref(false);
 const bindSelection = ref<BindingSelectionInfo | null>(null);
 
 watch(
-  () => props.node?.id,
+  [() => props.node?.id, () => props.fragment?.id, () => props.fragment?.contentHash],
   () => {
     clearPendingSelection();
+    bindSelection.value = null;
     showRenderedPreview.value = false;
     bindModalOpen.value = false;
   }
@@ -1553,6 +1554,7 @@ defineExpose({ scrollToSegment, clearImageCaches });
           :page-layout-summary="pageLayoutSummary"
           :node-layout-columns="nodeLayoutColumns"
           :has-preview-html="Boolean(fragment.previewHtml)"
+          :original-text="fragment.plainText"
           :safe-html-src-doc="safeHtmlSrcDoc"
           @update-columns="setNodeLayoutColumns"
         />

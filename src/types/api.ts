@@ -4,6 +4,7 @@ export interface AppError {
 }
 
 export interface AppInfo {
+  masterKey: string;
   version: string;
   dataDir: string;
   dbPath: string;
@@ -352,7 +353,9 @@ export interface UpsertVariableInput {
 
 export interface CreateBindingInput {
   fragmentId: number;
-  variableId: number;
+  expectedContentHash: string;
+  variableId: number | null;
+  newVariable?: UpsertVariableInput | null;
   mode: BindingMode;
   sourceText: string;
   scope: BindingScope;
@@ -370,6 +373,8 @@ export interface CreateBindingResult {
 }
 
 export interface UpdateBindingInput {
+  expectedContentHash?: string;
+  variableUpdate?: UpsertVariableInput | null;
   bindingId: number;
   variableId?: number | null;
   mode?: BindingMode | null;
@@ -409,6 +414,7 @@ export interface PresetDto {
 
 export interface BackupResult {
   path: string;
+  previousDbPath: string | null;
   bytesLen: number;
   dbBytesLen: number;
 }
@@ -422,6 +428,8 @@ export interface CompactResult {
 
 export interface CopyQueueItem {
   nodeId: number;
+  lang: string;
+  fallback: boolean;
   title: string;
   conditionNote: string;
   platformId?: number;
@@ -675,6 +683,7 @@ export interface PreassemblyNodeTaskMutationResult {
 }
 
 export interface UpdatePreassemblyMetaInput {
+  overrides?: Record<string, string>;
   title?: string | null;
   activePresetId?: number | null;
   updateActivePreset?: boolean;
@@ -714,6 +723,7 @@ export interface CaptureDraftItemDto {
   targetMode: CaptureItemTargetMode;
   attachToItemId: string | null;
   attachToNodeId: number | null;
+  attachTargetKey?: string | null;
   bindToNodeId?: number | null;
   bindTargetKey?: string | null;
   tags: string[];
@@ -763,6 +773,7 @@ export interface UpdateCaptureItemInput {
   updateAttachTarget?: boolean | null;
   attachToItemId?: string | null;
   attachToNodeId?: number | null;
+  attachTargetKey?: string | null;
   updateBindTarget?: boolean | null;
   bindToNodeId?: number | null;
   bindTargetKey?: string | null;
@@ -791,12 +802,13 @@ export interface BatchUpdateCaptureItemsInput {
 }
 
 export interface CommitCaptureSessionInput {
+  review: { targetKey: string; overwriteNodeIds: number[] };
   target: WorkspaceTarget;
   mode?: CommitCaptureMode;
   targetParentId?: number | null;
   targetPlatformId?: number | null;
   targetNodeId?: number | null;
-  itemIds?: string[] | null;
+  itemIds: string[];
   clearCommitted?: boolean | null;
   lang?: string | null;
 }

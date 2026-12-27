@@ -209,28 +209,32 @@ impl AppState {
         workspaces.remove(id);
         fs::rename(path.parent().expect("workspace directory"), &moved)?;
         drop(workspaces);
-        let prefix = format!("pre_{id}:");
-        if let Ok(mut pictures) = self.pictures.lock() {
-            pictures.retain(|(key, _)| !key.starts_with(&prefix));
-        }
+        self.clear_pictures(&WorkspaceTarget::Preassembly { id: id.to_owned() });
         fs::remove_dir_all(moved)?;
         Ok(())
     }
 
+    fn draft_path(&self) -> Result<PathBuf> {
+        let key = self.with_db_read(&WorkspaceTarget::Master, Database::master_key)?;
+        let name = if key == "master" { DRAFT.into() } else { format!("pm_draft_{key}.json") };
+        Ok(self.data_dir.join("preassemblies").join(name))
+    }
+
     pub(crate) fn save_pm_preassembly_draft(&self, mut draft: PmPreassemblyDraft) -> Result<PmPreassemblyDraft> {
-        let path = self.workspace_root(true)?.join(DRAFT);
+        self.workspace_root(true)?;
+        let path = self.draft_path()?;
         draft.updated_at = now();
-        package::atomic_write(&path, |mut file, _| {
+        crate::files::publish(&path, |temp| {
+            let mut file = fs::File::create_new(temp)?;
             serde_json::to_writer(&mut file, &draft)?;
             file.flush()?;
-            file.sync_all()?;
             Ok(())
         })?;
         Ok(draft)
     }
 
     pub(crate) fn load_pm_preassembly_draft(&self) -> Result<Option<PmPreassemblyDraft>> {
-        let path = self.data_dir.join("preassemblies").join(DRAFT);
+        let path = self.draft_path()?;
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -250,7 +254,7 @@ impl AppState {
             Err(error) => return Err(error.into()),
             Ok(_) => directory(&root, false)?,
         }
-        match fs::remove_file(root.join(DRAFT)) {
+        match fs::remove_file(self.draft_path()?) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),

@@ -9,18 +9,10 @@ import {
   Image as ImageIcon,
   Sparkles,
 } from 'lucide-vue-next';
-import type { LanguageDto, NodeSummary, TreeNode } from '../../types/api';
+import type { NodeSummary, TreeNode } from '../../types/api';
 import { tagBadgeStyle } from '../../utils/tags';
-import AssemblyLangSelectorCard from './AssemblyLangSelectorCard.vue';
 
 defineProps<{
-  languages?: LanguageDto[];
-  effectiveLang: string;
-  isNonDefaultLang: boolean;
-  activeLangName: string;
-  fallbackToDefaultLang: boolean;
-  missingTargetLangCount: number;
-  fallbackNodeCount: number;
   previewMode: 'single' | 'flow';
   singleSubView: 'html' | 'text' | 'images';
   flowSubView: 'html' | 'text';
@@ -35,8 +27,6 @@ defineProps<{
 }>();
 
 const emit = defineEmits<{
-  (e: 'change-lang', lang: string): void;
-  (e: 'update:fallbackToDefaultLang', value: boolean): void;
   (e: 'update:previewMode', mode: 'single' | 'flow'): void;
   (e: 'update:singleSubView', view: 'html' | 'text' | 'images'): void;
   (e: 'update:flowSubView', view: 'html' | 'text'): void;
@@ -48,18 +38,6 @@ const emit = defineEmits<{
 
 <template>
   <div class="border-b border-slate-200 bg-white px-4 py-2.5 space-y-2.5">
-    <AssemblyLangSelectorCard
-      :languages="languages"
-      :effective-lang="effectiveLang"
-      :is-non-default-lang="isNonDefaultLang"
-      :active-lang-name="activeLangName"
-      :fallback-to-default-lang="fallbackToDefaultLang"
-      :missing-target-lang-count="missingTargetLangCount"
-      :fallback-node-count="fallbackNodeCount"
-      @change-lang="emit('change-lang', $event)"
-      @update:fallback-to-default-lang="emit('update:fallbackToDefaultLang', $event)"
-    />
-
     <div class="flex flex-wrap items-center justify-between gap-2">
       <!-- Primary Mode Tabs: Single Chapter Compare vs Full Assembled Flow -->
       <div class="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-xs">

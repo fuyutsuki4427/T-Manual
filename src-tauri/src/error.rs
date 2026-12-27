@@ -27,6 +27,12 @@ impl From<rusqlite::Error> for AppError {
     fn from(error: rusqlite::Error) -> Self {
         let code = match error.sqlite_error_code() {
             Some(rusqlite::ErrorCode::ConstraintViolation) => "CONSTRAINT_VIOLATION",
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                return Self::new("DATABASE_BUSY", "数据库正在使用，请稍后重试。");
+            }
+            Some(rusqlite::ErrorCode::DiskFull) => {
+                return Self::new("DISK_FULL", "磁盘空间不足，请释放空间后重试。");
+            }
             _ => "DATABASE_ERROR",
         };
         Self::new(code, error.to_string())

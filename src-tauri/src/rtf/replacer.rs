@@ -1,6 +1,8 @@
 use super::{ParsedRtf, Segment, PARSER_VERSION};
 use crate::error::{AppError, Result};
 use crate::models::*;
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
 
 pub fn ensure_editable(parsed: &ParsedRtf) -> Result<()> {
@@ -15,7 +17,9 @@ fn whole_atom_spans(segment: &Segment, chars: &Range<usize>) -> bool {
     let atoms = &segment.atoms;
     chars.start < chars.end && chars.end <= atoms.len() &&
         (chars.start == 0 || atoms[chars.start - 1].byte_end <= atoms[chars.start].byte_start) &&
-        (chars.end == atoms.len() || atoms[chars.end - 1].byte_end <= atoms[chars.end].byte_start)
+        (chars.end == atoms.len() || atoms[chars.end - 1].byte_end <= atoms[chars.end].byte_start) &&
+        !atoms[chars.clone()].iter().any(|atom| atom.protected) &&
+        !atoms[chars.start + 1..chars.end].iter().any(|atom| atom.barrier_before)
 }
 
 pub fn make_locator(
@@ -29,7 +33,7 @@ pub fn make_locator(
     let segment = parsed.segment(segment_id).filter(|segment| scope.includes(segment.kind))
         .ok_or_else(|| AppError::invalid("Segment is missing or outside the binding scope"))?;
     if !whole_atom_spans(segment, &chars) {
-        return Err(AppError::invalid("Selection must contain whole characters in the segment"));
+        return Err(AppError::invalid("请在同一段可见正文中选择完整字符，避开换行、图片、隐藏文字和乱码。"));
     }
     let atoms = &segment.atoms;
     Ok(ExactLocatorDto {
@@ -90,22 +94,27 @@ pub fn global_matches(
     scope: BindingScope,
     source: &str,
 ) -> Vec<(i64, Range<usize>)> {
-    let needle: Vec<_> = source.chars().collect();
-    if needle.is_empty() {
+    let length = source.chars().count();
+    if length == 0 {
         return Vec::new();
     }
     let mut ranges = Vec::new();
-    for segment in parsed.segments.iter().filter(|segment| scope.includes(segment.kind)) {
-        let mut start = 0usize;
-        while let Some(end) = start.checked_add(needle.len()).filter(|&end| end <= segment.atoms.len()) {
-            let range = start..end;
-            if whole_atom_spans(segment, &range) &&
-                segment.atoms[range.clone()].iter().map(|atom| atom.ch).eq(needle.iter().copied())
-            {
+    for segment in parsed.segments.iter().filter(|s| scope.includes(s.kind)) {
+        // Search UTF-8 text, but expose scalar offsets exactly as the editor does.
+        let mut tail = segment.text.as_str();
+        let mut cursor = 0;
+        while let Some(offset) = tail.find(source) {
+            let start = cursor + tail[..offset].chars().count();
+            let range = start..start + length;
+            let found = &tail[offset..];
+            if whole_atom_spans(segment, &range) {
+                cursor = range.end;
                 ranges.push((segment.segment_id, range));
-                start = end;
+                tail = &found[source.len()..];
             } else {
-                start += 1;
+                // A later, overlapping occurrence may lie wholly in visible text.
+                cursor = start + 1;
+                tail = &found[segment.atoms[start].ch.len_utf8()..];
             }
         }
     }
@@ -159,8 +168,12 @@ pub fn highlights(
     }).collect()
 }
 
-fn single_line(value: &str) -> String {
-    value.replace("\r\n", " ").replace(['\r', '\n'], " ")
+fn single_line(value: &str) -> Cow<'_, str> {
+    if value.contains(['\r', '\n']) {
+        Cow::Owned(value.replace("\r\n", " ").replace(['\r', '\n'], " "))
+    } else {
+        Cow::Borrowed(value)
+    }
 }
 
 fn encode(value: &str) -> Vec<u8> {
@@ -231,14 +244,27 @@ pub fn render(
     values: &VariableValues,
     produce_rtf: bool,
 ) -> Rendered {
-    let values: VariableValues = values.iter().map(|(key, value)| (key.clone(), single_line(value))).collect();
+    // A whole book may define thousands of variables. Normalize only those
+    // used in this chapter and borrow the common single-line case.
+    let values: HashMap<_, _> = bindings.iter().filter_map(|binding| {
+        let id = binding.variable_id;
+        values.get(&id.to_string()).map(|value| (id, single_line(value)))
+    }).collect();
     let mut warnings = parsed.meta.parse_warnings.clone();
     let mut edits = Vec::new();
     let mut unresolved_bindings = Vec::new();
     for binding in bindings {
-        let value = values.get(&binding.variable_id.to_string());
-        match (binding_matches(parsed, content_hash, binding), value) {
-            (Ok(matches), Some(value)) => {
+        let value = values.get(&binding.variable_id).map(|v| v.as_ref())
+            .filter(|value: &&str| !value.trim().is_empty() && !value.contains('\0'));
+        match binding_matches(parsed, content_hash, binding) {
+            Ok(matches) => {
+                if value.is_none() {
+                    unresolved_bindings.push(BindingIssue {
+                        binding_id: binding.id, variable_id: binding.variable_id,
+                        variable_label: binding.variable_label.clone(),
+                        reason: "参数值为空或含 NUL，已保留原文".into(),
+                    });
+                }
                 for (id, chars) in matches {
                     let segment = parsed.segment(id).expect("resolved segment");
                     let atoms = &segment.atoms[chars.clone()];
@@ -248,13 +274,13 @@ pub fn render(
                             binding.id, segment.label, atoms[0].group_depth,
                         ));
                     }
-                    edits.push(Edit { binding_id: binding.id, segment, chars, value });
+                    edits.push(Edit { binding_id: binding.id, segment, chars, value: value.unwrap_or_default() });
                 }
             }
-            (matches, _) => unresolved_bindings.push(BindingIssue {
+            Err(reason) => unresolved_bindings.push(BindingIssue {
                 binding_id: binding.id, variable_id: binding.variable_id,
                 variable_label: binding.variable_label.clone(),
-                reason: matches.err().unwrap_or_else(|| "No replacement value is available".into()),
+                reason,
             }),
         }
     }
@@ -277,6 +303,9 @@ pub fn render(
         }
         active.push(edit);
     }
+    // Blank parameters still claim their source ranges for conflict detection.
+    // Ignoring an unresolved binding must not let another rule edit that range.
+    edits.retain(|edit| !edit.value.is_empty());
     let applicable = parsed.meta.editable && conflicts.is_empty();
     let applied: &[Edit<'_>] = if applicable { &edits } else { &[] };
     let mut remaining = applied.iter().peekable();
@@ -313,7 +342,7 @@ fn apply(raw: &[u8], parsed: &ParsedRtf, edits: &[Edit<'_>]) -> Vec<u8> {
     for edit in edits {
         let mut value = Some(edit.value);
         for atom in &edit.segment.atoms[edit.chars.clone()] {
-            for span in &atom.spans {
+            for span in atom.spans() {
                 if spans.last().is_some_and(|(last, _)| last.end >= span.end) {
                     continue;
                 }
@@ -322,7 +351,7 @@ fn apply(raw: &[u8], parsed: &ParsedRtf, edits: &[Edit<'_>]) -> Vec<u8> {
                 }) {
                     last.end = span.end;
                 } else {
-                    spans.push((span.clone(), value.take()));
+                    spans.push((span, value.take()));
                 }
             }
         }

@@ -34,19 +34,13 @@ CREATE INDEX IF NOT EXISTS idx_node_parallel_images_node_id
     ON node_parallel_images(node_id, sort_order, id);
 "#;
 
-pub(super) fn migrate_parallel_images(conn: &Connection) -> Result<()> {
-    conn.execute_batch(PARALLEL_IMAGES_SCHEMA)?;
-    Ok(())
-}
-
 const PARALLEL_IMAGE_SELECT: &str = "
 SELECT id, node_id, content_hash, mime_type, width, height, bytes_len,
        CASE WHEN length(data) <= ?2 THEN data ELSE NULL END,
        length(data), note, sort_order, created_at, updated_at
 FROM node_parallel_images";
 
-fn parallel_image_row(row: &Row<'_>) -> Result<ParallelImageDto> {
-    let mime: String = row.get(3)?;
+fn image_bytes(row: &Row<'_>) -> Result<Vec<u8>> {
     let declared_len: i64 = row.get(6)?;
     let stored_len: i64 = row.get(8)?;
     if declared_len <= 0
@@ -69,6 +63,13 @@ fn parallel_image_row(row: &Row<'_>) -> Result<ParallelImageDto> {
             "Stored parallel image size does not match decoded content",
         ));
     }
+    storage::verify_hash(&raw, &row.get::<_, String>(2)?)?;
+    Ok(raw)
+}
+
+fn parallel_image_row(row: &Row<'_>) -> Result<ParallelImageDto> {
+    let mime: String = row.get(3)?;
+    let raw = image_bytes(row)?;
     let width = row
         .get::<_, Option<i64>>(4)?
         .and_then(|value| u32::try_from(value).ok())
@@ -104,7 +105,17 @@ fn parallel_image_by_id(conn: &Connection, id: i64) -> Result<ParallelImageDto> 
     parallel_image_row(row)
 }
 
-fn validate_and_prepare(item: NewParallelImage) -> Result<(String, Option<i64>, Option<i64>, i64, String, Vec<u8>, String)> {
+struct PreparedImage {
+    mime: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    bytes_len: i64,
+    hash: String,
+    encoded: Vec<u8>,
+    note: String,
+}
+
+fn validate_and_prepare(item: NewParallelImage) -> Result<PreparedImage> {
     if item.data.is_empty() {
         return Err(AppError::invalid("图片数据不能为空"));
     }
@@ -124,15 +135,15 @@ fn validate_and_prepare(item: NewParallelImage) -> Result<(String, Option<i64>, 
     let hash = hex::encode(Sha256::digest(&item.data));
     let bytes_len = item.data.len() as i64;
     let encoded = storage::encode_asset(item.data)?;
-    Ok((
+    Ok(PreparedImage {
         mime,
-        item.width.map(i64::from),
-        item.height.map(i64::from),
+        width: item.width,
+        height: item.height,
         bytes_len,
         hash,
         encoded,
-        item.note.trim().to_string(),
-    ))
+        note: item.note.trim().to_string(),
+    })
 }
 
 impl Database {
@@ -178,16 +189,16 @@ impl Database {
                     node_id, content_hash, mime_type, width, height, bytes_len, data, note, sort_order, created_at, updated_at
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
             )?;
-            for (mime, width, height, bytes_len, hash, encoded, note) in prepared {
+            for image in prepared {
                 insert.execute(params![
                     node_id,
-                    hash,
-                    mime,
-                    width,
-                    height,
-                    bytes_len,
-                    encoded,
-                    note,
+                    image.hash,
+                    image.mime,
+                    image.width,
+                    image.height,
+                    image.bytes_len,
+                    image.encoded,
+                    image.note,
                     next_order,
                     timestamp,
                 ])?;
@@ -283,38 +294,9 @@ impl Database {
 
     pub fn get_parallel_image_raw(&self, id: i64) -> Result<(String, Vec<u8>)> {
         let conn = self.connection()?;
-        let (mime, declared_len, stored_len, stored): (String, i64, i64, Option<Vec<u8>>) =
-            require_row(
-                conn.query_row(
-                    "SELECT mime_type, bytes_len, length(data),
-                            CASE WHEN length(data) <= ?2 THEN data ELSE NULL END
-                     FROM node_parallel_images WHERE id = ?1",
-                    params![id, MAX_STORED_BLOB_LEN],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                ),
-                "ParallelImage",
-                id,
-            )?;
-        if declared_len <= 0
-            || declared_len as usize > PARALLEL_IMAGE_LIMIT
-            || stored_len <= 0
-            || stored_len > MAX_STORED_BLOB_LEN
-        {
-            return Err(AppError::new(
-                "DATABASE_ERROR",
-                "Stored parallel image exceeds allowed size limit",
-            ));
-        }
-        let stored = stored.ok_or_else(|| {
-            AppError::new("DATABASE_ERROR", "Stored parallel image data exceeds size limit")
-        })?;
-        let raw = storage::decode_asset_with_limit(stored, PARALLEL_IMAGE_LIMIT as u64)?;
-        if raw.len() as i64 != declared_len {
-            return Err(AppError::new(
-                "DATABASE_ERROR",
-                "Stored parallel image size does not match decoded content",
-            ));
-        }
-        Ok((mime, raw))
+        let mut stmt = conn.prepare(&format!("{PARALLEL_IMAGE_SELECT} WHERE id = ?1"))?;
+        let mut rows = stmt.query(params![id, MAX_STORED_BLOB_LEN])?;
+        let row = rows.next()?.ok_or_else(|| AppError::missing("ParallelImage", id))?;
+        Ok((row.get(3)?, image_bytes(row)?))
     }
 }

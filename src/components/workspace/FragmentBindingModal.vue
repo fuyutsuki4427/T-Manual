@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { Check, Search, X } from 'lucide-vue-next';
+import { suggestBinding } from '../../utils/binding';
 import type { BindingMode, BindingScope, RtfSegmentDto, VariableDefDto } from '../../types/api';
 
 export interface BindingSelectionInfo {
@@ -67,13 +68,17 @@ const filteredVariables = computed(() => {
   );
 });
 
+const hasVisibleSelection = computed(() =>
+  filteredVariables.value.some(v => v.id === form.existingVariableId)
+);
+
 watch(
   [() => props.open, () => props.selection],
   ([isOpen, sel]) => {
     if (!isOpen || !sel) return;
     const trimmed = sel.sourceText.trim();
-    const isNumericOrShort = /^\d+([.-]\d+)?$/.test(trimmed) || trimmed.length <= 2;
-    form.mode = sel.segmentKind === 'shape_text' || isNumericOrShort ? 'exact_occurrence' : 'global_text';
+    const suggestion = suggestBinding(props.variables, sel);
+    form.mode = suggestion.mode;
     form.scope = sel.segmentKind === 'shape_text' ? 'shape_only' : 'all';
 
     const baseKey =
@@ -92,19 +97,8 @@ watch(
     form.newCategory = sel.segmentKind === 'shape_text' ? '图片标注' : '机型参数';
     form.newDescription = sel.inferredDescription;
 
-    const matchedVar = props.variables.find(
-      (v) =>
-        v.defaultValue === sel.sourceText ||
-        v.label === sel.sourceText ||
-        (sel.inferredHeader ? v.label === sel.inferredHeader : false)
-    );
-    if (matchedVar) {
-      form.createNew = false;
-      form.existingVariableId = matchedVar.id;
-    } else {
-      form.createNew = true;
-      form.existingVariableId = props.variables[0]?.id ?? null;
-    }
+    form.createNew = suggestion.variableId === null;
+    form.existingVariableId = suggestion.variableId;
     existingVarSearch.value = '';
 
     void nextTick(() => {
@@ -147,7 +141,7 @@ onBeforeUnmount(() => {
 function submitBind() {
   const sel = props.selection;
   if (!sel) return;
-  if (!form.createNew && !form.existingVariableId) return;
+  if (!form.createNew && !hasVisibleSelection.value) return;
   if (form.createNew && (!form.newKey.trim() || !form.newLabel.trim())) return;
 
   emit('submit', {
@@ -385,7 +379,8 @@ function submitBind() {
             </button>
             <button
               type="submit"
-              class="inline-flex items-center gap-1 rounded-md bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+              :disabled="!form.createNew && !hasVisibleSelection"
+              class="inline-flex items-center gap-1 rounded-md bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Check class="h-3.5 w-3.5" />
               确认绑定

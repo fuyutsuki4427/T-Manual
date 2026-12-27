@@ -1,11 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { api, formatError, preassemblyApi } from '../services/tauri';
 import type {
   AssemblyChapterPreviewDto,
   DraftPreassemblyNoteInput,
-  FragmentDetail,
-  FragmentImageDto,
   LanguageDto,
   LayoutColumns,
   ManualAssemblyPreviewResult,
@@ -27,7 +25,10 @@ import {
   buildCombinedFlowHtmlDoc,
   buildSingleChapterPreviewDoc,
 } from '../utils/assemblyPreviewHtml';
+import { usePmDraftWriter } from '../composables/usePmDraftWriter';
+import { useChapterCache } from '../composables/useChapterCache';
 import { useThreeColumnLayout } from '../composables/useThreeColumnLayout';
+import { branchesContaining, chapterRows, chaptersByTag, chapterTree, fragmentLanguage } from '../utils/chapters';
 import PaneSplitter from './PaneSplitter.vue';
 import AssemblyChapterSelector from './assembly/AssemblyChapterSelector.vue';
 import AssemblyPreviewHeader from './assembly/AssemblyPreviewHeader.vue';
@@ -47,6 +48,9 @@ interface SavedAssemblySelection {
 
 const props = defineProps<{
   nodes: NodeSummary[];
+  selectionKey: string;
+  startInPreassembly: boolean;
+  confirmAction: (options: { title: string; message: string; confirmText: string }) => Promise<boolean>;
   variables: VariableDefDto[];
   presets: PresetDto[];
   activePresetId: number | null;
@@ -68,7 +72,7 @@ const emit = defineEmits<{
     description: string;
     done?: (ok: boolean) => void;
   }): void;
-  (e: 'send-to-queue', nodeIds: number[]): void;
+  (e: 'send-to-queue', nodeIds: number[], fallback: boolean): void;
   (e: 'jump-to-editor', nodeId: number): void;
   (e: 'update-node-columns', payload: { nodeId: number; layoutColumns: LayoutColumns }): void;
   (e: 'notify', payload: { text: string; kind: 'success' | 'error' | 'info' }): void;
@@ -101,18 +105,13 @@ const activeLangName = computed(
 );
 const isNonDefaultLang = computed(() => effectiveAssemblyLang.value !== 'zh');
 
-function nodeHasEffectiveFragment(node: Pick<NodeSummary, 'hasFragment' | 'availableLangs'> | undefined): boolean {
-  if (!node) return false;
-  if (node.hasFragment) return true;
-  return fallbackToDefaultLang.value && isNonDefaultLang.value && (node.availableLangs?.includes('zh') ?? false);
+function nodeHasEffectiveFragment(node: NodeSummary | undefined): boolean {
+  return fragmentLanguage(node, effectiveAssemblyLang.value, fallbackToDefaultLang.value) !== null;
 }
 
 function effectiveLangForNode(nodeId: number): string {
-  const summary = nodeById.value.get(nodeId);
-  if (summary && !summary.hasFragment && fallbackToDefaultLang.value && isNonDefaultLang.value) {
-    return 'zh';
-  }
-  return effectiveAssemblyLang.value;
+  return fragmentLanguage(nodeById.value.get(nodeId), effectiveAssemblyLang.value, fallbackToDefaultLang.value)
+    ?? effectiveAssemblyLang.value;
 }
 
 const missingTargetLangNodes = computed(() =>
@@ -132,10 +131,12 @@ const selectedFilterTag = ref<string | null>(null);
 const highlightedVarId = ref<number | null>(null);
 
 const savedSelection = ref<SavedAssemblySelection | null>(null);
+const selectionStorageKey = computed(() => props.selectionKey === 'master'
+  ? LAST_SELECTION_STORAGE_KEY : `${LAST_SELECTION_STORAGE_KEY}:${props.selectionKey}`);
 
 function loadSavedSelectionFromStorage(): SavedAssemblySelection | null {
   try {
-    const raw = window.localStorage.getItem(LAST_SELECTION_STORAGE_KEY);
+    const raw = window.localStorage.getItem(selectionStorageKey.value);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<SavedAssemblySelection>;
     if (!Array.isArray(parsed.checkedNodeIds)) return null;
@@ -163,7 +164,7 @@ function persistSelectionSnapshot() {
     savedAt: new Date().toISOString(),
   };
   try {
-    window.localStorage.setItem(LAST_SELECTION_STORAGE_KEY, JSON.stringify(snapshot));
+    window.localStorage.setItem(selectionStorageKey.value, JSON.stringify(snapshot));
     savedSelection.value = snapshot;
   } catch {
     // Ignore storage errors
@@ -208,59 +209,12 @@ const nodeById = computed(() => {
 
 const selectedPlatformId = ref<number | null>(null);
 
-const platformOrderMap = computed(() => {
-  const map = new Map<number, number>();
-  (props.platforms ?? []).forEach((p, idx) => map.set(p.id, idx));
-  return map;
-});
-
-const treeRoots = computed<TreeNode[]>(() => {
-  const map = new Map<number, TreeNode>();
-  const sorted = [...props.nodes].sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
-  for (const n of sorted) map.set(n.id, { ...n, hasFragment: nodeHasEffectiveFragment(n), children: [] });
-  const roots: TreeNode[] = [];
-  for (const n of sorted) {
-    const item = map.get(n.id)!;
-    if (n.parentId !== null && map.has(n.parentId)) {
-      map.get(n.parentId)!.children.push(item);
-    } else {
-      roots.push(item);
-    }
-  }
-  roots.sort((a, b) => {
-    const pa = platformOrderMap.value.get(a.platformId) ?? 9999;
-    const pb = platformOrderMap.value.get(b.platformId) ?? 9999;
-    return pa - pb || a.sortOrder - b.sortOrder || a.id - b.id;
-  });
-  return roots;
-});
-
-const treeNodeById = computed(() => {
-  const map = new Map<number, TreeNode>();
-  function walk(list: TreeNode[]) {
-    for (const n of list) {
-      map.set(n.id, n);
-      walk(n.children);
-    }
-  }
-  walk(treeRoots.value);
-  return map;
-});
-
-// Ordered list of all checked fragment IDs following exact document pre-order traversal
-const orderedCheckedNodeIds = computed<number[]>(() => {
-  const out: number[] = [];
-  function walk(list: TreeNode[]) {
-    for (const n of list) {
-      if (n.hasFragment && checkedIds.has(n.id)) {
-        out.push(n.id);
-      }
-      walk(n.children);
-    }
-  }
-  walk(treeRoots.value);
-  return out;
-});
+const treeRoots = computed(() => chapterTree(props.nodes, props.platforms, nodeHasEffectiveFragment));
+const orderedRows = computed(() => chapterRows(treeRoots.value));
+const treeNodeById = computed(() => new Map(orderedRows.value.map(({ node }) => [node.id, node])));
+const orderedCheckedNodeIds = computed(() => orderedRows.value
+  .filter(({ node }) => node.hasFragment && checkedIds.has(node.id))
+  .map(({ node }) => node.id));
 
 // ==================== PM Pre-Assembly Sender Mode ====================
 const workMode = ref<'assembly' | 'preassembly'>('assembly');
@@ -269,29 +223,15 @@ const preassemblyTitle = ref('');
 const preassemblyGlobalNote = ref('');
 const preassemblyChapterNotes = reactive<Record<number, string>>({});
 const preassemblyGapNotes = ref<DraftPreassemblyNoteInput[]>([]);
-const preassemblyDraftSavedAt = ref<string | null>(null);
-const preassemblyDraftLoaded = ref(false);
 const readingDraft = ref(false);
 let normalSelection: number[] = [];
-let draftWrite = Promise.resolve(true);
+let normalMultiSelect: number[] = [];
 const exportingPreassembly = ref(false);
-let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let gapNoteSeq = 1;
 
-const orderedPreassemblySelectedNodes = computed<NodeSummary[]>(() => {
-  const out: NodeSummary[] = [];
-  function walk(list: TreeNode[]) {
-    for (const n of list) {
-      if (checkedIds.has(n.id)) {
-        const summary = nodeById.value.get(n.id);
-        if (summary) out.push(summary);
-      }
-      walk(n.children);
-    }
-  }
-  walk(treeRoots.value);
-  return out;
-});
+const orderedPreassemblySelectedNodes = computed(() => orderedRows.value
+  .filter(({ node }) => checkedIds.has(node.id))
+  .map(({ node }) => nodeById.value.get(node.id)!));
 
 const preassemblySelectedParallelCount = computed(
   () => orderedPreassemblySelectedNodes.value.filter((n) => n.kind === 'parallel').length
@@ -343,43 +283,23 @@ function buildPreassemblyDraftNotes(): DraftPreassemblyNoteInput[] {
   return notes;
 }
 
-function scheduleSavePmDraft() {
-  if (!isPreassemblyMode.value || !preassemblyDraftLoaded.value) return;
-  if (draftSaveTimer) clearTimeout(draftSaveTimer);
-  draftSaveTimer = setTimeout(() => {
-    void savePmDraftNow();
-  }, 400);
-}
-
-function savePmDraftNow() {
-  if (draftSaveTimer) clearTimeout(draftSaveTimer);
-  draftSaveTimer = null;
-  if (!isPreassemblyMode.value || !preassemblyDraftLoaded.value) return draftWrite;
-  const nowIso = new Date().toISOString();
-  const draft = {
+function draftSnapshot() {
+  return {
     title: preassemblyTitle.value,
     selectedNodeIds: orderedPreassemblySelectedNodes.value.map(n => n.id),
     activePresetId: props.activePresetId,
     overrides: { ...props.overrides },
     notes: buildPreassemblyDraftNotes(),
-    updatedAt: nowIso,
   };
-  draftWrite = draftWrite.then(async () => {
-    try {
-      await preassemblyApi.savePmDraft(draft);
-      preassemblyDraftSavedAt.value = nowIso;
-      return true;
-    } catch (err) {
-      emit('notify', { text: `预组草稿保存失败：${formatError(err)}`, kind: 'error' });
-      return false;
-    }
-  });
-  return draftWrite;
 }
 
+const draftWriter = usePmDraftWriter(draftSnapshot, error => {
+  emit('notify', { text: `预组草稿保存失败：${formatError(error)}`, kind: 'error' });
+});
+const preassemblyDraftSavedAt = draftWriter.savedAt;
+
 async function flushDraft() {
-  if (draftSaveTimer || !(await draftWrite)) return savePmDraftNow();
-  return true;
+  return !readingDraft.value && await draftWriter.flush();
 }
 
 async function leavePreassemblyMode() {
@@ -387,7 +307,8 @@ async function leavePreassemblyMode() {
   workMode.value = 'assembly';
   checkedIds.clear();
   for (const id of normalSelection) checkedIds.add(id);
-  preassemblyDraftLoaded.value = false;
+  multiSelectParents.clear();
+  for (const id of normalMultiSelect) multiSelectParents.add(id);
 }
 
 function resetDefaultPreassemblySelection() {
@@ -402,7 +323,6 @@ function resetDefaultPreassemblySelection() {
   walk(treeRoots.value);
   const first = orderedPreassemblySelectedNodes.value[0];
   if (first) previewNodeId.value = first.id;
-  scheduleSavePmDraft();
 }
 
 async function enterPreassemblyMode() {
@@ -411,8 +331,9 @@ async function enterPreassemblyMode() {
   try {
     const draft = await preassemblyApi.loadPmDraft();
     normalSelection = [...checkedIds];
+    normalMultiSelect = [...multiSelectParents];
+    multiSelectParents.clear();
     workMode.value = 'preassembly';
-    preassemblyDraftLoaded.value = true;
     if (draft) {
       emit('restore-draft-settings', draft.activePresetId, draft.overrides);
       preassemblyTitle.value = draft.title;
@@ -435,15 +356,21 @@ async function enterPreassemblyMode() {
       preassemblyDraftSavedAt.value = draft.updatedAt || null;
 
       const validIds = draft.selectedNodeIds.filter((id) => nodeById.value.has(id));
-      if (validIds.length > 0 || draft.selectedNodeIds.length === 0) {
-        checkedIds.clear();
-        for (const id of validIds) checkedIds.add(id);
-        previewNodeId.value = validIds[0] ?? null;
-        emit('notify', { text: `已恢复预组草稿（${validIds.length} 章）`, kind: 'info' });
-        return;
+      checkedIds.clear();
+      for (const id of validIds) checkedIds.add(id);
+      for (const group of parallelGroups.value) {
+        if (group.selectedCount > 1) multiSelectParents.add(group.parentId);
       }
+      previewNodeId.value = validIds[0] ?? null;
+      const missing = draft.selectedNodeIds.length - validIds.length;
+      const warning = missing ? `，原有 ${missing} 章已移除，请核对选章` : '';
+      emit('notify', { text: `已恢复预组草稿（${validIds.length} 章）${warning}`, kind: 'info' });
+    } else {
+      resetDefaultPreassemblySelection();
+      draftWriter.schedule();
     }
-    resetDefaultPreassemblySelection();
+    // Loading a historical draft must not rewrite it before the first edit.
+    await nextTick();
   } catch (err) {
     emit('notify', { text: `读取预组草稿失败：${formatError(err)}`, kind: 'error' });
   } finally {
@@ -451,8 +378,12 @@ async function enterPreassemblyMode() {
   }
 }
 
-watch([orderedPreassemblySelectedNodes, () => props.activePresetId, () => props.overrides],
-  scheduleSavePmDraft, { deep: true });
+watch([
+  checkedIds, preassemblyTitle, preassemblyGlobalNote, preassemblyChapterNotes, preassemblyGapNotes,
+  () => props.activePresetId, () => props.overrides,
+], () => {
+  if (isPreassemblyMode.value && !readingDraft.value) draftWriter.schedule();
+}, { deep: true });
 
 function handleUpdateChapterNote(payload: { nodeId: number; body: string }) {
   if (payload.body.trim()) {
@@ -460,7 +391,6 @@ function handleUpdateChapterNote(payload: { nodeId: number; body: string }) {
   } else {
     delete preassemblyChapterNotes[payload.nodeId];
   }
-  scheduleSavePmDraft();
 }
 
 function handleAddGapNote(payload: {
@@ -480,36 +410,37 @@ function handleAddGapNote(payload: {
     sortOrder: preassemblyGapNotes.value.length,
     body: payload.body,
   });
-  scheduleSavePmDraft();
 }
 
 function handleUpdateGapNote(payload: { id: string; body: string }) {
   const item = preassemblyGapNotes.value.find((g) => g.id === payload.id);
-  if (item) {
-    item.body = payload.body;
-    scheduleSavePmDraft();
-  }
+  if (item) item.body = payload.body;
 }
 
 function handleDeleteGapNote(id: string) {
   preassemblyGapNotes.value = preassemblyGapNotes.value.filter((g) => g.id !== id);
-  scheduleSavePmDraft();
 }
 
 async function handleClearPmDraft() {
+  if (!(await props.confirmAction({
+    title: '清空预组草稿',
+    message: '将清空本次预组的标题和全部备注，并重新勾选普通章节。确认后将自动保存。',
+    confirmText: '清空并重置',
+  }))) return;
   preassemblyTitle.value = '';
   preassemblyGlobalNote.value = '';
   for (const k of Object.keys(preassemblyChapterNotes)) delete preassemblyChapterNotes[Number(k)];
   preassemblyGapNotes.value = [];
   preassemblyDraftSavedAt.value = null;
   resetDefaultPreassemblySelection();
-  if (!(await savePmDraftNow())) return;
+  if (!(await flushDraft())) return;
   emit('notify', { text: '已重置预组草稿与默认选章（全选普通章、不选并行章）', kind: 'info' });
 }
 
 async function handleExportPreassemblyPackage() {
-  const selectedIds = orderedPreassemblySelectedNodes.value.map((n) => n.id);
-  if (selectedIds.length === 0) {
+  if (exportingPreassembly.value || readingDraft.value) return;
+  const snapshot = draftSnapshot();
+  if (snapshot.selectedNodeIds.length === 0) {
     emit('notify', { text: '请先勾选至少一个章节后再生成预组文件', kind: 'error' });
     return;
   }
@@ -519,14 +450,11 @@ async function handleExportPreassemblyPackage() {
     const targetPath = await preassemblyApi.pickPreassemblySavePath(titleText);
     if (!targetPath) return;
     const res = await preassemblyApi.exportFromMaster({
+      ...snapshot,
       title: titleText,
-      selectedNodeIds: selectedIds,
-      activePresetId: props.activePresetId,
-      overrides: { ...props.overrides },
-      notes: buildPreassemblyDraftNotes(),
       targetPath,
     });
-    await savePmDraftNow();
+    await flushDraft();
     emit('notify', {
       text: `已生成预组文件（${res.nodeCount} 章，${res.noteCount} 条备注，${(res.bytesLen / 1024).toFixed(1)} KB）：${res.path}`,
       kind: 'success',
@@ -543,6 +471,7 @@ async function handleExportPreassemblyPackage() {
 
 defineExpose({
   enterPreassemblyMode,
+  get exportingManual() { return exportingManual.value; },
   exportingPreassembly,
   flushDraft,
 });
@@ -565,27 +494,18 @@ function collectSubtreeFragmentIds(node: TreeNode, includeParallel = false, out:
 }
 
 const parallelGroups = computed<ParallelGroupInfo[]>(() => {
+  const selected = branchesContaining(orderedRows.value, checkedIds);
   const groups: ParallelGroupInfo[] = [];
-  function walk(list: TreeNode[]) {
-    for (const n of list) {
-      const pChildren = n.children.filter((c) => c.kind === 'parallel');
-      if (pChildren.length > 0) {
-        let selectedCount = 0;
-        for (const opt of pChildren) {
-          const ids = collectSubtreeFragmentIds(opt, true);
-          if (ids.some((id) => checkedIds.has(id))) selectedCount++;
-        }
-        groups.push({
-          parentId: n.id,
-          parentTitle: n.title,
-          options: pChildren,
-          selectedCount,
-        });
-      }
-      walk(n.children);
-    }
+  for (const { node } of orderedRows.value) {
+    const options = node.children.filter(c => c.kind === 'parallel');
+    if (!options.length) continue;
+    groups.push({
+      parentId: node.id,
+      parentTitle: node.title,
+      options,
+      selectedCount: options.filter(c => selected.has(c.id)).length,
+    });
   }
-  walk(treeRoots.value);
   return groups;
 });
 
@@ -639,9 +559,11 @@ const scopedTreeRoots = computed(() =>
     : treeRoots.value.filter((root) => root.platformId === selectedPlatformId.value),
 );
 
-const visibleTree = computed(() =>
-  filterTree(scopedTreeRoots.value, searchQuery.value.trim().toLowerCase()),
-);
+const visibleTree = computed(() => {
+  const query = searchQuery.value.trim().toLowerCase();
+  if (!query && !selectedFilterTag.value && treeFilter.value === 'all') return scopedTreeRoots.value;
+  return filterTree(scopedTreeRoots.value, query);
+});
 
 // ==================== Selection Actions ====================
 function toggleNormalNode(node: TreeNode) {
@@ -654,7 +576,6 @@ function toggleNormalNode(node: TreeNode) {
     for (const id of ids) checkedIds.add(id);
   }
   previewNodeId.value = node.id;
-  scheduleSavePmDraft();
 }
 
 function toggleParallelOption(payload: { node: TreeNode; parentId: number }) {
@@ -683,7 +604,6 @@ function toggleParallelOption(payload: { node: TreeNode; parentId: number }) {
     for (const id of targetIds) checkedIds.add(id);
   }
   previewNodeId.value = node.id;
-  scheduleSavePmDraft();
 }
 
 function toggleParallelMulti(parentId: number) {
@@ -723,7 +643,6 @@ function selectAllNormalChapters() {
   if (orderedCheckedNodeIds.value.length > 0 && previewNodeId.value === null) {
     previewNodeId.value = orderedCheckedNodeIds.value[0];
   }
-  scheduleSavePmDraft();
 }
 
 function clearAllSelections() {
@@ -731,31 +650,13 @@ function clearAllSelections() {
 }
 
 function selectChaptersByTag(tag: string) {
-  let added = 0;
-  function walk(list: TreeNode[], ancestorHasTag: boolean) {
-    for (const n of list) {
-      const hasTag = ancestorHasTag || n.tags.includes(tag);
-      if (hasTag && (isPreassemblyMode.value || n.hasFragment)) {
-        if (n.kind === 'parallel' && n.parentId !== null && !multiSelectParents.has(n.parentId)) {
-          // Respect single-select: clear sibling parallels first
-          const parent = treeNodeById.value.get(n.parentId);
-          if (parent) {
-            for (const sib of parent.children) {
-              if (sib.kind === 'parallel' && sib.id !== n.id) {
-                for (const id of collectSubtreeFragmentIds(sib, true)) checkedIds.delete(id);
-              }
-            }
-          }
-        }
-        if (!checkedIds.has(n.id)) added++;
-        checkedIds.add(n.id);
-      }
-      walk(n.children, hasTag);
-    }
-  }
-  walk(treeRoots.value, false);
+  const { ids, skippedGroups } = chaptersByTag(
+    scopedTreeRoots.value, tag, checkedIds, multiSelectParents, isPreassemblyMode.value
+  );
+  for (const id of ids) checkedIds.add(id);
+  const warning = skippedGroups ? `，${skippedGroups} 组并行备选需手动确认` : '';
   emit('notify', {
-    text: added > 0 ? `已按标签「${tag}」新增勾选 ${added} 个章节` : `标签「${tag}」匹配的章节已在勾选列表中`,
+    text: `按标签「${tag}」新增勾选 ${ids.length} 个章节${warning}`,
     kind: 'info',
   });
 }
@@ -796,50 +697,11 @@ const singleSubView = ref<'html' | 'text' | 'images'>('html');
 const flowSubView = ref<'html' | 'text'>('html');
 const previewNodeId = ref<number | null>(null);
 
-function clearLanguageCaches() {
-  for (const key of Object.keys(fragmentCache)) delete fragmentCache[Number(key)];
-  for (const key of Object.keys(imageCache)) delete imageCache[Number(key)];
-  for (const key of Object.keys(imageErrorMap)) delete imageErrorMap[Number(key)];
-  loadingFragments.clear();
-  loadingImages.clear();
-}
-
-watch([effectiveAssemblyLang, fallbackToDefaultLang], () => {
-  if (!isNonDefaultLang.value && fallbackToDefaultLang.value) {
-    fallbackToDefaultLang.value = false;
-    return;
-  }
-  clearLanguageCaches();
-  scheduleRefreshPreviews();
-});
-
-// Fragment HTML/detail & images cache (avoids re-fetching on every variable keystroke)
-const fragmentCache = reactive<Record<number, FragmentDetail | null>>({});
-const loadingFragments = reactive(new Set<number>());
-const imageCache = reactive<Record<number, FragmentImageDto[]>>({});
-const loadingImages = reactive(new Set<number>());
-const imageErrorMap = reactive<Record<number, string | null>>({});
-
-const focusedImages = computed<FragmentImageDto[]>(() =>
-  previewNodeId.value !== null ? (imageCache[previewNodeId.value] ?? []) : []
-);
-
-async function ensureFocusedImagesLoaded(nodeId: number) {
-  if (nodeId in imageCache || loadingImages.has(nodeId)) return;
-  if (!nodeHasEffectiveFragment(nodeById.value.get(nodeId))) {
-    imageCache[nodeId] = [];
-    return;
-  }
-  loadingImages.add(nodeId);
-  imageErrorMap[nodeId] = null;
-  try {
-    imageCache[nodeId] = await api.listFragmentImages(nodeId, effectiveLangForNode(nodeId));
-  } catch (err) {
-    imageErrorMap[nodeId] = formatError(err);
-  } finally {
-    loadingImages.delete(nodeId);
-  }
-}
+const fragments = useChapterCache(id => api.getFragment(id, effectiveLangForNode(id)), formatError);
+const images = useChapterCache(id => api.listFragmentImages(id, effectiveLangForNode(id)), formatError);
+const { values: fragmentCache, loading: loadingFragments } = fragments;
+const { values: imageCache, loading: loadingImages, errors: imageErrorMap } = images;
+const focusedImages = computed(() => previewNodeId.value === null ? [] : imageCache[previewNodeId.value] ?? []);
 
 // Single-chapter live render preview (works even when the focused chapter is NOT yet checked!)
 const focusedRenderPreview = ref<RenderPreviewResult | null>(null);
@@ -894,37 +756,22 @@ function toggleFocusedSelection() {
   }
 }
 
-async function ensureFragmentCached(nodeId: number) {
-  if (nodeId in fragmentCache || loadingFragments.has(nodeId)) return;
-  const summary = nodeById.value.get(nodeId);
-  if (!nodeHasEffectiveFragment(summary)) {
-    fragmentCache[nodeId] = null;
-    return;
-  }
-  loadingFragments.add(nodeId);
-  try {
-    fragmentCache[nodeId] = await api.getFragment(nodeId, effectiveLangForNode(nodeId));
-  } catch {
-    fragmentCache[nodeId] = null;
-  } finally {
-    loadingFragments.delete(nodeId);
-  }
-}
-
-async function ensureFragmentsBatch(nodeIds: number[]) {
-  const missing = nodeIds.filter(
-    (id) => !(id in fragmentCache) && !loadingFragments.has(id) && nodeHasEffectiveFragment(nodeById.value.get(id))
-  );
-  if (missing.length === 0) return;
-  const concurrency = 4;
+let batchVersion = 0;
+async function loadFlowSources() {
+  const version = ++batchVersion;
+  const flow = previewMode.value === 'flow' && flowSubView.value === 'html';
+  const ids = flow ? (assemblyPreview.value?.chapters ?? [])
+    .filter(ch => ch.hasPreviewHtml).map(ch => ch.nodeId) : [];
+  const keep = new Set(ids);
+  if (previewNodeId.value !== null) keep.add(previewNodeId.value);
+  fragments.retain(keep);
   let cursor = 0;
   async function worker() {
-    while (cursor < missing.length) {
-      const id = missing[cursor++];
-      await ensureFragmentCached(id);
+    while (version === batchVersion && cursor < ids.length) {
+      await fragments.load(ids[cursor++]);
     }
   }
-  await Promise.all(Array.from({ length: Math.min(concurrency, missing.length) }, () => worker()));
+  await Promise.all(Array.from({ length: Math.min(4, ids.length) }, worker));
 }
 
 function getOverridesPayload(): Record<string, string> | null {
@@ -936,14 +783,15 @@ let focusedPreviewSeq = 0;
 async function refreshFocusedPreview() {
   const nodeId = previewNodeId.value;
   const seq = ++focusedPreviewSeq;
+  loadingFocusedPreview.value = false;
+  focusedRenderPreview.value = null;
   if (nodeId === null || !nodeHasEffectiveFragment(nodeById.value.get(nodeId))) {
-    focusedRenderPreview.value = null;
     return;
   }
   loadingFocusedPreview.value = true;
   try {
     const [, preview] = await Promise.all([
-      ensureFragmentCached(nodeId),
+      fragments.load(nodeId),
       api.previewRenderedFragment(
         nodeId,
         props.activePresetId,
@@ -955,11 +803,13 @@ async function refreshFocusedPreview() {
     focusedRenderPreview.value = preview;
     // If HTML preview is missing for this chapter, automatically show text preview so it's never blank
     const frag = fragmentCache[nodeId];
-    if (frag && !frag.previewHtml && singleSubView.value === 'html') {
+    if (!frag?.previewHtml && singleSubView.value === 'html') {
       singleSubView.value = 'text';
     }
-  } catch {
-    if (seq === focusedPreviewSeq) focusedRenderPreview.value = null;
+  } catch (error) {
+    if (seq === focusedPreviewSeq) {
+      emit('notify', { text: `单章预览失败：${formatError(error)}`, kind: 'error' });
+    }
   } finally {
     if (seq === focusedPreviewSeq) loadingFocusedPreview.value = false;
   }
@@ -969,6 +819,7 @@ let assemblyPreviewSeq = 0;
 async function refreshAssemblyPreview() {
   const ids = orderedCheckedNodeIds.value;
   const seq = ++assemblyPreviewSeq;
+  allowUnresolvedExport.value = false;
   if (ids.length === 0 || (isPreassemblyMode.value && previewMode.value !== 'flow')) {
     loadingAssemblyPreview.value = false;
     assemblyPreview.value = null;
@@ -985,11 +836,10 @@ async function refreshAssemblyPreview() {
     );
     if (seq !== assemblyPreviewSeq) return;
     assemblyPreview.value = res;
-    if (previewMode.value === 'flow' && flowSubView.value === 'html') {
-      void ensureFragmentsBatch(ids);
-    }
+
   } catch (err) {
     if (seq === assemblyPreviewSeq) {
+      assemblyPreview.value = null;
       emit('notify', { text: `组装预览计算失败：${formatError(err)}`, kind: 'error' });
     }
   } finally {
@@ -997,62 +847,67 @@ async function refreshAssemblyPreview() {
   }
 }
 
-let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 function scheduleRefreshPreviews() {
-  if (refreshTimer) clearTimeout(refreshTimer);
+  clearTimeout(refreshTimer);
+  focusedPreviewSeq++;
+  assemblyPreviewSeq++;
+  allowUnresolvedExport.value = false;
+  loadingAssemblyPreview.value = true;
+  focusedRenderPreview.value = null;
   refreshTimer = setTimeout(() => {
     void refreshAssemblyPreview();
     void refreshFocusedPreview();
   }, 150);
 }
 
-watch(previewNodeId, (id) => {
-  void refreshFocusedPreview();
-  if (id !== null && previewMode.value === 'single' && singleSubView.value === 'images') {
-    void ensureFocusedImagesLoaded(id);
+watch([effectiveAssemblyLang, fallbackToDefaultLang, () => props.nodes], () => {
+  if (!isNonDefaultLang.value) fallbackToDefaultLang.value = false;
+  batchVersion++;
+  fragments.clear();
+  images.clear();
+  assemblyPreview.value = null;
+  scheduleRefreshPreviews();
+});
+
+watch(previewNodeId, () => void refreshFocusedPreview());
+watch([previewMode, singleSubView, previewNodeId, effectiveAssemblyLang, fallbackToDefaultLang, () => props.nodes], () => {
+  const id = previewNodeId.value;
+  images.retain(new Set(id === null ? [] : [id]));
+  if (previewMode.value === 'single' && singleSubView.value === 'images' &&
+      id !== null && nodeHasEffectiveFragment(nodeById.value.get(id))) {
+    void images.load(id);
   }
 });
 
-watch([previewMode, singleSubView], ([mode, sub]) => {
-  if (mode === 'single' && sub === 'images' && previewNodeId.value !== null) {
-    void ensureFocusedImagesLoaded(previewNodeId.value);
-  }
-});
-
-watch([orderedCheckedNodeIds, () => !isPreassemblyMode.value || previewMode.value === 'flow'], ([ids]) => {
+watch([orderedCheckedNodeIds, () => !isPreassemblyMode.value || previewMode.value === 'flow'], () => {
+  assemblyPreview.value = null;
   void refreshAssemblyPreview();
-  if (previewMode.value === 'flow' && flowSubView.value === 'html' && ids.length > 0) {
-    void ensureFragmentsBatch(ids);
+});
+watch([previewMode, flowSubView, assemblyPreview, previewNodeId], () => void loadFlowSources());
+watch([() => props.activePresetId, () => props.presets, () => ({ ...props.overrides })],
+  scheduleRefreshPreviews);
+
+const exportIssue = computed(() => {
+  if (orderedCheckedNodeIds.value.length === 0) return '';
+  if (loadingAssemblyPreview.value) return '正在核对组装清单…';
+  const result = assemblyPreview.value;
+  if (!result || result.totalChapters !== orderedCheckedNodeIds.value.length) {
+    return '当前清单尚未核对通过，请重新选择章节。';
   }
+  const damaged = result.chapters.find(ch => !ch.ok && !ch.conflicts.length && !ch.unresolvedBindings.length);
+  return damaged ? `「${damaged.title}」原稿无法解析，请重新采集。` : '';
 });
 
-watch([previewMode, flowSubView], ([mode, sub]) => {
-  if (mode === 'flow' && sub === 'html' && orderedCheckedNodeIds.value.length > 0) {
-    void ensureFragmentsBatch(orderedCheckedNodeIds.value);
-  }
-});
-
-watch(
-  () => props.activePresetId,
-  () => {
-    scheduleRefreshPreviews();
-  }
-);
-
-watch(
-  () => props.presets,
-  () => {
-    scheduleRefreshPreviews();
-  }
-);
-
-watch(
-  () => ({ ...props.overrides }),
-  () => {
-    scheduleRefreshPreviews();
-  },
-  { deep: true }
-);
+async function confirmSelection() {
+  const omitted = orderedRows.value.filter(({ node }) => checkedIds.has(node.id) && !node.hasFragment);
+  if (!omitted.length) return true;
+  return props.confirmAction({
+    title: `${omitted.length} 个已勾选章节缺少${activeLangName.value}原稿`,
+    message: `本次将跳过 ${omitted.slice(0, 4).map(r => r.node.title).join('、')} 等缺失章节。可取消后补录或开启中文回退。`,
+    confirmText: `仅使用其余 ${orderedCheckedNodeIds.value.length} 章`,
+  });
+}
 
 // ==================== Sandboxed HTML Preview Documents ====================
 const { wordPageLayout } = useWordPageLayout();
@@ -1121,6 +976,8 @@ const focusedChangedSegments = computed(() =>
 
 // ==================== Export & Queue Actions ====================
 async function handleExportAssembledWord() {
+  if (exportingManual.value || exportIssue.value) return;
+  const version = assemblyPreviewSeq;
   const ids = orderedCheckedNodeIds.value;
   if (ids.length === 0) {
     emit('notify', { text: '请先在左侧勾选至少一个章节再导出', kind: 'info' });
@@ -1151,11 +1008,15 @@ async function handleExportAssembledWord() {
   const defaultName = presetLabel ? `说明书组装-${presetLabel}${langSuffix}` : `说明书组装成品${langSuffix}`;
 
   try {
+    exportingManual.value = true;
+    if (!(await confirmSelection())) return;
     const targetPath = await api.pickAssemblyWordSavePath(defaultName);
     if (!targetPath) return;
-
+    if (version !== assemblyPreviewSeq || exportIssue.value) {
+      emit('notify', { text: '组装参数或清单已变化，请重新核对后导出。', kind: 'info' });
+      return;
+    }
     persistSelectionSnapshot();
-    exportingManual.value = true;
     const res = await api.exportAssembledManualToWord(
       ids,
       props.activePresetId,
@@ -1184,11 +1045,11 @@ async function handleExportAssembledWord() {
   }
 }
 
-function handleSendToCopyQueue() {
+async function handleSendToCopyQueue() {
   const ids = orderedCheckedNodeIds.value;
-  if (ids.length === 0) return;
+  if (!ids.length || !(await confirmSelection()) || ids !== orderedCheckedNodeIds.value) return;
   persistSelectionSnapshot();
-  emit('send-to-queue', ids);
+  emit('send-to-queue', ids, fallbackToDefaultLang.value);
 }
 
 function scrollFlowTextToChapter(nodeId: number) {
@@ -1213,13 +1074,16 @@ onMounted(() => {
   if (firstFragNode) {
     previewNodeId.value = firstFragNode.id;
   }
+  if (props.startInPreassembly) void enterPreassemblyMode();
   window.addEventListener('beforeunload', onBeforeWindowUnload);
 });
 
 onBeforeUnmount(() => {
   persistSelectionSnapshot();
-  if (draftSaveTimer) void savePmDraftNow();
-  if (refreshTimer) clearTimeout(refreshTimer);
+  clearTimeout(refreshTimer);
+  batchVersion++;
+  assemblyPreviewSeq++;
+  focusedPreviewSeq++;
   window.removeEventListener('beforeunload', onBeforeWindowUnload);
 });
 </script>
@@ -1293,13 +1157,6 @@ onBeforeUnmount(() => {
     <!-- ==================== CENTER COLUMN: Live Side-by-Side & Full Flow Preview ==================== -->
     <main class="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-slate-50/80">
       <AssemblyPreviewHeader
-        :languages="languages"
-        :effective-lang="effectiveAssemblyLang"
-        :is-non-default-lang="isNonDefaultLang"
-        :active-lang-name="activeLangName"
-        :fallback-to-default-lang="fallbackToDefaultLang"
-        :missing-target-lang-count="missingTargetLangNodes.length"
-        :fallback-node-count="assemblyPreview?.fallbackNodeIds?.length ?? 0"
         :preview-mode="previewMode"
         :single-sub-view="singleSubView"
         :flow-sub-view="flowSubView"
@@ -1311,9 +1168,6 @@ onBeforeUnmount(() => {
         :focused-parallel-siblings="focusedParallelSiblings"
         :preview-node-id="previewNodeId"
         :checked-ids="checkedIds"
-        @change-lang="emit('change-lang', $event)"
-        @update:selected-platform-id="selectedPlatformId = $event"
-        @update:fallback-to-default-lang="fallbackToDefaultLang = $event"
         @update:preview-mode="previewMode = $event"
         @update:single-sub-view="singleSubView = $event"
         @update:flow-sub-view="flowSubView = $event"
@@ -1388,15 +1242,15 @@ onBeforeUnmount(() => {
         :overrides="overrides"
         :draft-saved-at="preassemblyDraftSavedAt"
         :exporting="exportingPreassembly"
-        @update:title="preassemblyTitle = $event; scheduleSavePmDraft()"
-        @update:global-note="preassemblyGlobalNote = $event; scheduleSavePmDraft()"
+        @update:title="preassemblyTitle = $event"
+        @update:global-note="preassemblyGlobalNote = $event"
         @update-chapter-note="handleUpdateChapterNote"
         @add-gap-note="handleAddGapNote"
         @update-gap-note="handleUpdateGapNote"
         @delete-gap-note="handleDeleteGapNote"
         @focus-node="previewNodeId = $event; previewMode = 'single'"
-        @change-preset="emit('change-preset', $event); scheduleSavePmDraft()"
-        @update-override="(id, val) => { emit('update-override', id, val); scheduleSavePmDraft(); }"
+        @change-preset="emit('change-preset', $event)"
+        @update-override="(id, val) => { emit('update-override', id, val); }"
         @open-preset-manager="emit('open-preset-manager')"
         @reset-default-selection="resetDefaultPreassemblySelection"
         @clear-draft="handleClearPmDraft"
@@ -1418,6 +1272,7 @@ onBeforeUnmount(() => {
           :word-page-layout-summary="wordPageLayoutSummary"
           :word-page-layout-error="wordPageLayoutError"
           :exporting-manual="exportingManual"
+          :export-issue="exportIssue"
           @change-preset="emit('change-preset', $event)"
           @open-preset-manager="emit('open-preset-manager')"
           @update-override="(id, val) => emit('update-override', id, val)"

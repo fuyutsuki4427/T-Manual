@@ -33,9 +33,7 @@ SELECT p.id, p.name, p.code, p.description, p.color, p.sort_order, p.is_default,
        p.created_at, p.updated_at
 FROM platforms p";
 
-pub(super) fn migrate_platforms(conn: &Connection) -> Result<()> {
-    conn.execute_batch(PLATFORMS_SCHEMA)?;
-    let tx = conn.unchecked_transaction()?;
+pub(super) fn migrate_platforms(tx: &Connection) -> Result<()> {
     let count: i64 = tx.query_row("SELECT count(*) FROM platforms", [], |row| row.get(0))?;
     if count == 0 {
         let timestamp = now();
@@ -46,7 +44,7 @@ pub(super) fn migrate_platforms(conn: &Connection) -> Result<()> {
         )?;
     }
     let defaults: Vec<i64> = collect(
-        &tx,
+        tx,
         "SELECT id FROM platforms WHERE is_default = 1 ORDER BY sort_order, id",
         [],
         |row| row.get(0),
@@ -88,30 +86,25 @@ pub(super) fn migrate_platforms(conn: &Connection) -> Result<()> {
         [default_id],
     )?;
 
-    let roots: Vec<(i64, i64)> = collect(
-        &tx,
-        "SELECT id, platform_id FROM nodes WHERE parent_id IS NULL",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    for (root_id, platform_id) in roots {
-        tx.execute(
-            "WITH RECURSIVE descendants(id) AS (
-                 SELECT ?1
-                 UNION ALL
-                 SELECT n.id FROM nodes n JOIN descendants d ON n.parent_id = d.id
+    // A healthy library needs one indexed comparison, regardless of root count.
+    if tx.prepare(
+        "SELECT 1 FROM nodes n JOIN nodes p ON p.id = n.parent_id
+         WHERE n.platform_id <> p.platform_id",
+    )?.exists([])? {
+        tx.execute_batch(
+            "WITH RECURSIVE tree(id, platform_id) AS (
+                SELECT id, platform_id FROM nodes WHERE parent_id IS NULL
+                UNION ALL
+                SELECT n.id, t.platform_id FROM nodes n JOIN tree t ON n.parent_id = t.id
              )
-             UPDATE nodes SET platform_id = ?2
-             WHERE id IN (SELECT id FROM descendants) AND platform_id <> ?2",
-            params![root_id, platform_id],
+             UPDATE nodes SET platform_id = t.platform_id FROM tree t
+             WHERE nodes.id = t.id AND nodes.platform_id <> t.platform_id",
         )?;
     }
-
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_nodes_platform_parent_sort
          ON nodes(platform_id, parent_id, sort_order, id)",
     )?;
-    tx.commit()?;
     Ok(())
 }
 

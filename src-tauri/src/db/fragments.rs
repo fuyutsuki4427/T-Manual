@@ -1,5 +1,7 @@
+mod assembly;
+
 use super::*;
-use super::languages::{ensure_language_exists, normalize_lang, DEFAULT_LANG};
+use super::languages::{ensure_language_exists, normalize_lang};
 use crate::html_preview::{self, HtmlPreview, PreviewAsset};
 use crate::models::*;
 use crate::rtf::{self, replacer, ExtractedPicture, ParsedRtf, PARSER_VERSION};
@@ -18,6 +20,15 @@ struct Fragment {
     preview_html: Option<String>,
     updated_at: String,
     global_decoupled: bool,
+}
+
+impl Fragment {
+    fn check_selection(&self, expected: Option<&str>) -> Result<()> {
+        if expected.is_some_and(|hash| hash != self.content_hash) {
+            return Err(AppError::new("FRAGMENT_CHANGED", "原稿已更新，请刷新后重新划选。"));
+        }
+        Ok(())
+    }
 }
 
 const FRAGMENT_SELECT: &str =
@@ -54,57 +65,41 @@ pub(super) fn ensure_decoupled_column(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn has_match_table(conn: &Connection) -> rusqlite::Result<bool> {
+pub(super) fn has_match_table(conn: &Connection) -> rusqlite::Result<bool> {
     conn.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'fragment_global_matches'")?.exists([])
 }
 
-pub(super) fn migrate_global_bindings(conn: &Connection) -> Result<()> {
-    // SQLite only allows changing foreign_keys outside a transaction.
-    conn.pragma_update(None, "foreign_keys", false)?;
-    let migrated = (|| -> Result<()> {
-        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-        ensure_decoupled_column(&tx)?;
-        let had_matches = has_match_table(&tx)?;
-        tx.execute_batch(GLOBAL_BINDINGS_SCHEMA)?;
-        let required_fragment: bool = tx.query_row(
-            r#"SELECT "notnull" FROM pragma_table_info('variable_bindings') WHERE name = 'fragment_id'"#,
-            [], |row| row.get(0),
+pub(super) fn migrate_global_bindings(tx: &Connection, rebuild_matches: bool) -> Result<()> {
+    let required_fragment: bool = tx.query_row(
+        r#"SELECT "notnull" FROM pragma_table_info('variable_bindings') WHERE name = 'fragment_id'"#,
+        [], |row| row.get(0),
+    )?;
+    let rebuild = required_fragment || tx.prepare(
+        "SELECT 1 FROM variable_bindings WHERE mode = 'global_text' AND fragment_id IS NOT NULL",
+    )?.exists([])?;
+    if rebuild {
+        check_foreign_keys(tx)?;
+        tx.execute("DELETE FROM fragment_global_matches", [])?;
+        rebuild_legacy_bindings(tx)?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_variable_bindings_fragment ON variable_bindings(fragment_id);
+         CREATE INDEX IF NOT EXISTS idx_variable_bindings_mode ON variable_bindings(mode, source_text, scope);",
+    )?;
+    if rebuild_matches || rebuild {
+        tx.execute("DELETE FROM fragment_global_matches", [])?;
+        let ids = collect(tx,
+            "SELECT f.id FROM fragments f WHERE json_extract(f.rtf_meta_json, '$.editable') = 1
+             AND EXISTS (SELECT 1 FROM variable_bindings b
+                         WHERE b.mode = 'global_text' AND instr(f.plain_text, b.source_text) > 0)",
+            [], |row| row.get::<_, i64>(0),
         )?;
-        let rebuild = required_fragment || tx.prepare(
-            "SELECT 1 FROM variable_bindings WHERE mode = 'global_text' AND fragment_id IS NOT NULL",
-        )?.exists([])?;
-        if rebuild {
-            check_foreign_keys(&tx)?;
-            tx.execute("DELETE FROM fragment_global_matches", [])?;
-            rebuild_legacy_bindings(&tx)?;
+        for id in ids {
+            let fragment = fragment_by_id(tx, id)?;
+            refresh_fragment_matches(tx, id, &rtf::parse(&fragment.raw))?;
         }
-        tx.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_variable_bindings_fragment ON variable_bindings(fragment_id);
-             CREATE INDEX IF NOT EXISTS idx_variable_bindings_mode ON variable_bindings(mode, source_text, scope);",
-        )?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version < 2 || rebuild || !had_matches {
-            tx.execute("DELETE FROM fragment_global_matches", [])?;
-            let ids = collect(&tx,
-                "SELECT f.id FROM fragments f WHERE json_extract(f.rtf_meta_json, '$.editable') = 1
-                 AND EXISTS (SELECT 1 FROM variable_bindings b
-                             WHERE b.mode = 'global_text' AND instr(f.plain_text, b.source_text) > 0)",
-                [], |row| row.get::<_, i64>(0),
-            )?;
-            for id in ids {
-                let fragment = fragment_by_id(&tx, id)?;
-                refresh_fragment_matches(&tx, id, &rtf::parse(&fragment.raw))?;
-            }
-            tx.pragma_update(None, "user_version", 2)?;
-        }
-        // Check before committing so a bad legacy reference cannot leave a partial migration.
-        check_foreign_keys(&tx)?;
-        tx.commit()?;
-        Ok(())
-    })();
-    conn.pragma_update(None, "foreign_keys", true)?;
-    migrated?;
-    check_foreign_keys(conn)
+    }
+    Ok(())
 }
 
 pub(super) fn check_foreign_keys(conn: &Connection) -> Result<()> {
@@ -237,30 +232,27 @@ fn refresh_binding_matches(conn: &Connection, binding: &VariableBindingDto) -> R
     Ok(())
 }
 
-pub(super) fn refresh_non_editable_metadata(conn: &Connection) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    let ids = collect(&tx,
+pub(super) fn refresh_non_editable_metadata(tx: &Connection) -> Result<()> {
+    let ids = collect(tx,
         "SELECT id FROM fragments WHERE json_extract(rtf_meta_json, '$.editable') IS NOT 1",
         [], |row| row.get::<_, i64>(0),
     )?;
-    let refresh_matches = has_match_table(&tx)?;
+    let refresh_matches = has_match_table(tx)?;
     let mut update = tx.prepare(
         "UPDATE fragments SET rtf_meta_json = ?2, plain_text = ?3, parser_version = ?4 WHERE id = ?1",
     )?;
     for id in ids {
-        let fragment = read_fragment(&tx, "f.id = ?1", params![id, false])?
+        let fragment = read_fragment(tx, "f.id = ?1", params![id, false])?
             .ok_or_else(|| AppError::missing("Fragment", id))?;
         let parsed = rtf::parse(&fragment.raw);
         if parsed.meta.editable {
             update.execute(params![id, serde_json::to_string(&parsed.meta)?,
                 parsed.plain_text(), PARSER_VERSION])?;
             if refresh_matches {
-                refresh_fragment_matches(&tx, id, &parsed)?;
+                refresh_fragment_matches(tx, id, &parsed)?;
             }
         }
     }
-    drop(update);
-    tx.commit()?;
     Ok(())
 }
 
@@ -285,6 +277,7 @@ fn fragment_row(row: &Row<'_>) -> Result<Fragment> {
     } else {
         legacy_raw
     };
+    storage::verify_hash(&raw, &content_hash)?;
     Ok(Fragment {
         id: row.get(0)?, node_id: row.get(1)?, raw, content_hash,
         parser_version: row.get(4)?, preview_html: row.get(5)?, updated_at: row.get(6)?,
@@ -347,22 +340,31 @@ fn binding_by_id(conn: &Connection, binding_id: i64) -> Result<VariableBindingDt
 fn fragment_binding_candidates(
     conn: &Connection, fragment: &Fragment, include_inactive: bool,
 ) -> Result<Vec<VariableBindingDto>> {
-    Ok(collect(conn, &format!(
+    let mut statement = conn.prepare_cached(&format!(
         "{BINDING_SELECT}
          WHERE (b.mode = 'exact_occurrence' AND b.fragment_id = ?1)
             OR (b.mode = 'global_text' AND (?2 OR (?3 AND NOT EXISTS (
                 SELECT 1 FROM fragment_global_exclusions e WHERE e.fragment_id = ?1 AND e.binding_id = b.id
             ))))
          ORDER BY b.id"
-    ), params![fragment.id, include_inactive, !fragment.global_decoupled], binding_row)?)
+    ))?;
+    let bindings = statement.query_map(params![fragment.id, include_inactive, !fragment.global_decoupled], binding_row)?;
+    Ok(bindings.collect::<rusqlite::Result<_>>()?)
 }
 
 fn effective_bindings_for_render(
     conn: &Connection, fragment: &Fragment, parsed: &ParsedRtf,
 ) -> Result<Vec<VariableBindingDto>> {
     let mut bindings = fragment_binding_candidates(conn, fragment, false)?;
-    bindings.retain(|binding| binding.mode == BindingMode::ExactOccurrence ||
-        global_match_count(parsed, binding) > 0);
+    bindings.retain_mut(|binding| {
+        if binding.mode == BindingMode::ExactOccurrence {
+            binding.match_count_in_fragment =
+                usize::from(replacer::stale_reason(parsed, &fragment.content_hash, binding).is_none());
+            return true;
+        }
+        binding.match_count_in_fragment = global_match_count(parsed, binding);
+        binding.match_count_in_fragment > 0
+    });
     Ok(bindings)
 }
 
@@ -458,12 +460,38 @@ fn mark_stale(binding: &mut VariableBindingDto, parsed: &ParsedRtf, hash: &str) 
     binding.stale = binding.stale_reason.is_some();
 }
 
+fn resolve_preview(
+    conn: &Connection,
+    fragment: &Fragment,
+    get_or_extract: impl FnOnce(&str, &[u8]) -> Arc<Vec<ExtractedPicture>>,
+) -> Result<Option<String>> {
+    let Some(html) = &fragment.preview_html else { return Ok(None) };
+    let mut assets = collect(conn,
+        "SELECT a.content_hash, a.mime_type, a.data
+         FROM fragment_assets f JOIN preview_assets a ON a.content_hash = f.asset_hash
+         WHERE f.fragment_id = ?1",
+        [fragment.id], |row| Ok(PreviewAsset {
+            hash: row.get(0)?, mime: row.get(1)?, data: row.get(2)?,
+        }),
+    )?;
+    for asset in &mut assets {
+        asset.data = storage::decode_preview_asset(std::mem::take(&mut asset.data))?;
+    }
+    let resolved = html_preview::resolve(html, assets);
+    if html_preview::has_missing_images(&resolved) {
+        let pictures = get_or_extract(&fragment.content_hash, &fragment.raw);
+        Ok(Some(html_preview::backfill_missing_images(&resolved, &pictures)))
+    } else {
+        Ok(Some(resolved))
+    }
+}
+
 fn detail(
     conn: &Connection,
     fragment: Fragment,
     get_or_extract: impl FnOnce(&str, &[u8]) -> Arc<Vec<ExtractedPicture>>,
 ) -> Result<FragmentDetail> {
-    let parsed = rtf::parse(&fragment.raw);
+    let mut parsed = rtf::parse(&fragment.raw);
     let mut bindings = Vec::new();
     let mut global_affected_count = 0;
     let mut global_potential_count = 0;
@@ -488,27 +516,12 @@ fn detail(
         }
         bindings.push(binding);
     }
-    let preview_html = if let Some(html) = &fragment.preview_html {
-        let mut assets = collect(conn,
-            "SELECT a.content_hash, a.mime_type, a.data
-             FROM fragment_assets f JOIN preview_assets a ON a.content_hash = f.asset_hash
-             WHERE f.fragment_id = ?1",
-            [fragment.id], |row| Ok(PreviewAsset {
-                hash: row.get(0)?, mime: row.get(1)?, data: row.get(2)?,
-            }),
-        )?;
-        for asset in &mut assets {
-            asset.data = storage::decode_preview_asset(std::mem::take(&mut asset.data))?;
+    let preview_html = match resolve_preview(conn, &fragment, get_or_extract) {
+        Ok(html) => html,
+        Err(error) => {
+            parsed.meta.parse_warnings.push(format!("图文预览读取失败，可继续使用原稿。{}", error.message));
+            None
         }
-        let resolved = html_preview::resolve(html, assets);
-        if html_preview::has_missing_images(&resolved) {
-            let pictures = get_or_extract(&fragment.content_hash, &fragment.raw);
-            Some(html_preview::backfill_missing_images(&resolved, &pictures))
-        } else {
-            Some(resolved)
-        }
-    } else {
-        None
     };
     Ok(FragmentDetail {
         id: fragment.id, node_id: fragment.node_id, lang: fragment.lang, content_hash: fragment.content_hash,
@@ -519,114 +532,6 @@ fn detail(
         global_decoupled: fragment.global_decoupled, global_affected_count, global_potential_count,
         decoupled_global_binding_count,
     })
-}
-
-struct AssemblyChapter {
-    fragment_id: i64,
-    node_id: i64,
-    title: String,
-    kind: NodeKind,
-    layout_columns: i64,
-    condition_note: String,
-    tags: Vec<String>,
-    has_preview_html: bool,
-}
-
-#[derive(Default)]
-struct AssemblySelection {
-    chapters: Vec<AssemblyChapter>,
-    missing_lang_node_ids: Vec<i64>,
-    fallback_node_ids: Vec<i64>,
-}
-
-fn assembly_chapters(conn: &Connection, node_ids: &[i64], lang: &str, fallback: bool) -> Result<AssemblySelection> {
-    let mut select = conn.prepare_cached(
-        "SELECT n.title, n.kind, n.condition_note, n.tags_json, f.id, d.id,
-                CASE WHEN f.id IS NOT NULL THEN f.preview_html ELSE d.preview_html END IS NOT NULL,
-                n.layout_columns
-         FROM nodes n
-         LEFT JOIN fragments f ON f.node_id = n.id AND f.lang = ?2
-         LEFT JOIN fragments d ON d.node_id = n.id AND d.lang = ?3 AND f.id IS NULL
-         WHERE n.id = ?1",
-    )?;
-    let fallback_lang = (fallback && lang != DEFAULT_LANG).then_some(DEFAULT_LANG);
-    let mut seen = HashSet::new();
-    let mut selection = AssemblySelection::default();
-    for &node_id in node_ids.iter().filter(|&&id| seen.insert(id)) {
-        let row = select.query_row(params![node_id, lang, fallback_lang], |row| {
-            let target_id: Option<i64> = row.get(4)?;
-            let fallback_id: Option<i64> = row.get(5)?;
-            let Some(fragment_id) = target_id.or(fallback_id) else { return Ok(None) };
-            let kind = match row.get::<_, String>(1)?.as_str() {
-                "normal" => NodeKind::Normal,
-                "parallel" => NodeKind::Parallel,
-                value => return Err(rusqlite::Error::FromSqlConversionFailure(
-                    1,
-                    rusqlite::types::Type::Text,
-                    AppError::invalid(format!("Unknown node kind {value:?}")).into(),
-                )),
-            };
-            Ok(Some((AssemblyChapter {
-                fragment_id, node_id, title: row.get(0)?, kind, condition_note: row.get(2)?,
-                tags: json_column(row, 3)?, has_preview_html: row.get(6)?, layout_columns: row.get(7)?,
-            }, target_id.is_none())))
-        }).optional()?.flatten();
-        match row {
-            Some((chapter, used_fallback)) => {
-                if used_fallback {
-                    selection.missing_lang_node_ids.push(node_id);
-                    selection.fallback_node_ids.push(node_id);
-                }
-                selection.chapters.push(chapter);
-            }
-            None => selection.missing_lang_node_ids.push(node_id),
-        }
-    }
-    Ok(selection)
-}
-
-fn assembly_variables(
-    conn: &Connection,
-    preset_id: Option<i64>,
-    overrides: Option<&VariableValues>,
-) -> Result<(VariableValues, Vec<AssemblyVariableUsageDto>)> {
-    let variables = collect(conn,
-        "SELECT id, key, label, category, description, default_value FROM variable_defs ORDER BY category, label, id",
-        [], |row| Ok(AssemblyVariableUsageDto {
-            variable_id: row.get(0)?, key: row.get(1)?, label: row.get(2)?,
-            category: row.get(3)?, description: row.get(4)?, default_value: row.get(5)?,
-            effective_value: String::new(),
-            chapter_count: 0, occurrence_count: 0, unresolved_count: 0, node_ids: Vec::new(),
-        }),
-    )?;
-    let mut values: VariableValues = variables.iter()
-        .map(|variable| (variable.variable_id.to_string(), variable.default_value.clone()))
-        .collect();
-    if let Some(id) = preset_id {
-        values.extend(super::library::preset(conn, id)?.values);
-    }
-    if let Some(overrides) = overrides {
-        values.extend(overrides.iter().map(|(key, value)| (key.clone(), value.clone())));
-    }
-    Ok((values, variables))
-}
-
-#[derive(Debug, PartialEq)]
-pub struct RenderedAssemblyChapter {
-    pub rtf: Vec<u8>,
-    pub layout_columns: u8,
-}
-
-#[derive(Debug)]
-pub struct RenderedAssembly {
-    pub lang: String,
-    pub missing_lang_node_ids: Vec<i64>,
-    pub fallback_node_ids: Vec<i64>,
-    pub chapters: Vec<RenderedAssemblyChapter>,
-    pub chapter_count: usize,
-    pub total_replaced_count: usize,
-    pub total_shape_replaced_count: usize,
-    pub warnings: Vec<String>,
 }
 
 impl Database {
@@ -725,8 +630,10 @@ impl Database {
         super::nodes::ensure_node(&tx, node_id)?;
         let lang = normalize_lang(lang);
         ensure_language_exists(&tx, &lang)?;
-        let overwritten = tx.prepare("SELECT 1 FROM fragments WHERE node_id = ?1 AND lang = ?2")?
-            .exists(params![node_id, lang])?;
+        let previous_hash: Option<String> = tx.query_row(
+            "SELECT content_hash FROM fragments WHERE node_id = ?1 AND lang = ?2",
+            params![node_id, lang], |row| row.get(0),
+        ).optional()?;
         storage::insert_blob(&tx, &hash, raw, &timestamp)?;
         let fragment_id: i64 = tx.query_row(
             "INSERT INTO fragments(node_id, lang, raw_rtf, content_hash, parser_version, plain_text,
@@ -765,14 +672,24 @@ impl Database {
                 warnings.push(format!("Could not update HTML preview cache: {}", error.message));
             }
         }
-        let unused_blobs = storage::collect_unused_blobs(&tx)?;
-        let unused_assets = collect_unused_assets(&tx)?;
-        tx.commit()?;
-        if overwritten || unused_blobs != 0 || unused_assets != 0 {
-            storage::incremental_vacuum(conn)?;
+        if let Some(old) = &previous_hash {
+            if old != &hash {
+                tx.execute(
+                    "DELETE FROM rtf_blobs WHERE content_hash = ?1
+                     AND NOT EXISTS (SELECT 1 FROM fragments WHERE content_hash = ?1)",
+                    [old],
+                )?;
+            }
+            collect_unused_assets(&tx)?;
         }
         let fragment = self.get_fragment_for_lang(node_id, Some(&lang))?
             .ok_or_else(|| AppError::new("FRAGMENT_NOT_FOUND", format!("Node {node_id} has no fragment")))?;
+        tx.commit()?;
+        if previous_hash.is_some() {
+            if let Err(error) = storage::incremental_vacuum(conn) {
+                warnings.push(format!("原稿已保存，回收空闲空间失败。{}", error.message));
+            }
+        }
         warnings.extend(fragment.rtf_meta.parse_warnings.iter().cloned());
         let stale_bindings_count = fragment.bindings.iter().filter(|binding| binding.stale).count();
         Ok(CaptureResult { fragment, captured_formats, stale_bindings_count, warnings })
@@ -883,150 +800,8 @@ impl Database {
             let value = default_value.query_row([variable_id], |row| row.get(0))?;
             values.insert(variable_id.to_string(), value);
         }
-        if let Some(id) = preset_id {
-            values.extend(super::library::preset(conn, id)?.values);
-        }
-        if let Some(overrides) = overrides {
-            values.extend(overrides);
-        }
+        super::library::apply_parameters(conn, &mut values, preset_id, overrides.as_ref())?;
         Ok(replacer::render(&fragment.raw, &parsed, &fragment.content_hash, &bindings, &values, produce_rtf))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn manual_assembly_chapter_count(&self, node_ids: &[i64]) -> Result<usize> {
-        self.manual_assembly_chapter_count_for_lang(node_ids, None, false)
-    }
-
-    pub(crate) fn manual_assembly_chapter_count_for_lang(
-        &self, node_ids: &[i64], lang: Option<&str>, fallback_to_default_lang: bool,
-    ) -> Result<usize> {
-        Ok(assembly_chapters(self.connection()?, node_ids, &normalize_lang(lang), fallback_to_default_lang)?.chapters.len())
-    }
-
-    #[cfg(test)]
-    pub fn preview_manual_assembly(
-        &self, node_ids: &[i64], preset_id: Option<i64>, overrides: Option<VariableValues>,
-    ) -> Result<ManualAssemblyPreviewResult> {
-        self.preview_manual_assembly_for_lang(node_ids, None, false, preset_id, overrides.as_ref())
-    }
-
-    pub fn preview_manual_assembly_for_lang(
-        &self,
-        node_ids: &[i64],
-        lang: Option<&str>,
-        fallback_to_default_lang: bool,
-        preset_id: Option<i64>,
-        overrides: Option<&VariableValues>,
-    ) -> Result<ManualAssemblyPreviewResult> {
-        let conn = self.connection()?;
-        let lang = normalize_lang(lang);
-        let selection = assembly_chapters(conn, node_ids, &lang, fallback_to_default_lang)?;
-        let (values, mut variables) = assembly_variables(conn, preset_id, overrides)?;
-        let mut usage: HashMap<_, _> = variables.iter_mut()
-            .map(|variable| (variable.variable_id, variable)).collect();
-        let mut chapters = Vec::new();
-        for chapter in selection.chapters {
-            let fragment = fragment_by_id(conn, chapter.fragment_id)?;
-            let parsed = rtf::parse(&fragment.raw);
-            let bindings = effective_bindings_for_render(conn, &fragment, &parsed)?;
-            let preview = replacer::render(
-                &fragment.raw, &parsed, &fragment.content_hash, &bindings, &values, false,
-            ).preview;
-            for binding in &bindings {
-                if let Some(variable) = usage.get_mut(&binding.variable_id) {
-                    if variable.node_ids.last() != Some(&chapter.node_id) {
-                        variable.node_ids.push(chapter.node_id);
-                    }
-                    variable.occurrence_count += replacer::highlights(&parsed, &fragment.content_hash, binding)
-                        .into_iter().filter(|highlight| !highlight.stale).count();
-                }
-            }
-            for issue in &preview.unresolved_bindings {
-                if let Some(variable) = usage.get_mut(&issue.variable_id) {
-                    variable.unresolved_count += 1;
-                }
-            }
-            chapters.push(AssemblyChapterPreviewDto {
-                node_id: chapter.node_id, title: chapter.title, kind: chapter.kind,
-                layout_columns: chapter.layout_columns,
-                condition_note: chapter.condition_note, tags: chapter.tags,
-                has_preview_html: chapter.has_preview_html,
-                ok: preview.ok, replaced_count: preview.replaced_count,
-                shape_replaced_count: preview.shape_replaced_count,
-                unresolved_bindings: preview.unresolved_bindings, conflicts: preview.conflicts,
-                warnings: preview.warnings, segment_previews: preview.segment_previews,
-            });
-        }
-        variables.retain(|variable| !variable.node_ids.is_empty());
-        for variable in &mut variables {
-            variable.chapter_count = variable.node_ids.len();
-            variable.effective_value = values[&variable.variable_id.to_string()].clone();
-        }
-        let conflict_chapter_count = chapters.iter().filter(|chapter| !chapter.conflicts.is_empty()).count();
-        let unresolved_chapter_count = chapters.iter().filter(|chapter| !chapter.unresolved_bindings.is_empty()).count();
-        Ok(ManualAssemblyPreviewResult {
-            lang, missing_lang_node_ids: selection.missing_lang_node_ids,
-            fallback_node_ids: selection.fallback_node_ids,
-            ok: conflict_chapter_count == 0 && unresolved_chapter_count == 0,
-            total_chapters: chapters.len(),
-            total_replaced_count: chapters.iter().map(|chapter| chapter.replaced_count).sum(),
-            total_shape_replaced_count: chapters.iter().map(|chapter| chapter.shape_replaced_count).sum(),
-            conflict_chapter_count, unresolved_chapter_count, chapters, variables,
-        })
-    }
-
-    #[cfg(test)]
-    pub fn render_manual_assembly(
-        &self, node_ids: &[i64], preset_id: Option<i64>, overrides: Option<VariableValues>, allow_unresolved: bool,
-    ) -> Result<RenderedAssembly> {
-        self.render_manual_assembly_for_lang(node_ids, None, false, preset_id, overrides.as_ref(), allow_unresolved)
-    }
-
-    pub fn render_manual_assembly_for_lang(
-        &self,
-        node_ids: &[i64],
-        lang: Option<&str>,
-        fallback_to_default_lang: bool,
-        preset_id: Option<i64>,
-        overrides: Option<&VariableValues>,
-        allow_unresolved: bool,
-    ) -> Result<RenderedAssembly> {
-        let conn = self.connection()?;
-        let lang = normalize_lang(lang);
-        let selection = assembly_chapters(conn, node_ids, &lang, fallback_to_default_lang)?;
-        if selection.chapters.is_empty() {
-            return Err(AppError::invalid("请至少选择一个已录入内容的章节进行组装"));
-        }
-        let (values, _) = assembly_variables(conn, preset_id, overrides)?;
-        let mut chapters = Vec::with_capacity(selection.chapters.len());
-        let mut total_replaced_count = 0;
-        let mut total_shape_replaced_count = 0;
-        let mut warnings = Vec::new();
-        for chapter in selection.chapters {
-            let fragment = fragment_by_id(conn, chapter.fragment_id)?;
-            let parsed = rtf::parse(&fragment.raw);
-            let bindings = effective_bindings_for_render(conn, &fragment, &parsed)?;
-            let rendered = replacer::render(
-                &fragment.raw, &parsed, &fragment.content_hash, &bindings, &values, true,
-            );
-            let title = chapter.title;
-            let (mut bytes, result) = rendered.into_copy(allow_unresolved)
-                .map_err(|error| AppError::new(&error.code, format!("章节「{title}」{}", error.message)))?;
-            rtf::prepare_clipboard(&mut bytes);
-            chapters.push(RenderedAssemblyChapter {
-                rtf: bytes,
-                layout_columns: validate_layout_columns(chapter.layout_columns)?,
-            });
-            total_replaced_count += result.replaced_count;
-            total_shape_replaced_count += result.shape_replaced_count;
-            warnings.extend(result.warnings.into_iter().map(|warning| format!("「{title}」{warning}")));
-        }
-        Ok(RenderedAssembly {
-            lang, missing_lang_node_ids: selection.missing_lang_node_ids,
-            fallback_node_ids: selection.fallback_node_ids,
-            chapter_count: chapters.len(), chapters, total_replaced_count,
-            total_shape_replaced_count, warnings,
-        })
     }
 
     pub fn create_binding(&self, input: CreateBindingInput) -> Result<CreateBindingResult> {
@@ -1035,14 +810,22 @@ impl Database {
         }
         let tx = Mutation::new(self.connection()?, rusqlite::TransactionBehavior::Immediate)?;
         let fragment = fragment_by_id(&tx, input.fragment_id)?;
-        super::library::ensure_variable(&tx, input.variable_id)?;
+        fragment.check_selection(input.expected_content_hash.as_deref())?;
+        let variable_id = match (input.variable_id, input.new_variable) {
+            (Some(id), None) => {
+                super::library::ensure_variable(&tx, id)?;
+                id
+            }
+            (None, Some(variable)) if variable.id.is_none() => self.upsert_variable(variable)?.id,
+            _ => return Err(AppError::invalid("请选择已有变量或填写一个新变量。")),
+        };
         let parsed = rtf::parse(&fragment.raw);
         let mut warnings = Vec::new();
         let mut existing_id = None;
         let (fragment_id, locator) = match input.mode {
             BindingMode::GlobalText => {
-                if let Some((id, variable_id)) = duplicate_global_rule(&tx, &input.source_text, input.scope, None)? {
-                    if variable_id != input.variable_id {
+                if let Some((id, existing_variable)) = duplicate_global_rule(&tx, &input.source_text, input.scope, None)? {
+                    if existing_variable != variable_id {
                         return Err(AppError::invalid("相同源文本和范围的全文内规则已绑定到其他变量"));
                     }
                     set_exclusion(&tx, fragment.id, id, false)?;
@@ -1067,7 +850,7 @@ impl Database {
             tx.execute(
                 "INSERT INTO variable_bindings(fragment_id, variable_id, mode, source_text, scope, locator_json, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![fragment_id, input.variable_id, input.mode.as_str(), input.source_text,
+                params![fragment_id, variable_id, input.mode.as_str(), input.source_text,
                     input.scope.as_str(), locator, now()],
             )?;
             let binding = binding_by_id(&tx, tx.last_insert_rowid())?;
@@ -1101,6 +884,16 @@ impl Database {
         super::library::ensure_variable(&tx, binding.variable_id)?;
         let context_id = input.fragment_id.or(previous_fragment_id);
         let fragment = context_id.map(|id| fragment_by_id(&tx, id)).transpose()?;
+        if let Some(expected) = input.expected_content_hash.as_deref() {
+            fragment.as_ref().ok_or_else(|| AppError::invalid("缺少待校验的片段"))?
+                .check_selection(Some(expected))?;
+        }
+        if let Some(variable) = input.variable_update {
+            if variable.id != Some(binding.variable_id) {
+                return Err(AppError::invalid("变量与绑定不一致，请重新选择。"));
+            }
+            self.upsert_variable(variable)?;
+        }
         let parsed = fragment.as_ref().map(|fragment| rtf::parse(&fragment.raw));
         let context = fragment.as_ref().zip(parsed.as_ref());
         let locator_json = match binding.mode {
@@ -1203,7 +996,7 @@ impl Database {
     }
 
     pub fn rebind_stale_binding(
-        &self, id: i64, segment_id: i64, char_start: usize, char_end: usize,
+        &self, id: i64, segment_id: i64, char_start: usize, char_end: usize, expected_hash: Option<&str>,
     ) -> Result<VariableBindingDto> {
         let tx = mutation(self.connection()?)?;
         let binding = binding_by_id(&tx, id)?;
@@ -1211,6 +1004,7 @@ impl Database {
             AppError::invalid("Only stale exact occurrence bindings can be rebound")
         })?;
         let fragment = fragment_by_id(&tx, fragment_id)?;
+        fragment.check_selection(expected_hash)?;
         let parsed = rtf::parse(&fragment.raw);
         if replacer::stale_reason(&parsed, &fragment.content_hash, &binding).is_none() {
             return Err(AppError::invalid("Only stale exact occurrence bindings can be rebound"));

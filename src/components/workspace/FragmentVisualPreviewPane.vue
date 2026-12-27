@@ -6,6 +6,7 @@ defineProps<{
   pageLayoutSummary: string;
   nodeLayoutColumns: LayoutColumns;
   hasPreviewHtml: boolean;
+  originalText: string;
   safeHtmlSrcDoc: string;
 }>();
 
@@ -56,9 +57,12 @@ const emit = defineEmits<{
     </div>
     <div
       v-if="!hasPreviewHtml"
-      class="flex flex-1 items-center justify-center rounded-xl border border-slate-200 bg-white p-10 text-xs text-slate-400"
+      class="min-h-0 flex-1 overflow-auto rounded-xl border border-slate-200 bg-white p-6"
     >
-      此次从 WPS 复制的内容未包含 HTML 预览缓存（不影响原生 RTF 储存与高保真复制，可切至「本章图片」查看内嵌图片）。
+      <p class="mb-4 text-xs text-slate-500">
+        {{ originalText.trim() ? '缺少图文缓存，以下为原稿文字。请在「标变量视图」核对替换结果。' : '该片段缺少图文缓存及可提取文字，请查看「本章图片」或使用 WPS 打开原稿。' }}
+      </p>
+      <div class="whitespace-pre-wrap break-words text-sm leading-7 text-slate-800">{{ originalText }}</div>
     </div>
     <iframe
       v-else

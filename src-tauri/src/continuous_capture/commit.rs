@@ -34,6 +34,9 @@ impl ContinuousCaptureManager {
         let items: Vec<_> = store.list()?.into_iter()
             .filter(|item| selected.as_ref().is_none_or(|ids| ids.contains(&item.id)))
             .collect();
+        if selected.as_ref().is_some_and(|ids| ids.len() != items.len()) {
+            return Err(AppError::invalid("所选采集项已变化，请刷新整理台后重试。"));
+        }
         let preassembly = matches!(input.target, WorkspaceTarget::Preassembly { .. });
         let committed_lang = normalize_lang(input.lang.as_deref());
         let lang = Some(committed_lang.as_str());
@@ -49,14 +52,15 @@ impl ContinuousCaptureManager {
                 }
                 let conn = db.connection()?;
                 let tx = if preassembly { None } else { Some(conn.unchecked_transaction()?) };
+                let target_key = db.target_key(&input.target)?;
+                check_targets(&input, &items, &target_key)?;
                 let written = match input.mode {
                     CommitCaptureMode::CreateChildren => {
                         write_items_create_children(db, store, items, input.target_parent_id, input.target_platform_id, lang)?
                     }
                     CommitCaptureMode::BindExisting => {
                         let fallback_target = input.target_node_id.or(input.target_parent_id);
-                        let target_key = input.target.cache_key();
-                        write_items_bind_existing(db, store, items, fallback_target, &target_key, lang)?
+                        write_items_bind_existing(db, store, items, fallback_target, input.review.as_ref(), &committed_lang)?
                     }
                 };
                 if preassembly
@@ -78,10 +82,7 @@ impl ContinuousCaptureManager {
             })?
         };
 
-        if let Ok(mut pictures) = state.pictures.lock() {
-            let prefix = format!("{}:", input.target.cache_key());
-            pictures.retain(|(key, _)| !key.starts_with(&prefix));
-        }
+        state.clear_pictures(&input.target);
         session.view.target = input.target;
         let mut warnings = written.warnings;
         let view = self.snapshot(state, &mut session)?;
@@ -101,6 +102,32 @@ impl ContinuousCaptureManager {
             state: view,
         })
     }
+}
+
+fn check_targets(
+    input: &CommitCaptureSessionInput,
+    items: &[CaptureDraftItemDto],
+    key: &str,
+) -> Result<()> {
+    if input.review.as_ref().is_some_and(|review| review.target_key != key) {
+        return Err(AppError::invalid("工作区已切换，请重新确认采集目标。"));
+    }
+    for item in items {
+        let scope = match item.target_mode {
+            CaptureItemTargetMode::Chapter if input.mode == CommitCaptureMode::BindExisting
+                && item.bind_to_node_id.is_some() => item.bind_target_key.as_deref(),
+            CaptureItemTargetMode::AttachParallelImage if item.attach_to_item_id.is_none()
+                && item.attach_to_node_id.is_some() => item.attach_target_key.as_deref(),
+            _ => continue,
+        };
+        if scope.is_some_and(|value| value != key) || (scope.is_none() && input.review.is_some()) {
+            return Err(AppError::invalid(format!(
+                "「{}」的目标来自其他工作区或旧版暂存。请选择要写入的目标章节，或先清除绑定。",
+                item.title
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn save_rtf_content(
@@ -156,7 +183,7 @@ fn write_attachments(
         }
         let destination = destination.or(previous_node).or(fallback_node_id);
         if let Some(node_id) = destination {
-            let content = store.content(&item.id)?;
+            let content = store.content(&item)?;
             attach(db, &item, content, node_id)?;
             result.attached_image_count += 1;
             result.cleared_ids.push(item.id);
@@ -214,7 +241,7 @@ fn write_items_create_children(
             kind = NodeKind::Normal;
             result.warnings.push(format!("「{}」没有父章节，已改为普通章节", item.title));
         }
-        let content = store.content(&item.id)?;
+        let content = store.content(&item)?;
         let node = db.create_node(CreateNodeInput {
             layout_columns: None,
             parent_id,
@@ -246,8 +273,8 @@ fn write_items_bind_existing(
     store: &CaptureStore,
     items: Vec<CaptureDraftItemDto>,
     fallback_target_id: Option<i64>,
-    current_target_key: &str,
-    lang: Option<&str>,
+    review: Option<&CaptureCommitReview>,
+    lang: &str,
 ) -> Result<Written> {
     let conn = db.connection()?;
     if let Some(id) = fallback_target_id {
@@ -261,16 +288,15 @@ fn write_items_bind_existing(
 
     let mut resolved_targets: HashMap<String, i64> = HashMap::new();
     let mut seen_rtf_targets: HashMap<i64, String> = HashMap::new();
+    let mut occupied = HashSet::new();
+    let mut slot = conn.prepare_cached(
+        "SELECT 1 FROM fragments WHERE node_id = ?1 AND lang = ?2",
+    )?;
     for item in &items {
         if item.target_mode != CaptureItemTargetMode::Chapter {
             continue;
         }
-        let scoped_bind_id = match (item.bind_to_node_id, item.bind_target_key.as_deref()) {
-            (Some(_), Some(key)) if key != current_target_key => None,
-            (Some(id), _) => Some(id),
-            (None, _) => None,
-        };
-        let dest_node_id = match scoped_bind_id {
+        let dest_node_id = match item.bind_to_node_id {
             Some(id) => Some(id),
             None if chapter_items_count == 1 => fallback_target_id,
             None => {
@@ -289,6 +315,9 @@ fn write_items_bind_existing(
             )
         })?;
         if item.content_kind != CaptureContentKind::PureImage {
+            if slot.exists(rusqlite::params![dest_node_id, lang])? {
+                occupied.insert(dest_node_id);
+            }
             if let Some(prev_title) = seen_rtf_targets.insert(dest_node_id, item.title.clone()) {
                 return Err(AppError::invalid(format!(
                     "多条采集项（「{}」与「{}」）指向同一个目标章节，请调整目标章节后再入库",
@@ -297,6 +326,9 @@ fn write_items_bind_existing(
             }
         }
         resolved_targets.insert(item.id.clone(), dest_node_id);
+    }
+    if review.is_some_and(|r| r.overwrite_node_ids != occupied) {
+        return Err(AppError::invalid("目标语种已有内容或覆盖范围已变化，请刷新后重新确认。"));
     }
 
     let mut result = Written::default();
@@ -325,12 +357,12 @@ fn write_items_bind_existing(
         let dest_node_id = *resolved_targets
             .get(&item.id)
             .ok_or_else(|| AppError::invalid("请选择要写入的目标章节"))?;
-        let content = store.content(&item.id)?;
+        let content = store.content(&item)?;
         if item.content_kind == CaptureContentKind::PureImage {
             attach(db, &item, content, dest_node_id)?;
             result.attached_image_count += 1;
         } else {
-            result.warnings.extend(save_rtf_content(db, dest_node_id, lang, content)?);
+            result.warnings.extend(save_rtf_content(db, dest_node_id, Some(lang), content)?);
             result.updated_node_ids.push(dest_node_id);
         }
         written_by_item.insert(item.id.clone(), dest_node_id);

@@ -1,3 +1,4 @@
+import { workspaceTargetKey } from '../utils/capture.ts';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open, save } from '@tauri-apps/plugin-dialog';
@@ -70,10 +71,6 @@ export function formatError(err: unknown): string {
 }
 
 export const MASTER_TARGET: WorkspaceTarget = { kind: 'master' };
-
-export function workspaceTargetKey(target: WorkspaceTarget): string {
-  return target.kind === 'master' ? 'master' : `preassembly:${target.id}`;
-}
 
 function sanitizeFileName(raw: string, fallback: string): string {
   return (
@@ -356,7 +353,8 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
       bindingId: number,
       segmentId: number,
       charStart: number,
-      charEnd: number
+      charEnd: number,
+      expectedContentHash: string
     ) =>
       invoke<VariableBindingDto>('rebind_stale_binding', {
         target,
@@ -364,6 +362,7 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
         segmentId,
         charStart,
         charEnd,
+        expectedContentHash,
       }),
     locateVariableMatches: (
       nodeId: number,
@@ -395,6 +394,8 @@ export function createWorkspaceApi(target: WorkspaceTarget) {
         name,
         description: description ?? null,
       }),
+    patchPresetValues: (presetId: number, values: Record<string, string>) =>
+      invoke<PresetDto>('patch_preset_values', { target, presetId, values }),
     setPresetValues: (presetId: number, values: Record<string, string>) =>
       invoke<PresetDto>('set_preset_values', { target, presetId, values }),
     deletePreset: (id: number) => invoke<void>('delete_preset', { target, id }),
@@ -424,7 +425,7 @@ export const preassemblyApi = {
     return typeof chosen === 'string' ? chosen : null;
   },
   savePmDraft: (draft: PmPreassemblyDraft) =>
-    invoke<void>('save_pm_preassembly_draft', { draft }),
+    invoke<PmPreassemblyDraft>('save_pm_preassembly_draft', { draft }),
   loadPmDraft: () => invoke<PmPreassemblyDraft | null>('load_pm_preassembly_draft'),
   clearPmDraft: () => invoke<void>('clear_pm_preassembly_draft'),
   exportFromMaster: (input: ExportPreassemblyFromMasterInput) =>
@@ -438,11 +439,10 @@ export const preassemblyApi = {
     }),
   listWorkspaces: () =>
     invoke<PreassemblyWorkspaceSummary[]>('list_preassembly_workspaces'),
-  getWorkspaceState: (workspaceId: string, lang?: string | null) =>
-    invoke<PreassemblyWorkspaceState>('get_preassembly_workspace_state', {
-      workspaceId,
-      lang: lang ?? null,
-    }),
+  getWorkspaceState: (
+    workspaceId: string,
+    options: { lang?: string; includeNodes?: boolean; touchOpened?: boolean } = {}
+  ) => invoke<PreassemblyWorkspaceState>('get_preassembly_workspace_state', { workspaceId, ...options }),
   updateMeta: (workspaceId: string, input: UpdatePreassemblyMetaInput) =>
     invoke<PreassemblyWorkspaceSummary>('update_preassembly_meta', { workspaceId, input }),
   setOverrides: (workspaceId: string, overrides: Record<string, string>) =>

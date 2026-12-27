@@ -3,6 +3,7 @@ mod commands;
 mod continuous_capture;
 mod db;
 mod error;
+mod files;
 mod html_preview;
 mod models;
 mod preassembly;
@@ -10,15 +11,32 @@ mod rtf;
 mod toc_import;
 mod word_export;
 
-use tauri::Manager;
+fn startup_error(message: &str) {
+    eprintln!("{message}");
+    #[cfg(windows)]
+    {
+        use windows::core::{w, HSTRING};
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        // No WebView exists yet when opening the portable database fails.
+        unsafe {
+            let _ = MessageBoxW(None, &HSTRING::from(message), w!("T-Manual"), MB_ICONERROR | MB_OK);
+        }
+    }
+}
 
 pub fn run() {
-    tauri::Builder::default()
+    let state = match commands::AppState::open() {
+        Ok(state) => state,
+        Err(error) => {
+            startup_error(&format!(
+                "主模板库打开失败。请保留完整 data 目录，检查目录写入权限、磁盘空间和文件占用情况。\n\n{error}"
+            ));
+            return;
+        }
+    };
+    let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
-            app.manage(commands::AppState::open()?);
-            Ok(())
-        })
+        .manage(state)
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info,
             commands::compact_database,
@@ -75,6 +93,7 @@ pub fn run() {
             commands::create_preset,
             commands::update_preset,
             commands::set_preset_values,
+            commands::patch_preset_values,
             commands::delete_preset,
             commands::export_backup_zip,
             commands::import_backup_zip,
@@ -111,6 +130,8 @@ pub fn run() {
             commands::preassembly::export_preassembly_workspace,
             commands::preassembly::delete_preassembly_workspace,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .run(tauri::generate_context!());
+    if let Err(error) = result {
+        startup_error(&format!("桌面程序启动或运行失败。\n\n{error}"));
+    }
 }

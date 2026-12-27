@@ -169,15 +169,16 @@ impl ContinuousCaptureManager {
                     }
                 }
                 Ok(Observation::Ignored) => IGNORED.into(),
+                Ok(Observation::Busy) if current_busy_retries >= MAX_BUSY_RETRIES => {
+                    "剪贴板持续被占用，本次未能采集。请重新复制该条素材。".into()
+                }
                 Ok(Observation::Busy) => {
-                    if current_busy_retries < MAX_BUSY_RETRIES {
-                        let now_inst = Instant::now();
-                        pending = Some(PendingChange {
-                            first: now_inst,
-                            latest: now_inst,
-                            busy_retries: current_busy_retries + 1,
-                        });
-                    }
+                    let now_inst = Instant::now();
+                    pending = Some(PendingChange {
+                        first: now_inst,
+                        latest: now_inst,
+                        busy_retries: current_busy_retries + 1,
+                    });
                     continue;
                 }
                 Err(error) => format!("读取剪贴板失败：{}", error.message),

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import {
   api as masterApi,
@@ -8,11 +8,10 @@ import {
   formatError,
 } from './services/tauri';
 import { provideWorkspaceApi } from './composables/useWorkspaceApi';
+import { useCopyQueue } from './composables/useCopyQueue';
+import { useSelectedFragment } from './composables/useSelectedFragment';
 import { usePreassemblyEditor } from './composables/usePreassemblyEditor';
 import { useThreeColumnLayout } from './composables/useThreeColumnLayout';
-import PreassemblyLibrary from './components/preassembly/PreassemblyLibrary.vue';
-import PreassemblyTaskTree from './components/preassembly/PreassemblyTaskTree.vue';
-import PreassemblyNoteCards from './components/preassembly/PreassemblyNoteCards.vue';
 import AppHeaderBar from './components/AppHeaderBar.vue';
 import PaneSplitter from './components/PaneSplitter.vue';
 import ToastStack, { type ToastItem } from './components/ToastStack.vue';
@@ -23,17 +22,13 @@ import type {
   BindingScope,
   CommitCaptureResult,
   ContinuousCaptureStateDto,
-  CopyQueueItem,
   CreateNodeInput,
   CreatePlatformInput,
   DeletePlatformInput,
-  FragmentDetail,
   LanguageDto,
-  MatchHighlightDto,
   NodeSummary,
   PlatformDto,
   PresetDto,
-  RenderPreviewResult,
   UpdateBindingInput,
   UpdateNodeInput,
   UpdatePlatformInput,
@@ -51,18 +46,22 @@ import {
 import ChapterTree from './components/ChapterTree.vue';
 import FragmentWorkspace from './components/FragmentWorkspace.vue';
 import VariablePanel from './components/VariablePanel.vue';
-import ManualAssemblyView from './components/ManualAssemblyView.vue';
 import CopyQueueDrawer from './components/CopyQueueDrawer.vue';
 import PresetManagerModal from './components/PresetManagerModal.vue';
 import BackupModal from './components/BackupModal.vue';
 import ConfirmModal from './components/ConfirmModal.vue';
-import ContinuousCaptureWorkbench from './components/ContinuousCaptureWorkbench.vue';
 import TocImportModal from './components/TocImportModal.vue';
 import LanguageManagerModal from './components/LanguageManagerModal.vue';
 import PlatformManagerModal from './components/PlatformManagerModal.vue';
 
-const props = defineProps<{ workspaceId?: string; suspended?: boolean }>();
-const emit = defineEmits<{ 'open-workspace': [id: string]; 'close-workspace': [] }>();
+const PreassemblyLibrary = defineAsyncComponent(() => import('./components/preassembly/PreassemblyLibrary.vue'));
+const PreassemblyTaskTree = defineAsyncComponent(() => import('./components/preassembly/PreassemblyTaskTree.vue'));
+const PreassemblyNoteCards = defineAsyncComponent(() => import('./components/preassembly/PreassemblyNoteCards.vue'));
+const ManualAssemblyView = defineAsyncComponent(() => import('./components/ManualAssemblyView.vue'));
+const ContinuousCaptureWorkbench = defineAsyncComponent(() => import('./components/ContinuousCaptureWorkbench.vue'));
+
+const props = defineProps<{ workspaceId?: string; suspended?: boolean; restoredPath?: string }>();
+const emit = defineEmits<{ 'open-workspace': [id: string]; 'close-workspace': []; restored: [path: string] }>();
 // WorkspaceHost keys each editor by ID so late responses stay with the original database.
 const workspaceId = props.workspaceId;
 const api = workspaceId
@@ -97,10 +96,6 @@ const activeLangName = computed(() => activeLangObj.value?.name ?? activeLang.va
 
 const selectedNodeId = ref<number | null>(null);
 const activePresetId = ref<number | null>(null);
-const currentFragment = ref<FragmentDetail | null>(null);
-const referenceFragment = ref<FragmentDetail | null>(null);
-const highlights = ref<MatchHighlightDto[]>([]);
-const renderPreview = ref<RenderPreviewResult | null>(null);
 const activeBindingId = ref<number | null>(null);
 const rebindTargetBindingId = ref<number | null>(null);
 const pendingReanchorMeta = ref<{
@@ -110,7 +105,22 @@ const pendingReanchorMeta = ref<{
 } | null>(null);
 
 const overrides = reactive<Record<string, string>>({});
-const loading = ref(false);
+const savingFragment = ref(false);
+const backupBusy = ref(false);
+const {
+  currentFragment, referenceFragment, highlights, renderPreview,
+  loading, loadSelectedFragment, refreshRenderPreview,
+} = useSelectedFragment({
+  api, node: selectedNodeId, lang: activeLang, defaultLang: defaultLangCode,
+  preset: activePresetId, overrides,
+  onReset() {
+    activeBindingId.value = null;
+    handleCancelRebind();
+  },
+  onError(operation, error) {
+    notify(`${operation}失败：${formatError(error)}`, 'error');
+  },
+});
 const copying = ref(false);
 const exporting = ref(false);
 const quickOpening = ref(false);
@@ -121,8 +131,12 @@ const assemblyRef = ref<InstanceType<typeof ManualAssemblyView> | null>(null);
 const libraryRef = ref<InstanceType<typeof PreassemblyLibrary> | null>(null);
 const taskTreeRef = ref<InstanceType<typeof PreassemblyTaskTree> | null>(null);
 const presetModalOpen = ref(false);
+const presetManager = ref<InstanceType<typeof PresetManagerModal> | null>(null);
 const backupModalOpen = ref(false);
 const captureWorkbenchOpen = ref(false);
+const captureWorkbench = ref<InstanceType<typeof ContinuousCaptureWorkbench> | null>(null);
+const captureMounted = ref(false);
+watch(captureWorkbenchOpen, open => { if (open) captureMounted.value = true; });
 const tocImportModalOpen = ref(false);
 const tocImportInitialPlatformId = ref<number | null>(null);
 const languageModalOpen = ref(false);
@@ -131,10 +145,10 @@ const platformEditId = ref<number | null>(null);
 const continuousCaptureState = ref<ContinuousCaptureStateDto | null>(null);
 let unlistenCaptureUpdated: UnlistenFn | null = null;
 let unlistenCaptureOpenWorkbench: UnlistenFn | null = null;
-const queueOpen = ref(false);
 const treeModalOpen = ref(false);
-const copyQueue = ref<CopyQueueItem[]>([]);
-const queueIndex = ref(0);
+const { queueOpen, copyQueue, queueIndex, enqueue, selectItem, removeItem, copyQueueCurrent } = useCopyQueue({
+  api, nodes, platforms, activeLang, selectedNodeId, activePresetId, getOverridesPayload, copying, notify, formatError,
+});
 
 // In-app confirmation modal (avoids Tauri dialog plugin async window.confirm bug)
 const confirmState = reactive({
@@ -206,26 +220,50 @@ function notify(text: string, kind: 'success' | 'error' | 'info' = 'info') {
 const project = usePreassemblyEditor(
   workspaceId ?? '',
   nodes,
+  platforms,
   selectedNodeId,
   activePresetId,
   overrides,
-  notify,
-  activeLang
+  notify
 );
 const { state: projectState, cards: noteCards, saving, error: saveError, packaging, globalNote, chapterNotes, wordIds } = project;
 
-async function startPreassembly() {
+const startInPreassembly = ref(false);
+function startPreassembly() {
+  startInPreassembly.value = true;
   activeView.value = 'assembly';
-  await nextTick();
-  await assemblyRef.value?.enterPreassemblyMode();
 }
 
 async function leaveProject() {
   if (await flushEdits()) emit('close-workspace');
 }
 
+async function handleDeleteProjectNote(id: string) {
+  const note = projectState.value?.notes.find(n => n.id === id);
+  if (note && await askConfirm({
+    title: '删除预组备注',
+    message: `删除「${note.body.slice(0, 48)}」及其回复？此操作不可撤销。`,
+    confirmText: '确认删除',
+  })) project.deleteNote(id);
+}
+
+async function checkProjectForm(leaving: boolean) {
+  if (!taskTreeRef.value?.hasUnsubmittedEdits) return true;
+  return askConfirm({
+    title: '任务树有尚未提交的编辑',
+    message: leaving
+      ? '关闭项目将丢弃任务树中尚未提交的章节或章间备注。可取消后先保存。'
+      : '导出只使用已提交的章节和章间备注。可取消后先保存。',
+    confirmText: leaving ? '放弃并关闭' : '使用已提交内容',
+  });
+}
+
+async function exportProjectPackage() {
+  if (await checkProjectForm(false)) await project.exportPackage();
+}
+
 async function exportProjectWord() {
-  if (!projectState.value || exporting.value) return;
+  if (!projectState.value || exporting.value || !(await checkProjectForm(false))) return;
   const layoutError = validateWordPageLayout(wordPageLayout.value);
   if (layoutError) {
     notify(`页面格式设置无效：${layoutError}`, 'error');
@@ -234,6 +272,13 @@ async function exportProjectWord() {
   exporting.value = true;
   try {
     if (!(await project.flush())) return;
+    const excluded = new Set(projectState.value.nodeTasks.filter(t => !t.included).map(t => t.nodeId));
+    const omitted = nodes.value.filter(n => !excluded.has(n.id) && !n.hasFragment && n.availableLangs.length);
+    if (omitted.length && !(await askConfirm({
+      title: `${omitted.length} 章缺少${activeLangName.value}原稿`,
+      message: `本次会跳过 ${omitted.slice(0, 4).map(n => n.title).join('、')} 等缺失章节。`,
+      confirmText: `仅导出其余 ${wordIds.value.length} 章`,
+    }))) return;
     const path = await api.pickAssemblyWordSavePath(projectState.value.summary.title);
     if (!path) return;
     const result = await api.exportAssembledManualToWord(
@@ -257,6 +302,9 @@ async function exportProjectWord() {
 
 function restoreDraftSettings(id: number | null, values: Record<string, string>) {
   activePresetId.value = presets.value.some(p => p.id === id) ? id : null;
+  if (id !== null && activePresetId.value === null) {
+    notify('草稿中的机型已删除，现使用基础值和仍有效的临时参数，请核对。', 'info');
+  }
   clearOverrides();
   for (const variable of variables.value) {
     if (String(variable.id) in values) overrides[String(variable.id)] = values[String(variable.id)];
@@ -305,8 +353,11 @@ function clearOverrides() {
   for (const k of Object.keys(overrides)) delete overrides[k];
 }
 
+let globalRequest = 0;
 async function refreshGlobalState() {
+  const request = ++globalRequest;
   const langList = await api.listLanguages();
+  if (request !== globalRequest) return;
   languages.value = langList;
   if (langList.length > 0 && !langList.some((l) => l.code === activeLang.value)) {
     activeLang.value = langList.find((l) => l.isDefault)?.code ?? langList[0].code;
@@ -318,6 +369,7 @@ async function refreshGlobalState() {
     api.listVariables(),
     api.listPresets(),
   ]);
+  if (request !== globalRequest) return;
   appInfo.value = info;
   platforms.value = platformList;
   nodes.value = nodeList;
@@ -330,110 +382,13 @@ async function refreshGlobalState() {
   }
 
   if (activePresetId.value !== null && !presetList.some((p) => p.id === activePresetId.value)) {
-    activePresetId.value = presetList[0]?.id ?? null;
+    activePresetId.value = null;
+    notify('当前机型已移除，已切回默认基础值，请核对参数。', 'info');
   }
   if (selectedNodeId.value !== null && !nodeList.some((n) => n.id === selectedNodeId.value)) {
     selectedNodeId.value = nodeList[0]?.id ?? null;
   }
 }
-
-let fragmentLoadSeq = 0;
-
-async function loadSelectedFragment() {
-  const seq = ++fragmentLoadSeq;
-  const targetNodeId = selectedNodeId.value;
-  activeBindingId.value = null;
-  rebindTargetBindingId.value = null;
-  pendingReanchorMeta.value = null;
-  // Clear previous node's fragment immediately when switching nodes or languages
-  if (
-    currentFragment.value &&
-    (currentFragment.value.nodeId !== targetNodeId || currentFragment.value.lang !== activeLang.value)
-  ) {
-    currentFragment.value = null;
-    highlights.value = [];
-    renderPreview.value = null;
-  }
-  if (targetNodeId === null) {
-    currentFragment.value = null;
-    referenceFragment.value = null;
-    highlights.value = [];
-    renderPreview.value = null;
-    loading.value = false;
-    return;
-  }
-  loading.value = true;
-  try {
-    const curLang = activeLang.value;
-    const defLang = defaultLangCode.value;
-    const [frag, refFrag] = await Promise.all([
-      api.getFragment(targetNodeId, curLang),
-      curLang !== defLang ? api.getFragment(targetNodeId, defLang) : Promise.resolve(null),
-    ]);
-    if (seq !== fragmentLoadSeq) return;
-    currentFragment.value = frag;
-    referenceFragment.value = refFrag;
-    if (frag) {
-      await Promise.all([refreshHighlights(seq), refreshRenderPreview(seq)]);
-    } else {
-      highlights.value = [];
-      renderPreview.value = null;
-    }
-  } catch (err) {
-    if (seq === fragmentLoadSeq) {
-      notify(`加载片段失败：${formatError(err)}`, 'error');
-    }
-  } finally {
-    if (seq === fragmentLoadSeq) {
-      loading.value = false;
-    }
-  }
-}
-
-async function refreshHighlights(expectedSeq?: number) {
-  const targetSeq = expectedSeq ?? fragmentLoadSeq;
-  const targetNodeId = selectedNodeId.value;
-  if (targetNodeId === null || !currentFragment.value || currentFragment.value.nodeId !== targetNodeId) {
-    highlights.value = [];
-    return;
-  }
-  try {
-    const list = await api.locateVariableMatches(targetNodeId, null, null, activeLang.value);
-    if (targetSeq !== fragmentLoadSeq || selectedNodeId.value !== targetNodeId) return;
-    highlights.value = list;
-  } catch {
-    if (targetSeq === fragmentLoadSeq && selectedNodeId.value === targetNodeId) {
-      highlights.value = [];
-    }
-  }
-}
-
-async function refreshRenderPreview(expectedSeq?: number) {
-  const targetSeq = expectedSeq ?? fragmentLoadSeq;
-  const targetNodeId = selectedNodeId.value;
-  if (targetNodeId === null || !currentFragment.value || currentFragment.value.nodeId !== targetNodeId) {
-    renderPreview.value = null;
-    return;
-  }
-  try {
-    const result = await api.previewRenderedFragment(
-      targetNodeId,
-      activePresetId.value,
-      getOverridesPayload(),
-      activeLang.value
-    );
-    if (targetSeq !== fragmentLoadSeq || selectedNodeId.value !== targetNodeId) return;
-    renderPreview.value = result;
-  } catch (err) {
-    if (targetSeq === fragmentLoadSeq && selectedNodeId.value === targetNodeId) {
-      notify(`计算预览失败：${formatError(err)}`, 'error');
-    }
-  }
-}
-
-watch(selectedNodeId, () => {
-  loadSelectedFragment();
-});
 
 async function handleSelectLang(code: string) {
   if (!code || code === activeLang.value) return;
@@ -443,8 +398,11 @@ async function handleSelectLang(code: string) {
   } catch {
     // Ignore storage errors
   }
-  await refreshGlobalState();
-  await loadSelectedFragment();
+  try {
+    await refreshGlobalState();
+  } catch (err) {
+    notify(`刷新语种失败：${formatError(err)}`, 'error');
+  }
 }
 
 async function handleUpsertLanguage(input: UpsertLanguageInput) {
@@ -469,29 +427,22 @@ async function handleDeleteLanguage(code: string) {
 }
 
 async function handleCopyFromDefaultLang() {
-  if (selectedNodeId.value === null) return;
-  const targetNodeId = selectedNodeId.value;
-  const seq = ++fragmentLoadSeq;
-  loading.value = true;
+  const id = selectedNodeId.value;
+  if (id === null || savingFragment.value || loading.value || currentFragment.value) return;
+  const name = activeLangName.value;
+  savingFragment.value = true;
   try {
-    const frag = await api.copyFragmentToLang(targetNodeId, defaultLangCode.value, activeLang.value);
-    await refreshGlobalState();
-    if (seq === fragmentLoadSeq && selectedNodeId.value === targetNodeId) {
-      currentFragment.value = frag;
-      await Promise.all([refreshHighlights(seq), refreshRenderPreview(seq)]);
-    }
-    notify(`已将原稿模板复制到「${activeLangName.value}」`, 'success');
+    const frag = await api.copyFragmentToLang(id, defaultLangCode.value, activeLang.value);
+    await Promise.all([refreshGlobalState(), loadSelectedFragment(frag)]);
+    notify(`已将原稿模板复制到「${name}」`, 'success');
   } catch (err) {
     notify(`复制模板失败：${formatError(err)}`, 'error');
   } finally {
-    if (seq === fragmentLoadSeq) loading.value = false;
+    savingFragment.value = false;
   }
 }
 
-watch(activePresetId, () => {
-  clearOverrides();
-  refreshRenderPreview();
-}, { flush: 'sync' });
+watch(activePresetId, clearOverrides, { flush: 'sync' });
 
 // ==================== Platform Actions ====================
 
@@ -596,12 +547,7 @@ async function handleUpdateNodeColumns(payload: { nodeId: number; layoutColumns:
 async function handleMoveNode(payload: { id: number; newParentId: number | null; newPlatformId?: number | null; newSortOrder: number }) {
   try {
     await api.moveNode(payload);
-    const [platformList, nodeList] = await Promise.all([
-      api.listPlatforms(),
-      api.listNodes(activeLang.value),
-    ]);
-    platforms.value = platformList;
-    nodes.value = nodeList;
+    await refreshGlobalState();
   } catch (err) {
     notify(`移动节点失败：${formatError(err)}`, 'error');
   }
@@ -644,7 +590,7 @@ async function handleDeleteNode(id: number) {
 async function handleRenameTag(oldTag: string, newTag: string) {
   try {
     await api.renameNodeTag(oldTag, newTag);
-    nodes.value = await api.listNodes(activeLang.value);
+    await refreshGlobalState();
     notify(`标签「${oldTag}」已重命名为「${newTag}」`, 'success');
   } catch (err) {
     notify(`重命名标签失败：${formatError(err)}`, 'error');
@@ -662,7 +608,7 @@ async function handleDeleteTag(tag: string) {
 
   try {
     await api.deleteNodeTag(tag);
-    nodes.value = await api.listNodes(activeLang.value);
+    await refreshGlobalState();
     notify(`已移除标签「${tag}」`, 'info');
   } catch (err) {
     notify(`移除标签失败：${formatError(err)}`, 'error');
@@ -672,17 +618,22 @@ async function handleDeleteTag(tag: string) {
 // ==================== Fragment & Clipboard Actions ====================
 
 async function handleCaptureClipboard() {
-  if (selectedNodeId.value === null) return;
-  const targetNodeId = selectedNodeId.value;
-  const seq = ++fragmentLoadSeq;
-  loading.value = true;
+  const id = selectedNodeId.value;
+  const language = activeLang.value;
+  if (id === null || savingFragment.value || loading.value) return;
+  if (selectedNode.value?.availableLangs.includes(language)) {
+    const confirmed = await askConfirm({
+      title: `覆盖「${activeLangName.value}」原稿`,
+      message: `「${selectedNode.value.title}」已有原稿。继续入库会替换现有内容，单处绑定可能需要重新定位。`,
+      confirmText: '确认覆盖',
+    });
+    if (!confirmed || id !== selectedNodeId.value || language !== activeLang.value) return;
+  }
+  savingFragment.value = true;
   try {
-    const res = await api.captureFragmentFromClipboard(targetNodeId, activeLang.value);
-    await refreshGlobalState();
-    if (seq === fragmentLoadSeq && selectedNodeId.value === targetNodeId) {
-      currentFragment.value = res.fragment;
-      await Promise.all([refreshHighlights(seq), refreshRenderPreview(seq)]);
-    }
+    const res = await api.captureFragmentFromClipboard(id, language);
+    await Promise.all([refreshGlobalState(), loadSelectedFragment(res.fragment)]);
+    if (res.warnings.length) notify(res.warnings.join('；'), 'info');
     if (res.staleBindingsCount > 0) {
       notify(
         `已入库（RTF ${(res.fragment.rtfBytesLen / 1024).toFixed(1)} KB），有 ${res.staleBindingsCount} 个原有锚点需重新确认`,
@@ -697,9 +648,7 @@ async function handleCaptureClipboard() {
   } catch (err) {
     notify(`从剪贴板入库失败：${formatError(err)}`, 'error');
   } finally {
-    if (seq === fragmentLoadSeq) {
-      loading.value = false;
-    }
+    savingFragment.value = false;
   }
 }
 
@@ -717,23 +666,26 @@ async function handleCopyRaw() {
 }
 
 async function handleDeleteFragment() {
-  if (selectedNodeId.value === null) return;
+  const id = selectedNodeId.value;
+  const language = activeLang.value;
+  if (id === null || savingFragment.value || loading.value) return;
   const confirmed = await askConfirm({
     title: `清空「${activeLangName.value}」说明书片段`,
     message: `确定清空此节点在「${activeLangName.value}」下的说明书片段及其全部变量绑定吗？其他语种不受影响，此操作不可撤销。`,
     confirmText: '确认清空',
     danger: true,
   });
-  if (!confirmed) return;
+  if (!confirmed || id !== selectedNodeId.value || language !== activeLang.value) return;
+  savingFragment.value = true;
   try {
-    await api.deleteFragment(selectedNodeId.value, activeLang.value);
-    currentFragment.value = null;
-    highlights.value = [];
-    renderPreview.value = null;
+    await api.deleteFragment(id, language);
+    if (id === selectedNodeId.value && language === activeLang.value) await loadSelectedFragment(null);
     await refreshGlobalState();
     notify('片段已清空', 'info');
   } catch (err) {
     notify(`清空失败：${formatError(err)}`, 'error');
+  } finally {
+    savingFragment.value = false;
   }
 }
 
@@ -755,21 +707,18 @@ async function handleCreateBinding(payload: {
 }) {
   if (!currentFragment.value) return;
   try {
-    let varId = payload.variableId;
-    if (varId === null) {
-      const created = await api.upsertVariable({
+    const fragment = currentFragment.value;
+    const res = await api.createBinding({
+      fragmentId: fragment.id,
+      expectedContentHash: fragment.contentHash,
+      variableId: payload.variableId,
+      newVariable: payload.variableId === null ? {
         key: payload.newVarKey,
         label: payload.newVarLabel,
         defaultValue: payload.newVarDefault,
         category: payload.newVarCategory,
         description: payload.newVarDescription,
-      });
-      varId = created.id;
-    }
-
-    const res = await api.createBinding({
-      fragmentId: currentFragment.value.id,
-      variableId: varId,
+      } : null,
       mode: payload.mode,
       sourceText: payload.sourceText,
       scope: payload.scope,
@@ -780,7 +729,7 @@ async function handleCreateBinding(payload: {
 
     await refreshGlobalState();
     await loadSelectedFragment();
-    activeBindingId.value = res.binding.id;
+    if (currentFragment.value?.id === fragment.id) activeBindingId.value = res.binding.id;
     const scopeHint =
       res.binding.mode === 'global_text'
         ? `当前片段命中 ${res.matchCount} 处，全文影响 ${res.globalAffectedFragments} 章 ${res.globalAffectedOccurrences} 处`
@@ -833,6 +782,7 @@ async function handleCompleteRebind(payload: {
         mode: 'exact_occurrence',
         scope: nextScope,
         fragmentId: currentFragment.value.id,
+        expectedContentHash: currentFragment.value.contentHash,
         segmentId: payload.segmentId,
         charStart: payload.charStart,
         charEnd: payload.charEnd,
@@ -842,7 +792,8 @@ async function handleCompleteRebind(payload: {
         payload.bindingId,
         payload.segmentId,
         payload.charStart,
-        payload.charEnd
+        payload.charEnd,
+        currentFragment.value.contentHash
       );
     }
     rebindTargetBindingId.value = null;
@@ -862,12 +813,15 @@ async function handleSaveBindingEdit(payload: {
   done?: (ok: boolean) => void;
 }) {
   try {
-    if (payload.variableUpdate) {
-      await api.upsertVariable(payload.variableUpdate);
-    }
     let updatedRes = null;
     if (payload.bindingUpdate) {
-      updatedRes = await api.updateBinding(payload.bindingUpdate);
+      updatedRes = await api.updateBinding({
+        ...payload.bindingUpdate,
+        variableUpdate: payload.variableUpdate,
+        expectedContentHash: currentFragment.value?.contentHash,
+      });
+    } else if (payload.variableUpdate) {
+      await api.upsertVariable(payload.variableUpdate);
     }
     await refreshGlobalState();
     await loadSelectedFragment();
@@ -894,8 +848,7 @@ async function handleToggleFragmentDecoupled(decoupled: boolean) {
       decoupled,
       activeLang.value
     );
-    currentFragment.value = updated;
-    await Promise.all([refreshGlobalState(), refreshHighlights(), refreshRenderPreview()]);
+    await Promise.all([refreshGlobalState(), loadSelectedFragment(updated)]);
     notify(
       decoupled
         ? '当前片段已解耦全文变量（仅保留精准锚点）'
@@ -961,13 +914,8 @@ function handleLocateBinding(binding: VariableBindingDto) {
   }
 }
 
-let previewTimer: ReturnType<typeof setTimeout> | null = null;
 function handleUpdateOverride(variableId: number, value: string) {
   overrides[String(variableId)] = value;
-  if (previewTimer) clearTimeout(previewTimer);
-  previewTimer = setTimeout(() => {
-    refreshRenderPreview();
-  }, 160);
 }
 
 async function handleSaveOverrideToPreset(variableId: number, value: string) {
@@ -975,9 +923,8 @@ async function handleSaveOverrideToPreset(variableId: number, value: string) {
   const preset = presets.value.find((p) => p.id === activePresetId.value);
   if (!preset) return;
   try {
-    const nextValues = { ...preset.values, [String(variableId)]: value };
-    await api.setPresetValues(activePresetId.value, nextValues);
-    delete overrides[String(variableId)];
+    await api.patchPresetValues(preset.id, { [variableId]: value });
+    if (activePresetId.value === preset.id && overrides[variableId] === value) delete overrides[variableId];
     await refreshGlobalState();
     await refreshRenderPreview();
     notify(`已保存到机型方案「${preset.name}」`, 'success');
@@ -998,7 +945,7 @@ async function handleSaveOverrideToDefault(variableId: number, value: string) {
       category: variable.category,
       description: variable.description,
     });
-    delete overrides[String(variableId)];
+    if (overrides[variableId] === value) delete overrides[variableId];
     await refreshGlobalState();
     await loadSelectedFragment();
     notify(`已更新「${variable.label}」的默认基础值`, 'success');
@@ -1061,43 +1008,40 @@ async function handleCopyRendered(allowUnresolved: boolean) {
   }
 }
 
-async function handleExportWord() {
-  if (selectedNodeId.value === null || !currentFragment.value) return;
-  if ((renderPreview.value?.conflicts.length ?? 0) > 0) {
-    notify('当前片段存在变量区域重叠冲突，请先处理冲突后再导出', 'error');
-    return;
-  }
-
-  let allowUnresolved = false;
-  const unresolvedCount = renderPreview.value?.unresolvedBindings.length ?? 0;
-  if (unresolvedCount > 0) {
-    const confirmed = await askConfirm({
-      title: '存在未匹配或失效的变量绑定',
-      message: `当前片段有 ${unresolvedCount} 个绑定未匹配或已失效，是否忽略失效项并继续导出为 Word 文档？`,
-      confirmText: '忽略并继续导出',
-      danger: false,
-    });
-    if (!confirmed) return;
-    allowUnresolved = true;
-  }
-
-  const nodeTitle = selectedNode.value?.title?.trim() || '说明书成品';
-  const defaultBaseName =
-    activePresetId.value !== null ? `${nodeTitle}-${activePresetName.value}` : nodeTitle;
-
+async function handleChapterWord(quickOpen: boolean) {
+  const fragment = currentFragment.value;
+  const preview = renderPreview.value;
+  if (!fragment || !preview || preview.conflicts.length || exporting.value || quickOpening.value) return;
   const layoutError = validateWordPageLayout(wordPageLayout.value);
   if (layoutError) {
     notify(`页面格式设置无效：${layoutError}`, 'error');
     return;
   }
-
+  const busy = quickOpen ? quickOpening : exporting;
+  busy.value = true;
   try {
-    const targetPath = await api.pickWordSavePath(defaultBaseName);
-    if (!targetPath) return;
+    const allowUnresolved = preview.unresolvedBindings.length > 0;
+    if (allowUnresolved && !(await askConfirm({
+      title: '存在未解决的变量',
+      message: `有 ${preview.unresolvedBindings.length} 项参数为空、未匹配或已失效。这些位置将保留原文，请核对。`,
+      confirmText: quickOpen ? '保留原文并打开' : '保留原文并导出',
+      danger: false,
+    }))) return;
 
-    exporting.value = true;
+    const nodeTitle = selectedNode.value?.title?.trim() || '说明书成品';
+    const name = activePresetId.value === null ? nodeTitle : `${nodeTitle}-${activePresetName.value}`;
+    const targetPath = quickOpen ? null : await api.pickWordSavePath(name);
+    if (!quickOpen && !targetPath) return;
+    if (preview !== renderPreview.value || fragment.id !== currentFragment.value?.id) {
+      notify('章节或参数已变化，请核对最新预览后重试。', 'info');
+      return;
+    }
+    if (!targetPath) {
+      await quickOpenChapter(fragment.nodeId, nodeTitle, allowUnresolved);
+      return;
+    }
     const res = await api.exportRenderedFragmentToWord(
-      selectedNodeId.value,
+      fragment.nodeId,
       activePresetId.value,
       getOverridesPayload(),
       targetPath,
@@ -1113,161 +1057,43 @@ async function handleExportWord() {
       'success'
     );
   } catch (err) {
-    notify(`导出 Word 失败：${formatError(err)}`, 'error');
+    const action = quickOpen ? '快速打开' : '导出';
+    notify(`${action} Word 失败：${formatError(err)}`, 'error');
   } finally {
-    exporting.value = false;
+    busy.value = false;
   }
 }
 
-async function handleQuickOpenWord() {
-  if (selectedNodeId.value === null || !currentFragment.value) return;
-  if ((renderPreview.value?.conflicts.length ?? 0) > 0) {
-    notify('当前片段存在变量区域重叠冲突，请先处理冲突后再打开', 'error');
-    return;
+async function quickOpenChapter(targetNodeId: number, nodeTitle: string, allowUnresolved: boolean) {
+  const res = await api.quickOpenFragmentInWord(
+    targetNodeId,
+    activePresetId.value,
+    getOverridesPayload(),
+    allowUnresolved,
+    activeLang.value,
+    sanitizeWordPageLayout(wordPageLayout.value)
+  );
+  const cleanupNotes: string[] = [];
+  if (res.cleanedTempCount > 0) {
+    cleanupNotes.push(`已清理 ${res.cleanedTempCount} 个已关闭临时文件`);
   }
-
-  let allowUnresolved = false;
-  const unresolvedCount = renderPreview.value?.unresolvedBindings.length ?? 0;
-  if (unresolvedCount > 0) {
-    const confirmed = await askConfirm({
-      title: '存在未匹配或失效的变量绑定',
-      message: `当前片段有 ${unresolvedCount} 个绑定未匹配或已失效，是否忽略失效项并快速在 Word 中打开预览？`,
-      confirmText: '忽略并快速打开',
-      danger: false,
-    });
-    if (!confirmed) return;
-    allowUnresolved = true;
+  if (res.keptOpenTempCount > 0) {
+    cleanupNotes.push(`${res.keptOpenTempCount} 个旧临时文件仍在打开或刚启动，暂保留`);
   }
-
-  const layoutError = validateWordPageLayout(wordPageLayout.value);
-  if (layoutError) {
-    notify(`页面格式设置无效：${layoutError}`, 'error');
-    return;
+  if (res.warnings.length > 0) {
+    cleanupNotes.push(res.warnings[0]);
   }
-
-  const targetNodeId = selectedNodeId.value;
-  const nodeTitle = selectedNode.value?.title?.trim() || '当前章节';
-  try {
-    quickOpening.value = true;
-    const res = await api.quickOpenFragmentInWord(
-      targetNodeId,
-      activePresetId.value,
-      getOverridesPayload(),
-      allowUnresolved,
-      activeLang.value,
-      sanitizeWordPageLayout(wordPageLayout.value)
-    );
-    const cleanupNotes: string[] = [];
-    if (res.cleanedTempCount > 0) {
-      cleanupNotes.push(`已清理 ${res.cleanedTempCount} 个已关闭临时文件`);
-    }
-    if (res.keptOpenTempCount > 0) {
-      cleanupNotes.push(`${res.keptOpenTempCount} 个旧临时文件仍在打开或刚启动，暂保留`);
-    }
-    if (res.warnings.length > 0) {
-      cleanupNotes.push(res.warnings[0]);
-    }
-    const formatLabel = res.format === 'rtf' ? 'RTF 临时文件' : 'Word';
-    const suffix = cleanupNotes.length > 0 ? `（${cleanupNotes.join('；')}）` : '';
-    notify(`已用 ${formatLabel} 快速打开「${nodeTitle}」${suffix}`, 'success');
-  } catch (err) {
-    notify(`快速打开 Word 失败：${formatError(err)}`, 'error');
-  } finally {
-    quickOpening.value = false;
-  }
+  const formatLabel = res.format === 'rtf' ? 'RTF 临时文件' : 'Word';
+  const suffix = cleanupNotes.length > 0 ? `（${cleanupNotes.join('；')}）` : '';
+  notify(`已用 ${formatLabel} 快速打开「${nodeTitle}」${suffix}`, 'success');
 }
 
 // ==================== Ordered Copy Queue ====================
 
-function buildCopyQueueItem(node: NodeSummary): CopyQueueItem {
-  const showPlatform = platforms.value.length > 1;
-  const platform = showPlatform ? platforms.value.find((p) => p.id === node.platformId) : null;
-  return {
-    nodeId: node.id,
-    title: node.title,
-    conditionNote: node.conditionNote,
-    platformId: platform?.id,
-    platformName: platform ? (platform.code || platform.name) : undefined,
-    platformColor: platform?.color,
-    copied: false,
-    lastCopiedAt: null,
-  };
-}
-
-function handleEnqueueNodes(nodeIds: number[]) {
-  const existingSet = new Set(copyQueue.value.map((i) => i.nodeId));
-  let added = 0;
-  for (const id of nodeIds) {
-    if (existingSet.has(id)) continue;
-    const node = nodes.value.find((n) => n.id === id);
-    if (node && node.hasFragment) {
-      copyQueue.value.push(buildCopyQueueItem(node));
-      added++;
-    }
-  }
-  if (added > 0) {
-    queueOpen.value = true;
-    notify(`已添加 ${added} 个章节到按序复制队列`, 'success');
-  }
-}
-
-function handleEnqueueCurrent() {
-  if (selectedNodeId.value !== null) {
-    handleEnqueueNodes([selectedNodeId.value]);
-  }
-}
-
-function handleReplaceCopyQueueFromAssembly(nodeIds: number[]) {
-  const nextQueue: CopyQueueItem[] = [];
-  const seen = new Set<number>();
-  for (const id of nodeIds) {
-    if (seen.has(id)) continue;
-    seen.add(id);
-    const node = nodes.value.find((n) => n.id === id);
-    if (node && node.hasFragment) {
-      nextQueue.push(buildCopyQueueItem(node));
-    }
-  }
-  copyQueue.value = nextQueue;
-  queueIndex.value = 0;
-  if (nextQueue.length > 0) {
-    queueOpen.value = true;
-    notify(`已将组装清单的 ${nextQueue.length} 个章节导入按序复制队列`, 'success');
-  }
-}
-
-function handleJumpToEditor(nodeId: number) {
+async function handleJumpToEditor(nodeId: number) {
+  if (!(await flushEdits())) return;
   selectedNodeId.value = nodeId;
   activeView.value = 'editor';
-}
-
-async function copyQueueCurrent(advance: boolean) {
-  const item = copyQueue.value[queueIndex.value];
-  if (!item) return;
-  copying.value = true;
-  try {
-    const res = await api.copyRenderedFragmentToClipboard(
-      item.nodeId,
-      activePresetId.value,
-      getOverridesPayload(),
-      false,
-      activeLang.value
-    );
-    item.copied = true;
-    item.lastCopiedAt = new Date().toLocaleTimeString();
-    notify(
-      `[${queueIndex.value + 1}/${copyQueue.value.length}] 已复制「${item.title}」（替换 ${res.replacedCount} 处），请回 WPS 按 Ctrl+V`,
-      'success'
-    );
-    if (advance && queueIndex.value < copyQueue.value.length - 1) {
-      queueIndex.value++;
-      selectedNodeId.value = copyQueue.value[queueIndex.value].nodeId;
-    }
-  } catch (err) {
-    notify(`复制队列第 ${queueIndex.value + 1} 项失败：${formatError(err)}`, 'error');
-  } finally {
-    copying.value = false;
-  }
 }
 
 // ==================== Preset & Variable Modal Handlers ====================
@@ -1293,14 +1119,23 @@ async function handleUpdatePreset(id: number, name: string, description: string)
   }
 }
 
-async function handleSavePresetValues(presetId: number, values: Record<string, string>) {
+async function handleSavePresetValues(
+  presetId: number, values: Record<string, string>, done: (success: boolean) => void
+) {
   try {
-    await api.setPresetValues(presetId, values);
-    clearOverrides();
-    await refreshGlobalState();
-    await refreshRenderPreview();
+    const saved = await api.patchPresetValues(presetId, values);
+    presets.value = presets.value.map(p => p.id === saved.id ? saved : p);
+    if (activePresetId.value === presetId) {
+      for (const [id, value] of Object.entries(values)) {
+        if (overrides[id] === value) delete overrides[id];
+      }
+      await refreshRenderPreview();
+    }
+    project.refreshTasks();
+    done(true);
     notify('机型参数已保存', 'success');
   } catch (err) {
+    done(false);
     notify(`保存机型参数失败：${formatError(err)}`, 'error');
   }
 }
@@ -1309,12 +1144,14 @@ async function handleDeletePreset(id: number) {
   const preset = presets.value.find((p) => p.id === id);
   const confirmed = await askConfirm({
     title: '删除机型方案',
-    message: `确定删除机型方案${preset ? `「${preset.name}」` : ''}吗？此操作不可撤销。`,
+    message: `确定删除机型方案${preset ? `「${preset.name}」` : ''}吗？此操作不可撤销。` +
+      (activePresetId.value === id ? '当前机型将切回基础值并清空临时参数。' : ''),
     confirmText: '确认删除',
     danger: true,
   });
   if (!confirmed) return;
   try {
+    if (workspaceId && !(await project.flush())) return;
     await api.deletePreset(id);
     await refreshGlobalState();
     notify('机型方案已删除', 'info');
@@ -1375,7 +1212,7 @@ async function openBackupModal() {
 
 async function handleCompactDatabase() {
   try {
-    loading.value = true;
+    backupBusy.value = true;
     const res = await api.compactDatabase();
     appInfo.value = await api.getAppInfo();
     if (res.reclaimedBytesLen > 0) {
@@ -1389,7 +1226,7 @@ async function handleCompactDatabase() {
   } catch (err) {
     notify(`整理压缩数据库失败：${formatError(err)}`, 'error');
   } finally {
-    loading.value = false;
+    backupBusy.value = false;
   }
 }
 
@@ -1397,17 +1234,18 @@ async function handleExportZip() {
   try {
     const path = await api.pickBackupSavePath();
     if (!path) return;
-    loading.value = true;
+    backupBusy.value = true;
     const res = await api.exportBackupZip(path);
     notify(`备份导出成功！大小 ${(res.bytesLen / 1024).toFixed(1)} KB`, 'success');
   } catch (err) {
     notify(`导出备份失败：${formatError(err)}`, 'error');
   } finally {
-    loading.value = false;
+    backupBusy.value = false;
   }
 }
 
 async function handleImportZip() {
+  if (backupBusy.value || !(await flushEdits())) return;
   try {
     const path = await api.pickBackupOpenPath();
     if (!path) return;
@@ -1418,35 +1256,32 @@ async function handleImportZip() {
       danger: true,
     });
     if (!confirmed) return;
-    loading.value = true;
-    await api.importBackupZip(path);
-    clearOverrides();
-    copyQueue.value = [];
-    selectedNodeId.value = null;
-    await refreshGlobalState();
-    treeRef.value?.expandAll();
-    workspaceRef.value?.clearImageCaches();
-    backupModalOpen.value = false;
-    notify('备份已成功导入并校验通过！', 'success');
+    backupBusy.value = true;
+    const restored = await api.importBackupZip(path);
+    emit('restored', restored.previousDbPath ?? 'tmanual.db.bak');
   } catch (err) {
     notify(`导入备份失败：${formatError(err)}`, 'error');
   } finally {
-    loading.value = false;
+    backupBusy.value = false;
   }
 }
 
 async function flushEdits() {
-  if (packaging.value || assemblyRef.value?.exportingPreassembly || libraryRef.value?.importing) {
-    notify('正在处理预组包，请稍候再关闭。', 'info');
+  if (backupBusy.value || savingFragment.value || captureWorkbench.value?.busy || exporting.value || quickOpening.value ||
+      packaging.value || assemblyRef.value?.exportingManual || assemblyRef.value?.exportingPreassembly || libraryRef.value?.importing) {
+    notify('正在处理数据，请稍候再关闭。', 'info');
     return false;
   }
-  if (workspaceId) return project.flush();
+  if (presetModalOpen.value && !(await presetManager.value?.canClose())) return false;
+  if (workspaceId) return await checkProjectForm(true) && await project.flush();
   return await assemblyRef.value?.flushDraft() ?? true;
 }
 defineExpose({ flushEdits });
 
 async function switchView(view: 'editor' | 'library' | 'assembly') {
-  if (await flushEdits()) activeView.value = view;
+  if (!(await flushEdits())) return;
+  startInPreassembly.value = false;
+  activeView.value = view;
 }
 
 const captureStagedCount = computed(() => continuousCaptureState.value?.items.length ?? 0);
@@ -1467,9 +1302,6 @@ async function openCaptureWorkbench() {
 
 async function handleTocImported(result: BatchCreateNodesResult) {
   await refreshGlobalState();
-  if (workspaceId) {
-    await project.load();
-  }
   treeRef.value?.expandAll();
   if (result.createdNodeIds.length > 0) {
     selectedNodeId.value = result.createdNodeIds[0];
@@ -1495,9 +1327,6 @@ async function handleCaptureCommitted(result: CommitCaptureResult) {
   nodes.value = result.nodes;
   workspaceRef.value?.clearImageCaches();
   await refreshGlobalState();
-  if (workspaceId) {
-    await project.load();
-  }
   if (result.createdNodeIds.length > 0) {
     treeRef.value?.expandAll();
   }
@@ -1542,6 +1371,7 @@ watch(
 );
 
 onMounted(async () => {
+  if (props.restoredPath) notify(`已恢复主库。恢复前的数据库保存在 ${props.restoredPath}`, 'success');
   try {
     unlistenCaptureUpdated = await continuousCaptureApi.onUpdated((next) => {
       continuousCaptureState.value = next;
@@ -1570,7 +1400,8 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
-  if (previewTimer) clearTimeout(previewTimer);
+  globalRequest++;
+  resolveConfirm(false);
   unlistenCaptureUpdated?.();
   unlistenCaptureUpdated = null;
   unlistenCaptureOpenWorkbench?.();
@@ -1599,7 +1430,7 @@ onBeforeUnmount(() => {
       :copy-queue-count="copyQueue.length"
       @leave-project="leaveProject"
       @retry-save="project.flush"
-      @export-package="project.exportPackage"
+      @export-package="exportProjectPackage"
       @export-project-word="exportProjectWord"
       @switch-view="switchView"
       @open-capture="openCaptureWorkbench"
@@ -1623,6 +1454,7 @@ onBeforeUnmount(() => {
         ref="taskTreeRef"
         :style="{ width: `${panelWidths.left}px` }"
         :nodes="nodes"
+        :platforms="platforms"
         :selected-node-id="selectedNodeId"
         :notes="projectState.notes"
         :node-tasks="projectState.nodeTasks"
@@ -1637,7 +1469,7 @@ onBeforeUnmount(() => {
         @delete-node="handleDeleteNode($event.id)"
         @add-gap-note="project.saveNote({ ...$event, kind: 'gap' })"
         @update-gap-note="project.editGap"
-        @delete-gap-note="project.deleteNote"
+        @delete-gap-note="handleDeleteProjectNote"
         @create-node-from-gap="project.insertChapter"
         @open-toc-import="openTocImportModal(null)"
       />
@@ -1659,7 +1491,7 @@ onBeforeUnmount(() => {
         @move-node="handleMoveNode"
         @duplicate-node="handleDuplicateNode"
         @delete-node="handleDeleteNode"
-        @enqueue-nodes="handleEnqueueNodes"
+        @enqueue-nodes="enqueue($event, false)"
         @rename-tag="handleRenameTag"
         @delete-tag="handleDeleteTag"
         @modal-open-change="treeModalOpen = $event"
@@ -1685,7 +1517,7 @@ onBeforeUnmount(() => {
           :selected-node="selectedNode"
           :chapter-notes="chapterNotes"
           @save-note="project.saveNote"
-          @delete-note="project.deleteNote"
+          @delete-note="handleDeleteProjectNote"
         />
         <FragmentWorkspace
           v-if="!props.suspended"
@@ -1697,7 +1529,7 @@ onBeforeUnmount(() => {
           :active-binding-id="activeBindingId"
           :render-preview="renderPreview"
           :rebind-target-binding-id="rebindTargetBindingId"
-          :loading="loading"
+          :loading="loading || savingFragment"
           :editor-active="activeView === 'editor' && !presetModalOpen && !backupModalOpen && !confirmState.open && !queueOpen && !treeModalOpen && !tocImportModalOpen && !languageModalOpen && !platformModalOpen"
           :languages="languages"
           :platforms="platforms"
@@ -1756,9 +1588,9 @@ onBeforeUnmount(() => {
         @rebind-stale="pendingReanchorMeta = null; rebindTargetBindingId = $event"
         @delete-binding="handleDeleteBinding"
         @copy-rendered="handleCopyRendered"
-        @export-word="handleExportWord"
-        @quick-open-word="handleQuickOpenWord"
-        @enqueue-current="handleEnqueueCurrent"
+        @export-word="handleChapterWord(false)"
+        @quick-open-word="handleChapterWord(true)"
+        @enqueue-current="selectedNodeId !== null && enqueue([selectedNodeId], false)"
       />
     </div>
 
@@ -1766,6 +1598,9 @@ onBeforeUnmount(() => {
     <ManualAssemblyView
       v-if="activeView === 'assembly'"
       ref="assemblyRef"
+      :start-in-preassembly="startInPreassembly"
+      :selection-key="appInfo?.masterKey ?? 'master'"
+      :confirm-action="askConfirm"
       @restore-draft-settings="restoreDraftSettings"
       :nodes="nodes"
       :variables="variables"
@@ -1781,7 +1616,7 @@ onBeforeUnmount(() => {
       @update-override="handleUpdateOverride"
       @save-override-to-preset="handleSaveOverrideToPreset"
       @update-variable-description="handleUpdateVariableDescription"
-      @send-to-queue="handleReplaceCopyQueueFromAssembly"
+      @send-to-queue="(ids, fallback) => enqueue(ids, true, fallback)"
       @jump-to-editor="handleJumpToEditor"
       @update-node-columns="handleUpdateNodeColumns"
       @notify="notify($event.text, $event.kind)"
@@ -1800,17 +1635,18 @@ onBeforeUnmount(() => {
       :current-index="queueIndex"
       :preset-name="activePresetName"
       :copying="copying"
-      :active-lang-name="activeLangName"
       @close="queueOpen = false"
-      @select-index="queueIndex = $event; if (copyQueue[$event]) selectedNodeId = copyQueue[$event].nodeId"
+      @select-index="selectItem"
       @copy-current="copyQueueCurrent(false)"
       @copy-and-next="copyQueueCurrent(true)"
-      @remove-item="copyQueue.splice($event, 1); if (queueIndex >= copyQueue.length) queueIndex = Math.max(0, copyQueue.length - 1)"
+      @remove-item="removeItem"
       @clear="copyQueue = []; queueIndex = 0"
     />
 
     <!-- Modals -->
     <PresetManagerModal
+      ref="presetManager"
+      :confirm-discard="askConfirm"
       :open="presetModalOpen"
       :presets="presets"
       :variables="variables"
@@ -1827,7 +1663,7 @@ onBeforeUnmount(() => {
     <BackupModal
       :open="backupModalOpen"
       :app-info="appInfo"
-      :busy="loading"
+      :busy="backupBusy"
       @close="backupModalOpen = false"
       @export-zip="handleExportZip"
       @import-zip="handleImportZip"
@@ -1835,8 +1671,12 @@ onBeforeUnmount(() => {
     />
 
     <ContinuousCaptureWorkbench
+      v-if="captureMounted"
+      ref="captureWorkbench"
       :open="captureWorkbenchOpen"
       :target="api.target"
+      :master-key="appInfo?.masterKey ?? 'master'"
+      :confirm-action="askConfirm"
       :state="continuousCaptureState"
       :existing-nodes="nodes"
       :selected-node-id="selectedNodeId"

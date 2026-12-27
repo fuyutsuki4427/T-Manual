@@ -17,7 +17,6 @@ const props = defineProps<{
   currentIndex: number;
   presetName: string;
   copying: boolean;
-  activeLangName?: string;
 }>();
 
 const emit = defineEmits<{
@@ -43,12 +42,6 @@ const currentItem = computed(() => props.items[props.currentIndex] ?? null);
       <div>
         <div class="flex items-center gap-1.5">
           <h3 class="text-sm font-semibold text-slate-900">按序复制队列</h3>
-          <span
-            v-if="activeLangName"
-            class="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 ring-1 ring-blue-200"
-          >
-            {{ activeLangName }}
-          </span>
         </div>
         <p class="text-[11px] text-slate-500">
           当前机型：{{ presetName }} · 进度 {{ completedCount }} / {{ items.length }}
@@ -65,7 +58,7 @@ const currentItem = computed(() => props.items[props.currentIndex] ?? null);
 
     <!-- Tip -->
     <div class="border-b border-blue-100 bg-blue-50/60 px-4 py-2 text-[11px] text-blue-800 leading-relaxed">
-      按顺序点「复制当前」后回 WPS 按 <kbd class="rounded bg-white px-1 py-0.5 font-mono shadow-xs">Ctrl+V</kbd>，由 WPS 自动融合每章字体、表格与编号样式，100% 避免跨文档样式冲突。
+      按顺序点「复制当前」后回 WPS 按 <kbd class="rounded bg-white px-1 py-0.5 font-mono shadow-xs">Ctrl+V</kbd>。每项按入队时标明的语种复制，参数取当前机型和临时值。
     </div>
 
     <!-- Queue List -->
@@ -105,6 +98,9 @@ const currentItem = computed(() => props.items[props.currentIndex] ?? null);
             >
               <span class="h-1.5 w-1.5 rounded-full" :class="getPlatformTheme(item.platformColor).dot" />
               {{ item.platformName }}
+            </span>
+            <span class="shrink-0 font-mono text-[10px]" :class="item.fallback ? 'text-amber-700' : 'text-blue-700'">
+              {{ item.fallback ? '回退 ' : '' }}{{ item.lang.toUpperCase() }}
             </span>
             <span class="truncate font-medium">{{ item.title }}</span>
           </div>

@@ -124,10 +124,12 @@ pub fn get_capture_item_preview(state: State<'_, AppState>, id: String) -> Resul
 }
 
 #[tauri::command]
-pub fn commit_capture_session(
+pub async fn commit_capture_session(
     app: AppHandle,
-    state: State<'_, AppState>,
     input: CommitCaptureSessionInput,
 ) -> Result<CommitCaptureResult> {
-    state.capture.commit(Some(&app), &state, input)
+    if input.review.is_none() || input.item_ids.is_none() {
+        return Err(crate::error::AppError::invalid("请在整理台复核目标工作区和本次入库条目。"));
+    }
+    super::run_blocking(app.clone(), move |state| state.capture.commit(Some(&app), state, input)).await
 }

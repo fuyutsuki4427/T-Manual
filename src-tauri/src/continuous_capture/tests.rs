@@ -192,6 +192,7 @@ fn commit_fixture(preassembly: bool) {
     drop(store);
 
     let result = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        review: None,
         lang: None,
         mode: CommitCaptureMode::CreateChildren,
         target: target.clone(),
@@ -226,6 +227,7 @@ fn commit_fixture(preassembly: bool) {
     store.insert(vec![chapter, child]).unwrap();
     drop(store);
     let result = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        review: None,
         lang: Some("en".into()),
         mode: CommitCaptureMode::CreateChildren,
         target: target.clone(),
@@ -282,6 +284,7 @@ fn a_failed_staging_clear_rolls_back_the_workspace_write() {
          BEGIN SELECT RAISE(ABORT, 'test staging failure'); END;",
     ).unwrap();
     let commit = || state.capture.commit(None, &state, CommitCaptureSessionInput {
+        review: None,
         lang: None,
         mode: CommitCaptureMode::CreateChildren,
         target: WorkspaceTarget::Master,
@@ -323,6 +326,7 @@ fn commit_preserves_siblings_across_skipped_depth_levels() {
             update_attach_target: None,
             attach_to_item_id: None,
             attach_to_node_id: None,
+            attach_target_key: None,
             update_bind_target: None,
             bind_to_node_id: None,
             bind_target_key: None,
@@ -334,6 +338,7 @@ fn commit_preserves_siblings_across_skipped_depth_levels() {
     drop(store);
 
     let result = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        review: None,
         lang: None,
         mode: CommitCaptureMode::CreateChildren,
         target: WorkspaceTarget::Master,
@@ -366,6 +371,7 @@ fn bind_existing_single_item_writes_multilingual_slot_without_creating_child() {
     drop(store);
 
     let result = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        review: None,
         lang: Some("en".into()),
         mode: CommitCaptureMode::BindExisting,
         target: WorkspaceTarget::Master,
@@ -430,6 +436,7 @@ fn bind_existing_multi_item_batch_assignments_overwrite_and_attach_image() {
     drop(store);
 
     let result = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        review: None,
         lang: Some("en".into()),
         mode: CommitCaptureMode::BindExisting,
         target: WorkspaceTarget::Master,
@@ -472,6 +479,7 @@ fn bind_existing_rejects_unbound_duplicate_and_missing_targets_without_clearing(
 
     // 1. Multiple items without per-item binding
     let err = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        review: None,
         lang: Some("en".into()),
         mode: CommitCaptureMode::BindExisting,
         target: WorkspaceTarget::Master,
@@ -503,6 +511,7 @@ fn bind_existing_rejects_unbound_duplicate_and_missing_targets_without_clearing(
     drop(store);
 
     let err = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        review: None,
         lang: Some("en".into()),
         mode: CommitCaptureMode::BindExisting,
         target: WorkspaceTarget::Master,
@@ -527,6 +536,7 @@ fn bind_existing_rejects_unbound_duplicate_and_missing_targets_without_clearing(
         update_attach_target: None,
         attach_to_item_id: None,
         attach_to_node_id: None,
+        attach_target_key: None,
         update_bind_target: Some(true),
         bind_to_node_id: Some(999_999),
         bind_target_key: Some("master".into()),
@@ -537,6 +547,7 @@ fn bind_existing_rejects_unbound_duplicate_and_missing_targets_without_clearing(
     drop(store);
 
     let err = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        review: None,
         lang: Some("en".into()),
         mode: CommitCaptureMode::BindExisting,
         target: WorkspaceTarget::Master,
@@ -612,6 +623,7 @@ fn bind_existing_ignores_cross_workspace_binding_and_preserves_unselected_explic
 
     // Committing into Preassembly must NOT treat Master's bind_to_node_id as bound
     let err = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        review: None,
         lang: Some("en".into()),
         mode: CommitCaptureMode::BindExisting,
         target: pre_target.clone(),
@@ -626,6 +638,7 @@ fn bind_existing_ignores_cross_workspace_binding_and_preserves_unselected_explic
 
     // Committing ONLY the image whose explicit attach_to_item_id (d1) was not selected must NOT fall back to pre_node
     let img_res = state.capture.commit(None, &state, CommitCaptureSessionInput {
+        review: None,
         lang: Some("en".into()),
         mode: CommitCaptureMode::BindExisting,
         target: pre_target.clone(),
@@ -640,4 +653,82 @@ fn bind_existing_ignores_cross_workspace_binding_and_preserves_unselected_explic
     assert_eq!(img_res.skipped_count, 1);
     assert!(img_res.warnings.iter().any(|w| w.contains("本次未入库")));
     assert!(img_res.state.items.iter().any(|item| item.id == img_id));
+}
+
+#[test]
+fn workbench_keys_and_explicit_images_are_scoped_even_when_ids_overlap() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("master.db")).unwrap();
+    let first = new_node(&db, "one");
+    let second = new_node(&db, "two");
+    let state = AppState::from_master(db);
+    let path = dir.path().join("keys.tmpre");
+    state.export_preassembly_from_master(ExportPreassemblyFromMasterInput {
+        title: "Keys".into(), selected_node_ids: vec![first, second], active_preset_id: None,
+        overrides: HashMap::new(), notes: vec![], target_path: path.to_string_lossy().into_owned(),
+    }).unwrap();
+    let id = state.import_preassembly_package(&path, false).unwrap().workspace_id;
+    let target = WorkspaceTarget::Preassembly { id: id.clone() };
+    let store = CaptureStore::open(&state.capture.path).unwrap();
+    let mut a = draft("First");
+    let mut b = draft("Second");
+    let mut photo = image();
+    a.item.bind_target_key = Some(format!("preassembly:{id}"));
+    b.item.bind_target_key = Some(format!("pre_{id}"));
+    a.item.bind_to_node_id = Some(first);
+    b.item.bind_to_node_id = Some(second);
+    photo.item.attach_to_node_id = Some(first);
+    let photo_id = photo.item.id.clone();
+    let chapters = vec![a.item.id.clone(), b.item.id.clone()];
+    store.insert(vec![a, b, photo]).unwrap();
+    let input = |ids: &[String]| serde_json::from_value::<CommitCaptureSessionInput>(serde_json::json!({
+        "target": target, "mode": "bind_existing", "lang": "en", "itemIds": ids,
+        "review": {"targetKey": format!("pre_{id}"), "overwriteNodeIds": []}
+    })).unwrap();
+    let input_chapters = input(&chapters);
+    let result = state.capture.commit(None, &state, input_chapters).unwrap();
+    assert_eq!(result.updated_node_ids, [first, second]);
+    assert_eq!(store.list().unwrap().len(), 1);
+    let input_image = input(std::slice::from_ref(&photo_id));
+    assert!(state.capture.commit(None, &state, input_image).is_err());
+    store.update(serde_json::from_value(serde_json::json!({
+        "id": photo_id, "updateAttachTarget": true, "attachToNodeId": first, "attachTargetKey": "master"
+    })).unwrap()).unwrap();
+    assert!(state.capture.commit(None, &state, input(&[photo_id])).is_err());
+    assert_eq!(store.list().unwrap().len(), 1);
+    state.with_db_read(&target, |db| {
+        assert!(db.list_parallel_images(first)?.is_empty());
+        assert_eq!(db.get_fragment_for_lang(second, Some("en"))?.unwrap().plain_text, "Second");
+        Ok(())
+    }).unwrap();
+    state.with_db_read(&WorkspaceTarget::Master, |db| {
+        assert!(db.get_fragment_for_lang(first, Some("en"))?.is_none());
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn changed_selection_or_unconfirmed_overwrite_leaves_staging_and_library_intact() {
+    let dir = TestDir::new();
+    let db = Database::open(&dir.path().join("master.db")).unwrap();
+    let id = new_node(&db, "old");
+    db.save_fragment(id, br"{\rtf1 Keep}", None, vec![], vec![]).unwrap();
+    let state = AppState::from_master(db);
+    let store = CaptureStore::open(&state.capture.path).unwrap();
+    let item = draft("Replacement");
+    let draft_id = item.item.id.clone();
+    store.insert(vec![item]).unwrap();
+    let commit = |ids: Vec<&str>, confirmed: Vec<i64>| {
+        let input = serde_json::from_value(serde_json::json!({
+            "target": {"kind":"master"}, "mode":"bind_existing", "itemIds": ids, "targetNodeId": id,
+            "review": {"targetKey":"master","overwriteNodeIds":confirmed}
+        })).unwrap();
+        state.capture.commit(None, &state, input)
+    };
+    assert!(commit(vec![&draft_id, "removed"], vec![id]).is_err());
+    assert!(commit(vec![&draft_id], vec![]).is_err());
+    assert_eq!(store.list().unwrap().len(), 1);
+    assert_eq!(state.with_db_read(&WorkspaceTarget::Master, |db| db.raw_fragment(id)).unwrap(), br"{\rtf1 Keep}");
+    assert_eq!(commit(vec![&draft_id], vec![id]).unwrap().updated_node_ids, [id]);
+    assert!(store.list().unwrap().is_empty());
 }

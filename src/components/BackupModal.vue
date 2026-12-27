@@ -36,7 +36,7 @@ function formatBytes(bytes: number): string {
   <div
     v-if="open"
     class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4"
-    @click.self="emit('close')"
+    @click.self="!busy && emit('close')"
   >
     <div class="w-full max-w-lg rounded-2xl bg-white p-5 shadow-2xl ring-1 ring-slate-200 space-y-4">
       <div class="flex items-center justify-between">
@@ -44,7 +44,7 @@ function formatBytes(bytes: number): string {
           <Archive class="h-5 w-5 text-blue-600" />
           <h3 class="text-base font-semibold text-slate-900">离线数据包备份与恢复</h3>
         </div>
-        <button type="button" class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600" @click="emit('close')">
+        <button type="button" :disabled="busy" class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600" @click="emit('close')">
           <X class="h-4 w-4" />
         </button>
       </div>
@@ -100,10 +100,11 @@ function formatBytes(bytes: number): string {
       <div class="flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 p-3 text-xs text-emerald-900">
         <ShieldCheck class="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
         <div class="leading-relaxed">
-          数据库采用 <strong>SQLite DELETE + FULL 同步模式</strong>，RTF 片段自动执行 <strong>100% 字节无损压缩与内容去重</strong>，并支持渐进回收空闲页；导出备份使用官方热备快照 API，导入前自动执行完整性校验并保留原有 <code>.bak</code> 备份，适配企业透明加密环境。
+          ZIP 仅包含主模板库。要一并保留暂存素材、预组草稿和已打开的预组项目，请退出软件后备份整个 <code>data</code> 目录。恢复前会校验原稿并为当前主库另存 <code>.bak</code>。
         </div>
       </div>
 
+      <p v-if="busy" role="status" class="text-sm text-blue-800">正在处理主库，请稍候…</p>
       <div class="grid grid-cols-2 gap-3 pt-1">
         <button
           type="button"

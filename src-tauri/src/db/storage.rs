@@ -2,6 +2,7 @@ use super::*;
 use crate::html_preview::IMAGE_LIMIT;
 use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
 use rusqlite::params;
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
 pub(super) const RTF_BLOBS_SCHEMA: &str = r#"
@@ -34,9 +35,28 @@ fn inflate(data: &[u8], max_size: u64) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+pub(super) fn verify_hash(raw: &[u8], hash: &str) -> Result<()> {
+    if hex::encode(Sha256::digest(raw)) != hash {
+        return Err(AppError::new("DATABASE_ERROR", "素材内容校验失败，请从可靠备份恢复。"));
+    }
+    Ok(())
+}
+
 pub(crate) fn insert_blob(
     conn: &Connection, hash: &str, raw: &[u8], created_at: &str,
 ) -> Result<()> {
+    // An existing row is only reusable if its payload is still intact. In
+    // particular, never clear the last inline copy based on a hash key alone.
+    let mut statement = conn.prepare_cached(
+        "SELECT encoding, raw_size, data FROM rtf_blobs WHERE content_hash = ?1",
+    )?;
+    if let Some(row) = statement.query([hash])?.next()? {
+        let existing = decode_blob(&row.get::<_, String>(0)?, row.get(1)?, row.get(2)?)?;
+        if existing != raw {
+            return Err(AppError::new("DATABASE_ERROR", "相同标识的原稿内容不一致，已取消保存。"));
+        }
+        return Ok(());
+    }
     let compressed = deflate(raw)?;
     let (encoding, data) = if compressed.len() < raw.len() {
         ("deflate", compressed.as_slice())
@@ -44,7 +64,7 @@ pub(crate) fn insert_blob(
         ("raw", raw)
     };
     conn.execute(
-        "INSERT OR IGNORE INTO rtf_blobs(content_hash, encoding, raw_size, data, created_at)
+        "INSERT INTO rtf_blobs(content_hash, encoding, raw_size, data, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![hash, encoding, raw.len() as i64, data, created_at],
     )?;
@@ -120,10 +140,8 @@ pub(super) fn vacuum_incremental_mode(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn migrate_storage(conn: &Connection) -> Result<usize> {
-    conn.execute_batch(RTF_BLOBS_SCHEMA)?;
-    let tx = conn.unchecked_transaction()?;
-    let ids = collect(&tx, "SELECT id FROM fragments WHERE length(raw_rtf) > 0", [],
+pub(super) fn migrate_storage(tx: &Connection) -> Result<usize> {
+    let ids = collect(tx, "SELECT id FROM fragments WHERE length(raw_rtf) > 0", [],
         |row| row.get::<_, i64>(0))?;
     if !ids.is_empty() {
         let mut read = tx.prepare(
@@ -133,19 +151,12 @@ pub(super) fn migrate_storage(conn: &Connection) -> Result<usize> {
         for id in &ids {
             let (raw, hash, created_at): (Vec<u8>, String, String) =
                 read.query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-            insert_blob(&tx, &hash, &raw, &created_at)?;
+            verify_hash(&raw, &hash)?;
+            insert_blob(tx, &hash, &raw, &created_at)?;
             clear.execute([id])?;
         }
-        collect_unused_blobs(&tx)?;
-        collect_unused_assets(&tx)?;
-    }
-    tx.commit()?;
-
-    let auto_vacuum: i64 = conn.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
-    if auto_vacuum != 2 {
-        vacuum_incremental_mode(conn)?;
-    } else if !ids.is_empty() {
-        conn.execute_batch("VACUUM;")?;
+        collect_unused_blobs(tx)?;
+        collect_unused_assets(tx)?;
     }
     Ok(ids.len())
 }

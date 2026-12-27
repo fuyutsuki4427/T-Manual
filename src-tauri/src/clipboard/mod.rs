@@ -139,8 +139,8 @@ mod windows {
                 return Err(AppError::new("CLIPBOARD_NO_TEXT", "剪贴板中没有可读取的文本内容"));
             }
             let bytes = read(CF_UNICODETEXT)?;
-            let wide: Vec<u16> = bytes.chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            let wide: Vec<u16> = bytes.as_chunks::<2>().0.iter().copied()
+                .map(u16::from_le_bytes)
                 .take_while(|&unit| unit != 0)
                 .collect();
             let decoded = String::from_utf16_lossy(&wide);

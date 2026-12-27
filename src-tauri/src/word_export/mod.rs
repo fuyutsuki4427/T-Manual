@@ -107,21 +107,35 @@ pub fn export_merged_rtfs(
     }
     let normalized = normalize_target_path(target_path)?;
 
-    match format {
-        ExportFormat::Rtf => {
-            fs::write(&normalized, first.rtf)?;
-            let bytes_len = fs::metadata(&normalized)?.len();
-            Ok(WordExportOutcome {
+    let mut outcome = crate::files::publish(&normalized, |temp| {
+        if format == ExportFormat::Rtf {
+            fs::write(temp, first.rtf)?;
+            return Ok(WordExportOutcome {
                 path: normalized.to_string_lossy().into_owned(),
                 format: format.as_str(),
-                bytes_len,
+                bytes_len: first.rtf.len() as u64,
                 engine: None,
-            })
+            });
         }
-        ExportFormat::Docx | ExportFormat::Doc => {
-            export_via_office_com(chapters, &normalized, format, layout)
+        let outcome = export_via_office_com(chapters, temp, format, layout)?;
+        if format == ExportFormat::Docx {
+            verify_docx(temp)?;
         }
+        Ok(outcome)
+    })?;
+    outcome.path = normalized.to_string_lossy().into_owned();
+    Ok(outcome)
+}
+
+fn verify_docx(path: &Path) -> Result<()> {
+    let mut archive = zip::ZipArchive::new(fs::File::open(path)?)
+        .map_err(|_| AppError::new("WORD_EXPORT_ERROR", "生成的 DOCX 结构无效。"))?;
+    let mut document = archive.by_name("word/document.xml")
+        .map_err(|_| AppError::new("WORD_EXPORT_ERROR", "生成的 DOCX 缺少正文。"))?;
+    if std::io::copy(&mut document, &mut std::io::sink())? == 0 {
+        return Err(AppError::new("WORD_EXPORT_ERROR", "生成的 DOCX 正文为空。"));
     }
+    Ok(())
 }
 
 pub(crate) fn validate_assembly_format(format: ExportFormat, chapter_count: usize) -> Result<()> {
@@ -514,11 +528,11 @@ mod windows_com {
     }
 
     fn get_dispid(dispatch: &IDispatch, name: &str) -> std::result::Result<i32, windows::core::Error> {
-        let mut wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut ptr = PCWSTR(wide.as_mut_ptr());
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let ptr = PCWSTR(wide.as_ptr());
         let mut dispid = 0i32;
         unsafe {
-            dispatch.GetIDsOfNames(&GUID::zeroed(), &mut ptr, 1, 0, &mut dispid)?;
+            dispatch.GetIDsOfNames(&GUID::zeroed(), &ptr, 1, 0, &mut dispid)?;
         }
         Ok(dispid)
     }
@@ -548,7 +562,7 @@ mod windows_com {
         // IDispatch::Invoke expects positional arguments in reverse order.
         let mut reversed: Vec<VARIANT> = args_forward.iter().rev().cloned().collect();
         let mut prop_put_id = DISPID_PROPERTYPUT;
-        let mut params = DISPPARAMS {
+        let params = DISPPARAMS {
             rgvarg: if reversed.is_empty() {
                 std::ptr::null_mut()
             } else {
@@ -571,7 +585,7 @@ mod windows_com {
                 &GUID::zeroed(),
                 0,
                 flags,
-                &mut params,
+                &params,
                 Some(&mut result),
                 Some(&mut excep),
                 Some(&mut arg_err),
@@ -703,7 +717,7 @@ mod windows_com {
             let was_visible = get_prop(&app, "Visible")
                 .ok()
                 .and_then(|v| variant_as_bool(&v))
-                .unwrap_or(false);
+                .unwrap_or(true);
             let prev_alerts = get_prop(&app, "DisplayAlerts")
                 .ok()
                 .and_then(|v| variant_as_i32(&v));
@@ -712,12 +726,14 @@ mod windows_com {
             let initial_doc_count = get_prop(&docs, "Count")
                 .ok()
                 .and_then(|v| variant_as_i32(&v))
-                .unwrap_or(0);
+                .unwrap_or(1);
 
             if !was_visible {
                 let _ = put_prop(&app, "Visible", VARIANT::from(false));
             }
-            let _ = put_prop(&app, "DisplayAlerts", VARIANT::from(WD_ALERTS_NONE));
+            if prev_alerts.is_some() {
+                let _ = put_prop(&app, "DisplayAlerts", VARIANT::from(WD_ALERTS_NONE));
+            }
 
             Ok(Self {
                 app,
@@ -752,7 +768,9 @@ mod windows_com {
                 .ok()
                 .and_then(|v| variant_as_i32(&v))
                 .unwrap_or(1);
-            if !self.was_visible && self.initial_doc_count == 0 && remaining == 0 {
+            let hidden = get_prop(&self.app, "Visible").ok()
+                .and_then(|value| variant_as_bool(&value)) == Some(false);
+            if hidden && !self.was_visible && self.initial_doc_count == 0 && remaining == 0 {
                 let _ = call_method(&self.app, "Quit", &[VARIANT::from(WD_DO_NOT_SAVE_CHANGES)]);
             } else if let Some(alerts) = self.prev_alerts {
                 let _ = put_prop(&self.app, "DisplayAlerts", VARIANT::from(alerts));

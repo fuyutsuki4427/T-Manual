@@ -1,7 +1,9 @@
-import { computed, nextTick, onBeforeUnmount, ref, watch, type Ref } from 'vue';
-import { formatError, preassemblyApi } from '../services/tauri';
+import { computed, nextTick, onScopeDispose, ref, watch, type Ref } from 'vue';
+import { chapterRows, chapterTree } from '../utils/chapters.ts';
+import { formatError, preassemblyApi } from '../services/tauri.ts';
 import type {
   NodeSummary,
+  PlatformDto,
   PreassemblyNoteDto,
   PreassemblyWorkspaceState,
   UpsertPreassemblyNoteInput,
@@ -11,11 +13,11 @@ import type PreassemblyNoteCards from '../components/preassembly/PreassemblyNote
 export function usePreassemblyEditor(
   id: string,
   nodes: Ref<NodeSummary[]>,
+  platforms: Ref<PlatformDto[]>,
   selected: Ref<number | null>,
   preset: Ref<number | null>,
   overrides: Record<string, string>,
-  notify: (text: string, kind: 'error' | 'success') => void,
-  activeLang?: Ref<string>
+  notify: (text: string, kind: 'error' | 'success') => void
 ) {
   const state = ref<PreassemblyWorkspaceState | null>(null);
   const cards = ref<InstanceType<typeof PreassemblyNoteCards> | null>(null);
@@ -27,26 +29,14 @@ export function usePreassemblyEditor(
   ) ?? []);
   const wordIds = computed(() => {
     const excluded = new Set(state.value?.nodeTasks.filter(t => !t.included).map(t => t.nodeId));
-    const children = new Map<number | null, NodeSummary[]>();
-    for (const node of nodes.value) {
-      const list = children.get(node.parentId) ?? [];
-      list.push(node);
-      children.set(node.parentId, list);
-    }
-    const ids: number[] = [];
-    function visit(parent: number | null) {
-      for (const node of children.get(parent) ?? []) {
-        if (node.hasFragment && !excluded.has(node.id)) ids.push(node.id);
-        visit(node.id);
-      }
-    }
-    visit(null);
-    return ids;
+    return chapterRows(chapterTree(nodes.value, platforms.value))
+      .filter(({ node }) => node.hasFragment && !excluded.has(node.id))
+      .map(({ node }) => node.id);
   });
 
   async function load() {
     if (!id) return;
-    const workspace = await preassemblyApi.getWorkspaceState(id, activeLang?.value ?? null);
+    const workspace = await preassemblyApi.getWorkspaceState(id, { includeNodes: false });
     preset.value = workspace.summary.activePresetId;
     await nextTick();
     Object.assign(overrides, workspace.overrides);
@@ -81,40 +71,44 @@ export function usePreassemblyEditor(
 
   function refreshTasks() {
     if (state.value) enqueue(async () => {
-      state.value = await preassemblyApi.getWorkspaceState(id, activeLang?.value ?? null);
+      state.value = await preassemblyApi.getWorkspaceState(id, { includeNodes: false, touchOpened: false });
     });
   }
-
-  watch(preset, activePresetId => {
-    if (!state.value) return;
-    enqueue(async () => {
-      state.value!.summary = await preassemblyApi.updateMeta(id, { activePresetId, updateActivePreset: true });
-    });
-  });
 
   let overrideTimer: ReturnType<typeof setTimeout> | undefined;
-  function saveOverrides() {
+  function saveParameters() {
     clearTimeout(overrideTimer);
     overrideTimer = undefined;
+    const activePresetId = preset.value;
     const values = { ...overrides };
     enqueue(async () => {
-      state.value!.summary = await preassemblyApi.setOverrides(id, values);
+      const summary = await preassemblyApi.updateMeta(id, {
+        activePresetId, updateActivePreset: true, overrides: values,
+      });
+      state.value!.summary = summary;
+      state.value!.overrides = values;
     });
   }
-  watch(overrides, () => {
+
+  watch([preset, () => ({ ...overrides })], ([next], [previous]) => {
     if (!state.value) return;
     clearTimeout(overrideTimer);
-    overrideTimer = setTimeout(saveOverrides, 300);
+    if (next !== previous) saveParameters();
+    else overrideTimer = setTimeout(saveParameters, 300);
   });
-  onBeforeUnmount(() => clearTimeout(overrideTimer));
+  onScopeDispose(() => clearTimeout(overrideTimer));
 
   async function flush() {
-    await nextTick();
-    cards.value?.flushPendingSaves();
-    if (overrideTimer) saveOverrides();
-    if (!running && pending.length) running = drain();
-    await running;
-    return !pending.length;
+    // An input can schedule another debounce while the previous write is running.
+    while (true) {
+      await nextTick();
+      cards.value?.flushPendingSaves();
+      if (overrideTimer) saveParameters();
+      if (!running && !pending.length) return true;
+      if (!running) running = drain();
+      await running;
+      if (error.value) return false;
+    }
   }
 
   function saveNote(input: UpsertPreassemblyNoteInput) {
@@ -146,7 +140,13 @@ export function usePreassemblyEditor(
   function insertChapter({ noteId, title }: { noteId: string; title: string }) {
     enqueue(async () => {
       const result = await preassemblyApi.createNodeFromGapNote(id, noteId, title);
-      nodes.value = result.nodes;
+      // The mutation result uses the default language. Preserve the active
+      // language's summary for every existing node when inserting a blank one.
+      const summaries = new Map(nodes.value.map(node => [node.id, node]));
+      nodes.value = result.nodes.map(node => {
+        const existing = summaries.get(node.id);
+        return existing ? { ...existing, sortOrder: node.sortOrder, updatedAt: node.updatedAt } : node;
+      });
       state.value!.notes = result.notes;
       state.value!.nodeTasks = result.nodeTasks;
       state.value!.summary = result.summary;

@@ -166,7 +166,6 @@ mod windows_img {
     use crate::db::parallel_images::PARALLEL_IMAGE_LIMIT;
     use crate::error::{AppError, Result};
     use crate::rtf::{self, pictures};
-    use std::ffi::c_void;
     use std::path::PathBuf;
     use std::ptr;
     use std::time::Duration;
@@ -578,7 +577,7 @@ mod windows_img {
         if handle.is_null() {
             return Err(win_error("CLIPBOARD_ERROR", "GetClipboardData(CF_HDROP)"));
         }
-        let hdrop = HDROP(handle as *mut c_void);
+        let hdrop = HDROP(handle);
         let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
         let mut paths = Vec::new();
         for i in 0..count {
@@ -601,7 +600,7 @@ mod windows_img {
         if handle.is_null() {
             return Err(win_error("CLIPBOARD_ERROR", "GetClipboardData(CF_ENHMETAFILE)"));
         }
-        let hemf = HENHMETAFILE(handle as *mut c_void);
+        let hemf = HENHMETAFILE(handle);
         let size = unsafe { GetEnhMetaFileBits(hemf, None) } as usize;
         if size == 0 {
             return Err(AppError::new("CLIPBOARD_ERROR", "剪贴板 EMF 元文件为空"));

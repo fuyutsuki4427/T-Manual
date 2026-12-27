@@ -162,6 +162,43 @@ fn global(id: i64, source: &str) -> VariableBindingDto {
     }
 }
 
+#[test]
+fn structural_controls_hidden_text_and_images_cannot_be_parameter_spans() {
+    for control in ["par", "line", "sect", "page"] {
+        let raw = format!(r"{{\rtf1 A\{control} 100}}");
+        let parsed = parse(raw.as_bytes());
+        assert!(replacer::make_locator(&parsed, "h", BindingScope::All, 0, 0..5).is_err());
+        assert!(replacer::global_matches(&parsed, BindingScope::All, "A\n100").is_empty());
+    }
+    let raw = br"{\rtf1 A{\pict\bin3 abc}100 {\v A100} A{\b 100}}";
+    let parsed = parse(raw);
+    let result = replacer::render(raw, &parsed, "h", &[global(1, "A100")], &values(&[(1, "B")]), true);
+    let (bytes, outcome) = result.into_copy(false).unwrap();
+    assert_eq!(outcome.replaced_count, 1);
+    assert_eq!(bytes, br"{\rtf1 A{\pict\bin3 abc}100 {\v A100} {\uc1 B}{\b }}");
+}
+
+#[test]
+fn blank_values_do_not_erase_a_specification_even_if_unresolved_are_allowed() {
+    let raw = br"{\rtf1 PTO 540 rpm}";
+    for value in ["", " \r\n ", "\t", "\0"] {
+        let render = || replacer::render(raw, &parse(raw), "h", &[global(1, "540")], &values(&[(1, value)]), true);
+        assert_eq!(render().into_copy(false).unwrap_err().code, "UNRESOLVED_BINDINGS");
+        assert_eq!(render().into_copy(true).unwrap().0, raw);
+    }
+}
+
+#[test]
+fn discontiguous_surrogate_and_dbcs_spans_leave_intervening_bytes_in_place() {
+    let raw = b"{\\rtf1\\ansicpg936 \\'bb\r\n\\'fa\\u-10179?{\\b\\u-8704?}A100}";
+    let parsed = parse(raw);
+    assert_eq!(parsed.plain_text(), "机😀A100");
+    let result = replacer::render(raw, &parsed, "h", &[global(1, "机😀")], &values(&[(1, "Z")]), true);
+    let bytes = result.into_copy(false).unwrap().0;
+    assert_eq!(bytes, b"{\\rtf1\\ansicpg936 {\\uc1 Z}\r\n{\\b}A100}");
+    assert_eq!(parse(&bytes).plain_text(), "ZA100");
+}
+
 fn values(entries: &[(i64, &str)]) -> VariableValues {
     entries.iter().map(|(key, value)| (key.to_string(), (*value).into())).collect()
 }
@@ -259,6 +296,8 @@ fn replacements_do_not_cascade_and_conflicts_always_block_copy() {
     assert_eq!(parse(&result.into_copy(false).unwrap().0).plain_text(), "A200 / A300");
 
     let bindings = [global(1, "A100"), global(3, "100 / A")];
+    let incomplete = replacer::render(raw, &parsed, "hash", &bindings, &values(&[(1, "Z"), (3, "")]), true);
+    assert_eq!(incomplete.into_copy(true).unwrap_err().code, "BINDING_CONFLICT");
     let result = replacer::render(raw, &parsed, "hash", &bindings, &replacement_values, true);
     assert_eq!(result.preview.conflicts.len(), 1);
     assert_eq!(result.into_copy(true).unwrap_err().code, "BINDING_CONFLICT");

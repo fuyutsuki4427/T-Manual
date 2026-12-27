@@ -29,12 +29,14 @@ import type {
   NodeSummary,
   PreassemblyNodeTaskDto,
   PreassemblyNoteDto,
-  TreeNode,
+  PlatformDto,
 } from '../../types/api';
+import { chapterRows, chapterTree, type ChapterRow as FlatRow } from '../../utils/chapters';
 import { parseTagInput, tagBadgeStyle } from '../../utils/tags';
 
 const props = defineProps<{
   nodes: NodeSummary[];
+  platforms: PlatformDto[];
   selectedNodeId: number | null;
   notes: PreassemblyNoteDto[];
   nodeTasks: PreassemblyNodeTaskDto[];
@@ -147,46 +149,21 @@ const orphanedChapterNotes = computed(() =>
 );
 
 // Build hierarchical preorder list with depth
-interface FlatRow {
-  node: NodeSummary;
-  depth: number;
-  siblingIndex: number;
-  siblingCount: number;
-  hasChildren: boolean;
-}
+const flatRows = computed(() => chapterRows(chapterTree(props.nodes, props.platforms)));
+const platformLabels = computed(() => new Map(props.platforms.map(p => [p.id, p.code || p.name])));
 
-const flatRows = computed<FlatRow[]>(() => {
-  const map = new Map<number, TreeNode>();
-  const sorted = [...props.nodes].sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
-  for (const n of sorted) map.set(n.id, { ...n, children: [] });
-  const roots: TreeNode[] = [];
-  for (const n of sorted) {
-    const item = map.get(n.id)!;
-    if (n.parentId !== null && map.has(n.parentId)) {
-      map.get(n.parentId)!.children.push(item);
-    } else {
-      roots.push(item);
-    }
-  }
-
-  const out: FlatRow[] = [];
-  function walk(list: TreeNode[], depth: number) {
-    list.forEach((node, idx) => {
-      out.push({
-        node,
-        depth,
-        siblingIndex: idx,
-        siblingCount: list.length,
-        hasChildren: node.children.length > 0,
-      });
-      walk(node.children, depth + 1);
-    });
-  }
-  walk(roots, 0);
-  return out;
+const hasUnsubmittedEdits = computed(() => {
+  const node = editingNode.value;
+  const reply = props.notes.find(n => n.id === replyingGapId.value);
+  return Boolean(
+    (showNewChapterForm.value && (newChapterTitle.value.trim() || newChapterTags.value.trim())) ||
+    (node && (editTitle.value !== node.title || editConditionNote.value !== node.conditionNote ||
+      editTags.value !== node.tags.join('，'))) ||
+    (composingGapSlot.value && composingGapBody.value.trim()) ||
+    (reply && replyGapDraft[reply.id] !== reply.reply) ||
+    (convertingGapId.value && convertingGapTitle.value.trim())
+  );
 });
-
-const validNodeIdSet = computed(() => new Set(props.nodes.map((n) => n.id)));
 
 // Resolve each gap note to a slot index in `flatRows` (0..flatRows.length, where i means right before flatRows[i], and flatRows.length means after last)
 const gapNotesBySlotIndex = computed(() => {
@@ -392,7 +369,7 @@ function openTagEditorForNode(nodeId: number) {
 
 defineExpose({
   openTagEditorForNode,
-  validNodeIdSet,
+  hasUnsubmittedEdits,
 });
 </script>
 
@@ -793,7 +770,7 @@ defineExpose({
                   !isNodeIncluded(row.node.id) ? 'line-through' : '',
                 ]"
               >
-                {{ row.node.title }}
+                <template v-if="platforms.length > 1 && row.depth === 0">[{{ platformLabels.get(row.node.platformId) }}] </template>{{ row.node.title }}
               </span>
 
               <span

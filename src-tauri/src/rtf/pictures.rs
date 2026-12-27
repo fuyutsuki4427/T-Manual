@@ -257,7 +257,7 @@ pub(crate) fn encode_bgra_png(width: u32, height: u32, bgra: &[u8], preserve_alp
     if width == 0 || height == 0 || bgra.len() < expected {
         return None;
     }
-    let has_alpha = preserve_alpha && bgra[..expected].chunks_exact(4).any(|p| p[3] != 255);
+    let has_alpha = preserve_alpha && bgra[..expected].as_chunks::<4>().0.iter().any(|p| p[3] != 255);
     let bpp = if has_alpha { 4 } else { 3 };
     let mut zip = ZlibEncoder::new(Vec::new(), Compression::default());
     let mut scanline = Vec::with_capacity(1 + width as usize * bpp);
@@ -265,11 +265,11 @@ pub(crate) fn encode_bgra_png(width: u32, height: u32, bgra: &[u8], preserve_alp
         scanline.clear();
         scanline.push(0);
         if has_alpha {
-            for pixel in row.chunks_exact(4) {
+            for pixel in row.as_chunks::<4>().0 {
                 scanline.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
             }
         } else {
-            for pixel in row.chunks_exact(4) {
+            for pixel in row.as_chunks::<4>().0 {
                 scanline.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
             }
         }
@@ -299,9 +299,7 @@ pub(crate) fn encode_bgra_png(width: u32, height: u32, bgra: &[u8], preserve_alp
 
 #[cfg(windows)]
 mod emf {
-    use super::PNG_SIGNATURE;
-    use flate2::{write::ZlibEncoder, Compression, Crc};
-    use std::{io::Write, mem::size_of, ptr, slice};
+    use std::{mem::size_of, ptr, slice};
     use windows::Win32::Foundation::{RECT, RECTL};
     use windows::Win32::Graphics::Gdi::*;
 
@@ -415,49 +413,15 @@ mod emf {
                 return None;
             }
             let pixels = slice::from_raw_parts(bits, byte_len);
-            let png = encode_png(width as u32, height as u32, pixels)?;
+            let png = super::encode_bgra_png(width as u32, height as u32, pixels, false)?;
             Some((width as u32, height as u32, png))
         }
-    }
-
-    fn encode_png(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8>> {
-        let mut zip = ZlibEncoder::new(Vec::new(), Compression::default());
-        let mut scanline = Vec::with_capacity(1 + width as usize * 3);
-        for row in bgra.chunks_exact(width as usize * 4) {
-            scanline.clear();
-            scanline.push(0);
-            for pixel in row.chunks_exact(4) {
-                scanline.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
-            }
-            zip.write_all(&scanline).ok()?;
-        }
-        let compressed = zip.finish().ok()?;
-        let mut png = PNG_SIGNATURE.to_vec();
-        let mut header = [0; 13];
-        header[..4].copy_from_slice(&width.to_be_bytes());
-        header[4..8].copy_from_slice(&height.to_be_bytes());
-        header[8] = 8;
-        header[9] = 2;
-        write_chunk(&mut png, b"IHDR", &header);
-        write_chunk(&mut png, b"IDAT", &compressed);
-        write_chunk(&mut png, b"IEND", &[]);
-        Some(png)
-    }
-
-    fn write_chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        let start = png.len();
-        png.extend_from_slice(kind);
-        png.extend_from_slice(data);
-        let mut crc = Crc::new();
-        crc.update(&png[start..]);
-        png.extend_from_slice(&crc.sum().to_be_bytes());
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::rtf::extract_pictures;
+        use crate::rtf::{extract_pictures, pictures::PNG_SIGNATURE};
         use flate2::read::ZlibDecoder;
         use std::io::Read;
         use windows::core::PCWSTR;

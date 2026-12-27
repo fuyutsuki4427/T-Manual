@@ -72,7 +72,8 @@ function flushPendingSave(key: string) {
   existing.run();
 }
 
-function flushPendingSaves() {
+function flushPendingSaves(nodeId = props.selectedNode?.id) {
+  if (addingChapterNote.value && nodeId != null) submitNewChapterNote(nodeId);
   const entries = Array.from(pendingSaves.entries());
   pendingSaves.clear();
   for (const [, entry] of entries) {
@@ -107,8 +108,8 @@ watch(
 
 watch(
   () => props.selectedNode?.id,
-  () => {
-    flushPendingSaves();
+  (_, previousId) => {
+    if (previousId != null) flushPendingSaves(previousId);
     addingChapterNote.value = false;
     newChapterNoteBody.value = '';
     editingChapterBodyId.value = null;
@@ -127,7 +128,11 @@ function queueGlobalSave() {
   const current = props.globalNote;
   const body = globalBodyDraft.value;
   const reply = globalReplyDraft.value;
-  if (!current && !body.trim()) return;
+  if (!current && !body.trim()) {
+    clearTimeout(pendingSaves.get('global')?.timer);
+    pendingSaves.delete('global');
+    return;
+  }
   scheduleDebouncedSave('global', () => {
     emit('save-note', {
       id: current?.id ?? null,
@@ -186,13 +191,13 @@ function toggleChapterNoteStatus(note: PreassemblyNoteDto) {
   });
 }
 
-function submitNewChapterNote() {
-  if (!props.selectedNode) return;
+function submitNewChapterNote(nodeId = props.selectedNode?.id) {
+  if (nodeId == null) return;
   const body = newChapterNoteBody.value.trim();
   if (!body) return;
   emit('save-note', {
     kind: 'chapter',
-    nodeId: props.selectedNode.id,
+    nodeId,
     body,
     reply: '',
     status: 'pending',
@@ -341,7 +346,7 @@ defineExpose({ flushPendingSaves });
         <button
           type="button"
           class="inline-flex shrink-0 items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-sky-700 hover:bg-sky-50"
-          @click="addingChapterNote = !addingChapterNote; chapterCollapsed = false"
+          @click="addingChapterNote = !addingChapterNote; newChapterNoteBody = ''; chapterCollapsed = false"
         >
           <MessageSquarePlus class="h-3 w-3" />
           {{ addingChapterNote ? '取消' : '加备注' }}
@@ -432,7 +437,7 @@ defineExpose({ flushPendingSaves });
             type="button"
             class="shrink-0 rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
             :disabled="!newChapterNoteBody.trim()"
-            @click="submitNewChapterNote"
+            @click="submitNewChapterNote()"
           >
             保存
           </button>

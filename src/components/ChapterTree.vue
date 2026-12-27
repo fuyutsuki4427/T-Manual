@@ -31,6 +31,7 @@ import type {
 import { getPlatformTheme } from '../utils/platforms';
 import { normalizeLayoutColumns } from '../utils/wordLayout';
 import { normalizeTags, tagBadgeStyle } from '../utils/tags';
+import { chapterTree } from '../utils/chapters';
 import TreeNodeItem from './TreeNodeItem.vue';
 import ChapterNodeModal, { type ChapterNodeModalInitial } from './tree/ChapterNodeModal.vue';
 import ChapterQuickTagModal from './tree/ChapterQuickTagModal.vue';
@@ -255,24 +256,7 @@ const childrenCountById = computed(() => {
   return counts;
 });
 
-// Build nested tree from flat nodes
-const treeRoots = computed<TreeNode[]>(() => {
-  const map = new Map<number, TreeNode>();
-  const sorted = [...props.nodes].sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
-  for (const n of sorted) {
-    map.set(n.id, { ...n, children: [] });
-  }
-  const roots: TreeNode[] = [];
-  for (const n of sorted) {
-    const item = map.get(n.id)!;
-    if (n.parentId !== null && map.has(n.parentId)) {
-      map.get(n.parentId)!.children.push(item);
-    } else {
-      roots.push(item);
-    }
-  }
-  return roots;
-});
+const treeRoots = computed(() => chapterTree(props.nodes, props.platforms));
 
 function matchesFilter(node: TreeNode, q: string, effectiveTags: ReadonlySet<string>): boolean {
   const passesMode =

@@ -1,13 +1,13 @@
 use super::{new_id, sha256};
 use crate::db::{collect, json_column, now, preassembly, storage, Database};
-use crate::db::languages::{register_fragment_languages, DEFAULT_LANG};
+use crate::db::languages::{normalize_lang, register_fragment_languages, DEFAULT_LANG};
 use crate::error::{AppError, Result};
 use crate::models::*;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
@@ -407,11 +407,11 @@ fn snapshot(
             id: row.get(0)?, name: row.get(1)?, description: row.get(2)?, created_at: row.get(3)?,
             updated_at: row.get(4)?, values: BTreeMap::new(),
         }))?;
+    let mut values = crate::db::all_preset_values(conn)?;
     for preset in &mut document.presets {
-        preset.values = collect(conn,
-            "SELECT CAST(variable_id AS TEXT), value FROM preset_values WHERE preset_id = ?1",
-            [preset.id], |row| Ok((row.get(0)?, row.get(1)?)),
-        )?.into_iter().collect();
+        if let Some(entries) = values.remove(&preset.id) {
+            preset.values.extend(entries);
+        }
     }
     document.bindings = collect(conn,
         "SELECT id, fragment_id, variable_id, mode, source_text, scope, locator_json, created_at
@@ -493,7 +493,7 @@ pub(crate) fn snapshot_master(db: &Database, input: ExportPreassemblyFromMasterI
 
 pub(crate) fn snapshot_workspace(db: &Database) -> Result<(Package, PreassemblyWorkspaceSummary)> {
     let tx = db.connection()?.unchecked_transaction()?;
-    let state = db.preassembly_state(false)?;
+    let state = db.preassembly_details(false)?;
     let summary = state.summary;
     let revision = summary.revision.checked_add(1).ok_or_else(|| AppError::invalid("Package revision overflow"))?;
     let package = snapshot(db, Document {
@@ -517,34 +517,34 @@ impl Package {
 
     fn validate_references(&self) -> Result<()> {
         let doc = &self.document;
-        parent_first(&doc.nodes)?;
-        for node in &doc.nodes {
+        let mut platforms = HashSet::new();
+        let mut names = HashSet::new();
+        for platform in &doc.platforms {
+            let name = platform.name.trim();
+            if name.is_empty() || !platforms.insert(platform.id) || !names.insert(name)
+                || !crate::db::platforms::ALLOWED_PLATFORM_COLORS.contains(&platform.color.as_str())
+            {
+                return Err(invalid("Invalid platform metadata"));
+            }
+        }
+        let mut by_node = HashMap::new();
+        for node in parent_first(&doc.nodes)? {
             validate_layout_columns(node.layout_columns).map_err(|error| invalid(error.message))?;
-            if let Some(pid) = node.platform_id {
-                if !doc.platforms.iter().any(|p| p.id == pid) {
-                    return Err(invalid("Invalid node platform reference"));
+            if node.platform_id.is_some_and(|id| !platforms.contains(&id)) {
+                return Err(invalid("Invalid node platform reference"));
+            }
+            if let Some(parent) = node.parent_id {
+                if by_node.get(&parent) != Some(&node.platform_id) {
+                    return Err(invalid("Parent and child platforms differ"));
                 }
             }
+            by_node.insert(node.id, node.platform_id);
         }
-        if !doc.platforms.is_empty() {
-            let mut seen_ids = HashSet::new();
-            let mut seen_names = HashSet::new();
-            for p in &doc.platforms {
-                let name = p.name.trim();
-                if name.is_empty()
-                    || !seen_ids.insert(p.id)
-                    || !seen_names.insert(name.to_owned())
-                    || !crate::db::platforms::ALLOWED_PLATFORM_COLORS.contains(&p.color.as_str())
-                {
-                    return Err(invalid("Invalid platform metadata"));
-                }
-            }
-        }
-        for node in &doc.nodes { if let (Some(pid), Some(parent)) = (node.platform_id, node.parent_id) { if let Some(parent_node)=doc.nodes.iter().find(|n|n.id==parent) { if parent_node.platform_id.is_some_and(|p|p!=pid) { return Err(invalid("Parent and child platforms differ")); } } } }
         let preview_hashes: HashSet<_> = doc.preview_assets.iter().map(|asset| &asset.content_hash).collect();
         let mut language_codes = HashSet::new();
         for language in &doc.languages {
-            if language.code.trim().is_empty() || language.name.trim().is_empty()
+            if language.code != normalize_lang(Some(&language.code)) || language.name.trim().is_empty()
+                || (language.is_default && language.code != DEFAULT_LANG)
                 || !language_codes.insert(&language.code)
             {
                 return Err(invalid("Invalid or duplicate language definition"));
@@ -553,7 +553,7 @@ impl Package {
         let mut referenced = HashSet::new();
         let mut fragment_keys = HashSet::new();
         for fragment in &doc.fragments {
-            if fragment.lang.trim().is_empty() || !fragment_keys.insert((fragment.node_id, &fragment.lang)) {
+            if fragment.lang != normalize_lang(Some(&fragment.lang)) || !fragment_keys.insert((fragment.node_id, &fragment.lang)) {
                 return Err(invalid("Invalid or duplicate fragment language for chapter"));
             }
             let path = blob_path(&fragment.content_hash);
@@ -569,7 +569,7 @@ impl Package {
         }
         for asset in &doc.preview_assets {
             let bytes = self.asset(&asset.asset_path, &asset.sha256)?;
-            if !is_hex(&asset.content_hash, 64)
+            if asset.content_hash != asset.sha256
                 || bytes.len() > crate::html_preview::IMAGE_LIMIT
                 || !matches!(asset.mime_type.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp")
             {
@@ -579,7 +579,7 @@ impl Package {
         }
         for image in &doc.parallel_images {
             let bytes = self.asset(&image.asset_path, &image.sha256)?;
-            if !is_hex(&image.content_hash, 64)
+            if image.content_hash != image.sha256
                 || bytes.is_empty() || bytes.len() as i64 != image.bytes_len
                 || bytes.len() > crate::db::parallel_images::PARALLEL_IMAGE_LIMIT
                 || !matches!(image.mime_type.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp")
@@ -952,23 +952,6 @@ pub(crate) fn read(path: &Path) -> Result<(Manifest, Package)> {
     Ok((manifest, package))
 }
 
-pub(crate) fn atomic_write<T>(path: &Path, write: impl FnOnce(File, &Path) -> Result<T>) -> Result<T> {
-    let name = path.file_name().ok_or_else(|| AppError::invalid("Missing output file name"))?;
-    let mut temp_name = name.to_os_string();
-    temp_name.push(format!(".tmp.{}", new_id()));
-    let temp = path.with_file_name(temp_name);
-    let file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
-    let outcome = write(file, &temp).and_then(|value| {
-        // std::fs::rename replaces the target in the same directory on both Unix and Windows.
-        fs::rename(&temp, path)?;
-        Ok(value)
-    });
-    if outcome.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    outcome
-}
-
 pub(crate) fn output_path(path: &str) -> Result<PathBuf> {
     if path.trim().is_empty() {
         return Err(AppError::invalid("Missing package output path"));
@@ -1007,7 +990,8 @@ pub(crate) fn write(package: Package, path: &Path) -> Result<PreassemblyExportRe
     {
         return Err(invalid("Package exceeds the ZIP size or entry limit"));
     }
-    let bytes_len = atomic_write(path, |file, temp| {
+    let bytes_len = crate::files::publish(path, |temp| {
+        let file = File::create_new(temp)?;
         let mut writer = ZipWriter::new(file);
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         writer.start_file(MANIFEST, options)?;
@@ -1017,7 +1001,6 @@ pub(crate) fn write(package: Package, path: &Path) -> Result<PreassemblyExportRe
             writer.write_all(&data)?;
         }
         let file = writer.finish()?;
-        file.sync_all()?;
         let len = file.metadata()?.len();
         drop(file);
         let mut file = BufReader::new(File::open(temp)?);

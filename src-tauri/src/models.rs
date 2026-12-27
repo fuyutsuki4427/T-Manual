@@ -62,6 +62,8 @@ pub struct CaptureDraftItemDto {
     pub attach_to_item_id: Option<String>,
     pub attach_to_node_id: Option<i64>,
     #[serde(default)]
+    pub attach_target_key: Option<String>,
+    #[serde(default)]
     pub bind_to_node_id: Option<i64>,
     #[serde(default)]
     pub bind_target_key: Option<String>,
@@ -119,6 +121,8 @@ pub struct UpdateCaptureItemInput {
     pub attach_to_item_id: Option<String>,
     pub attach_to_node_id: Option<i64>,
     #[serde(default)]
+    pub attach_target_key: Option<String>,
+    #[serde(default)]
     pub update_bind_target: Option<bool>,
     #[serde(default)]
     pub bind_to_node_id: Option<i64>,
@@ -158,7 +162,15 @@ pub struct BatchUpdateCaptureItemsInput {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CaptureCommitReview {
+    pub target_key: String,
+    pub overwrite_node_ids: std::collections::HashSet<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CommitCaptureSessionInput {
+    pub review: Option<CaptureCommitReview>,
     #[serde(default)]
     pub lang: Option<String>,
     #[serde(default)]
@@ -401,6 +413,7 @@ pub struct PreassemblyNodeTaskMutationResult {
 #[serde(rename_all = "camelCase")]
 pub struct UpdatePreassemblyMetaInput {
     pub title: Option<String>,
+    pub overrides: Option<VariableValues>,
     pub active_preset_id: Option<i64>,
     #[serde(default)]
     pub update_active_preset: bool,
@@ -409,6 +422,7 @@ pub struct UpdatePreassemblyMetaInput {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppInfo {
+    pub master_key: String,
     pub version: String,
     pub data_dir: String,
     pub db_path: String,
@@ -1075,7 +1089,9 @@ pub struct UpsertVariableInput {
 #[serde(rename_all = "camelCase")]
 pub struct CreateBindingInput {
     pub fragment_id: i64,
-    pub variable_id: i64,
+    pub expected_content_hash: Option<String>,
+    pub variable_id: Option<i64>,
+    pub new_variable: Option<UpsertVariableInput>,
     pub mode: BindingMode,
     pub source_text: String,
     pub scope: BindingScope,
@@ -1097,6 +1113,8 @@ pub struct CreateBindingResult {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateBindingInput {
+    pub expected_content_hash: Option<String>,
+    pub variable_update: Option<UpsertVariableInput>,
     pub binding_id: i64,
     pub variable_id: Option<i64>,
     pub mode: Option<BindingMode>,
@@ -1144,6 +1162,7 @@ pub struct PresetDto {
 #[serde(rename_all = "camelCase")]
 pub struct BackupResult {
     pub path: String,
+    pub previous_db_path: Option<String>,
     pub bytes_len: u64,
     pub db_bytes_len: u64,
 }

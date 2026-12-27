@@ -42,11 +42,15 @@ import type {
   WorkspaceTarget,
 } from '../types/api';
 import { tagBadgeStyle } from '../utils/tags';
+import { chapterRows, chapterTree } from '../utils/chapters';
+import { matchChapters, workspaceTargetKey, type OrderedNodeOption } from '../utils/capture';
 import CaptureItemInspector from './CaptureItemInspector.vue';
 
 const props = defineProps<{
   open: boolean;
   target: WorkspaceTarget;
+  masterKey: string;
+  confirmAction: (options: { title: string; message: string; confirmText: string }) => Promise<boolean>;
   state: ContinuousCaptureStateDto | null;
   existingNodes: NodeSummary[];
   selectedNodeId?: number | null;
@@ -96,13 +100,11 @@ const existingNodeMap = computed(() => {
   return map;
 });
 
-const currentTargetKey = computed(() =>
-  props.target.kind === 'master' ? 'master' : `preassembly:${props.target.id}`
-);
+const currentTargetKey = computed(() => workspaceTargetKey(props.target, props.masterKey));
 
 function getScopedBindNodeId(item: CaptureDraftItemDto): number | null {
   if (item.bindToNodeId == null) return null;
-  if (item.bindTargetKey && item.bindTargetKey !== currentTargetKey.value) {
+  if (item.bindTargetKey !== currentTargetKey.value) {
     return null;
   }
   return item.bindToNodeId;
@@ -110,7 +112,7 @@ function getScopedBindNodeId(item: CaptureDraftItemDto): number | null {
 
 function isStaleRowBind(item: CaptureDraftItemDto): boolean {
   const id = getScopedBindNodeId(item);
-  return id !== null && !existingNodeMap.value.has(id);
+  return item.bindToNodeId != null && (id === null || !existingNodeMap.value.has(id));
 }
 
 function pickDefaultTargetNodeId(lang: string): number | null {
@@ -122,35 +124,6 @@ function pickDefaultTargetNodeId(lang: string): number | null {
   );
   return missing?.node.id ?? orderedNodes.value[0]?.node.id ?? null;
 }
-
-watch(
-  () => props.open,
-  (isOpen) => {
-    if (isOpen) {
-      modeAutoHint.value = null;
-      const initialLang = props.activeLang ?? defaultLangCode.value;
-      commitLang.value = initialLang;
-      targetPlatformId.value =
-        props.activePlatformId ??
-        (props.selectedNodeId != null ? existingNodeMap.value.get(props.selectedNodeId)?.platformId : null) ??
-        defaultPlatformId.value;
-      if (props.existingNodes.length > 0) {
-        if (targetNodeId.value === null || !existingNodeMap.value.has(targetNodeId.value)) {
-          targetNodeId.value = pickDefaultTargetNodeId(initialLang);
-        }
-        const hasAnyBound = items.value.some((i) => getScopedBindNodeId(i) != null);
-        if (initialLang !== defaultLangCode.value || hasAnyBound) {
-          commitMode.value = 'bind_existing';
-        } else {
-          commitMode.value = 'create_children';
-        }
-      } else {
-        commitMode.value = 'create_children';
-        targetNodeId.value = null;
-      }
-    }
-  }
-);
 
 watch(commitLang, (nextLang, prevLang) => {
   if (!props.open || nextLang === prevLang) return;
@@ -233,46 +206,49 @@ const commitSummary = computed(() => {
   return { chapters, attachImages, duplicates, total: effectiveCommitItems.value.length };
 });
 
-interface OrderedNodeOption {
-  id: number;
-  node: NodeSummary;
-  label: string;
-  compactLabel: string;
-  hasCommitLang: boolean;
-}
-
+const chapterOrder = computed(() => chapterRows(chapterTree(props.existingNodes, props.platforms)));
 const orderedNodes = computed<OrderedNodeOption[]>(() => {
-  const byParent = new Map<number | null, NodeSummary[]>();
-  for (const n of props.existingNodes) {
-    const arr = byParent.get(n.parentId) ?? [];
-    arr.push(n);
-    byParent.set(n.parentId, arr);
-  }
-  for (const arr of byParent.values()) {
-    arr.sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
-  }
-  const out: OrderedNodeOption[] = [];
-  const lang = commitLang.value;
+  const platforms = new Map(props.platforms?.map(p => [p.id, p.code || p.name]));
   const short = commitLangShort.value;
-  const walk = (pid: number | null, depth: number) => {
-    const children = byParent.get(pid) ?? [];
-    for (const c of children) {
-      const prefix = depth > 0 ? `${'　'.repeat(depth)}└ ` : '';
-      const hasCommitLang = (c.availableLangs ?? []).includes(lang);
-      const statusSuffix = hasCommitLang ? `（已有${short}·覆盖）` : `（缺${short}）`;
-      out.push({
-        id: c.id,
-        node: c,
-        label: `${prefix}${c.title}`,
-        compactLabel: `${prefix}${c.title} ${statusSuffix}`,
-        hasCommitLang,
-      });
-      walk(c.id, depth + 1);
-    }
-  };
-  walk(null, 0);
-  return out;
+  return chapterOrder.value.map(({ node, depth }) => {
+    const platform = platforms.size > 1 ? `[${platforms.get(node.platformId)}] ` : '';
+    const prefix = depth > 0 ? `${'　'.repeat(depth)}└ ` : '';
+    const label = `${platform}${prefix}${node.title}`;
+    const hasCommitLang = node.availableLangs.includes(commitLang.value);
+    const status = hasCommitLang ? `（已有${short}·覆盖）` : `（缺${short}）`;
+    return { id: node.id, node, label, compactLabel: label + status, hasCommitLang };
+  });
 });
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (isOpen) {
+      modeAutoHint.value = null;
+      const initialLang = props.activeLang ?? defaultLangCode.value;
+      commitLang.value = initialLang;
+      targetPlatformId.value =
+        props.activePlatformId ??
+        (props.selectedNodeId != null ? existingNodeMap.value.get(props.selectedNodeId)?.platformId : null) ??
+        defaultPlatformId.value;
+      if (props.existingNodes.length > 0) {
+        if (targetNodeId.value === null || !existingNodeMap.value.has(targetNodeId.value)) {
+          targetNodeId.value = pickDefaultTargetNodeId(initialLang);
+        }
+        const hasAnyBound = items.value.some((i) => getScopedBindNodeId(i) != null);
+        if (initialLang !== defaultLangCode.value || hasAnyBound) {
+          commitMode.value = 'bind_existing';
+        } else {
+          commitMode.value = 'create_children';
+        }
+      } else {
+        commitMode.value = 'create_children';
+        targetNodeId.value = null;
+      }
+    }
+  },
+  { immediate: true }
+);
 
 const parentNodeOptions = computed(() => orderedNodes.value);
 
@@ -308,7 +284,7 @@ const bindValidation = computed(() => {
   const conflictIds = new Set<string>();
   const seenRtfByNode = new Map<number, string[]>();
   let boundChapters = 0;
-  let overwriteCount = 0;
+  const overwriteNodeIds: number[] = [];
   let newLangCount = 0;
 
   for (const item of effectiveChapterItems.value) {
@@ -328,7 +304,7 @@ const bindValidation = computed(() => {
       list.push(item.id);
       seenRtfByNode.set(nodeId, list);
       if ((node?.availableLangs ?? []).includes(commitLang.value)) {
-        overwriteCount++;
+        overwriteNodeIds.push(nodeId);
       } else {
         newLangCount++;
       }
@@ -343,7 +319,7 @@ const bindValidation = computed(() => {
 
   let blockingReason: string | null = null;
   if (staleIds.size > 0) {
-    blockingReason = `有 ${staleIds.size} 条绑定的原章节已被删除，请重新选择或点「清除绑定」`;
+    blockingReason = `有 ${staleIds.size} 条绑定失效或属于其他工作区，请重新选择或清除绑定`;
   } else if (conflictIds.size > 0) {
     blockingReason = '存在多条采集项指向同一目标章节，请调整后再入库';
   } else if (missingIds.size > 0) {
@@ -354,7 +330,8 @@ const bindValidation = computed(() => {
 
   return {
     boundChapters,
-    overwriteCount,
+    overwriteCount: overwriteNodeIds.length,
+    overwriteNodeIds,
     newLangCount,
     missingIds,
     staleIds,
@@ -373,52 +350,8 @@ const hasAnyBoundInScope = computed(() => {
     selectedIds.value.size > 0
       ? items.value.filter((i) => selectedIds.value.has(i.id))
       : items.value;
-  return pool.some((i) => getScopedBindNodeId(i) != null);
+  return pool.some((i) => i.bindToNodeId != null);
 });
-
-function extractLeadingSectionKey(title: string): string | null {
-  const trimmed = title.trim();
-  if (!trimmed) return null;
-  // Multi-level numeric: 1.2.3, 8.1, 12.4.1
-  const dotted = trimmed.match(/^(\d+(?:\.\d+)+)(?=[\s、.)）\-—]|$)/);
-  if (dotted) return dotted[1];
-  // Appendix numeric: A.1, 附录A, Appendix A
-  const appendix = trimmed.match(/^(?:附录|appendix)\s*([a-z](?:\.\d+)*)/i);
-  if (appendix) return `app:${appendix[1].toLowerCase()}`;
-  const alphaDotted = trimmed.match(/^([a-z]\.\d+(?:\.\d+)*)(?=[\s、.)）\-—]|$)/i);
-  if (alphaDotted) return `app:${alphaDotted[1].toLowerCase()}`;
-  // Chapter / Section Arabic: 第1章, Chapter 1, Section 2, 1. / 1、
-  const chapterNum = trimmed.match(/^(?:第\s*(\d+)\s*[章节篇部分]|(?:chapter|section|part)\s*(\d+)|(\d+)[.、)）])(?=\s|$|\D)/i);
-  if (chapterNum) {
-    const num = chapterNum[1] ?? chapterNum[2] ?? chapterNum[3];
-    if (num) return num;
-  }
-  // Chinese numeral headings: 一、 / 二、 / 第十一章
-  const cnMatch = trimmed.match(/^(?:第\s*)?([一二三四五六七八九十百]+)(?:[、.．]|[章节篇部分])/);
-  if (cnMatch) {
-    const val = parseSimpleChineseNumeral(cnMatch[1]);
-    if (val !== null) return String(val);
-  }
-  return null;
-}
-
-function parseSimpleChineseNumeral(text: string): number | null {
-  const digits: Record<string, number> = {
-    一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9,
-  };
-  if (text === '十') return 10;
-  if (text.length === 1 && digits[text]) return digits[text];
-  if (text.startsWith('十') && text.length === 2 && digits[text[1]]) {
-    return 10 + digits[text[1]];
-  }
-  const tenIdx = text.indexOf('十');
-  if (tenIdx === 1 && digits[text[0]]) {
-    const tens = digits[text[0]] * 10;
-    if (text.length === 2) return tens;
-    if (text.length === 3 && digits[text[2]]) return tens + digits[text[2]];
-  }
-  return null;
-}
 
 function targetChapterBatchItems(): CaptureDraftItemDto[] {
   const pool =
@@ -432,47 +365,11 @@ async function handleSmartMatchByNumbering() {
   const chapterItems = targetChapterBatchItems();
   if (chapterItems.length === 0 || orderedNodes.value.length === 0) return;
 
-  const byKey = new Map<string, NodeSummary[]>();
-  const byTitle = new Map<string, NodeSummary[]>();
-  for (const opt of orderedNodes.value) {
-    const key = extractLeadingSectionKey(opt.node.title);
-    if (key) {
-      const list = byKey.get(key) ?? [];
-      list.push(opt.node);
-      byKey.set(key, list);
-    }
-    const normTitle = opt.node.title.trim().toLowerCase();
-    if (normTitle) {
-      const list = byTitle.get(normTitle) ?? [];
-      list.push(opt.node);
-      byTitle.set(normTitle, list);
-    }
-  }
-
-  const usedNodes = new Set<number>();
-  const assignments: CaptureBindAssignmentInput[] = [];
-  let matched = 0;
-
-  for (const item of chapterItems) {
-    let candidate: NodeSummary | undefined;
-    const key = extractLeadingSectionKey(item.title);
-    if (key) {
-      candidate = (byKey.get(key) ?? []).find((n) => !usedNodes.has(n.id));
-    }
-    if (!candidate) {
-      const normTitle = item.title.trim().toLowerCase();
-      candidate = (byTitle.get(normTitle) ?? []).find((n) => !usedNodes.has(n.id));
-    }
-    if (candidate) {
-      usedNodes.add(candidate.id);
-      assignments.push({ itemId: item.id, nodeId: candidate.id });
-      matched++;
-    }
-  }
-
+  const assignments = matchChapters(chapterItems, props.existingNodes, currentTargetKey.value);
+  const matched = assignments.length;
   if (matched === 0) {
     emit('notify', {
-      text: '未检测到可按编号或同名自动匹配的章节，可直接点击「顺位绑定」或逐行选择目标章节',
+      text: '没有唯一匹配的未绑定章节，请核对平台和编号，或逐行选择目标章节',
       kind: 'info',
     });
     return;
@@ -572,7 +469,7 @@ function kindBadge(kind: CaptureContentKind): { label: string; cls: string } {
 }
 
 async function runMutation(fn: () => Promise<ContinuousCaptureStateDto>, successMsg?: string) {
-  if (busy.value) return;
+  if (busy.value || committing.value) return;
   busy.value = true;
   try {
     const next = await fn();
@@ -684,8 +581,12 @@ async function handleBatchAddTag() {
 }
 
 async function handleDeleteSelected() {
-  const ids = targetBatchIds();
-  if (ids.length === 0) return;
+  const ids = Array.from(selectedIds.value);
+  if (!ids.length || !(await props.confirmAction({
+    title: '删除所选暂存记录',
+    message: `将删除已勾选的 ${ids.length} 条采集记录及其暂存内容。此操作不可撤销。`,
+    confirmText: '确认删除',
+  }))) return;
   await runMutation(
     () => continuousCaptureApi.deleteItems(ids),
     `已删除 ${ids.length} 条暂存记录`
@@ -734,7 +635,7 @@ async function handleDropOn(targetId: string) {
 }
 
 async function handleCommit() {
-  if (committing.value || commitSummary.value.total === 0) return;
+  if (busy.value || committing.value || commitSummary.value.total === 0) return;
   if (commitMode.value === 'bind_existing' && !bindValidation.value.canCommit) {
     if (bindValidation.value.blockingReason) {
       emit('notify', { text: bindValidation.value.blockingReason, kind: 'error' });
@@ -743,11 +644,11 @@ async function handleCommit() {
   }
   committing.value = true;
   try {
-    const itemIds =
-      selectedIds.value.size > 0
-        ? items.value.filter((i) => selectedIds.value.has(i.id)).map((i) => i.id)
-        : null;
-    const result = await continuousCaptureApi.commitSession({
+    // Freeze the reviewed set. A clipboard event during confirmation must stay staged.
+    const itemIds = items.value.filter(isItemInCommitScope).map(i => i.id);
+    const overwriteNodeIds = commitMode.value === 'bind_existing' ? bindValidation.value.overwriteNodeIds : [];
+    const input = {
+      review: { targetKey: currentTargetKey.value, overwriteNodeIds },
       target: props.target,
       mode: commitMode.value,
       targetParentId: commitMode.value === 'create_children' ? targetParentId.value : null,
@@ -759,7 +660,17 @@ async function handleCommit() {
       itemIds,
       clearCommitted: true,
       lang: commitLang.value,
-    });
+    };
+    if (overwriteNodeIds.length) {
+      const titles = overwriteNodeIds.slice(0, 4).map(id => existingNodeMap.value.get(id)?.title).join('、');
+      const confirmed = await props.confirmAction({
+        title: `覆盖 ${overwriteNodeIds.length} 章${commitLangName.value}原稿`,
+        message: `${titles}${overwriteNodeIds.length > 4 ? '等' : ''}已有内容。替换后原稿无法撤销，单处绑定可能需要重新定位。`,
+        confirmText: '确认覆盖并入库',
+      });
+      if (!confirmed) return;
+    }
+    const result = await continuousCaptureApi.commitSession(input);
     selectedIds.value = new Set();
     modeAutoHint.value = null;
     emit('state-changed', result.state);
@@ -770,13 +681,14 @@ async function handleCommit() {
     committing.value = false;
   }
 }
+defineExpose({ busy: computed(() => busy.value || committing.value) });
 </script>
 
 <template>
   <div
     v-if="open"
     class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-[1px]"
-    @mousedown.self="emit('close')"
+    @mousedown.self="!committing && !busy && emit('close')"
   >
     <div
       class="flex h-[88vh] w-[94vw] max-w-[1360px] flex-col overflow-hidden rounded-xl bg-white shadow-2xl ring-1 ring-slate-200"
@@ -855,7 +767,7 @@ async function handleCommit() {
             type="button"
             class="rounded-md p-1.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
             title="关闭整理台（暂存内容保留）"
-            @click="emit('close')"
+            @click="!committing && !busy && emit('close')"
           >
             <X class="h-4 w-4" />
           </button>
@@ -1150,7 +1062,7 @@ async function handleCommit() {
                     <option value="">
                       {{
                         isStaleRowBind(item)
-                          ? '— 原章节已删，请重选 —'
+                          ? '— 绑定失效，请重选 —'
                           : isSingleChapterCommit &&
                               isItemInCommitScope(item) &&
                               targetNodeId !== null &&
@@ -1166,9 +1078,9 @@ async function handleCommit() {
                   <span
                     v-if="bindValidation.staleIds.has(item.id)"
                     class="shrink-0 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700"
-                    title="该条原绑定的章节已被删除，请重新选择或清除绑定"
+                    title="该绑定来自其他工作区或已删除章节，请重新选择或清除绑定"
                   >
-                    原章节已删
+                    绑定失效
                   </span>
                   <span
                     v-else-if="bindValidation.conflictIds.has(item.id)"
@@ -1296,6 +1208,7 @@ async function handleCommit() {
             :commit-lang-name="commitLangName"
             :commit-lang-short="commitLangShort"
             :current-target-key="currentTargetKey"
+            :ordered-nodes="orderedNodes"
             :fallback-target-node-id="targetNodeId"
             :is-single-chapter-commit="isSingleChapterCommit"
             @update-item="handleUpdateItem"
@@ -1430,7 +1343,7 @@ async function handleCommit() {
           <button
             type="button"
             class="rounded-md border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-            @click="emit('close')"
+            @click="!committing && !busy && emit('close')"
           >
             稍后整理
           </button>
@@ -1438,7 +1351,7 @@ async function handleCommit() {
             type="button"
             class="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-50"
             :disabled="
-              committing ||
+              busy || committing ||
               commitSummary.total === 0 ||
               (commitMode === 'bind_existing' && !bindValidation.canCommit)
             "

@@ -12,24 +12,40 @@ pub struct RtfAtom {
     pub byte_end: usize,
     pub group_depth: usize,
     pub style_sig: u64,
-    pub spans: Vec<Range<usize>>,
+    pub protected: bool,
+    pub barrier_before: bool,
+    // Contiguous characters (including adjacent DBCS escapes) use the two
+    // offsets above. Allocate only for spans separated by formatting or CR/LF.
+    split_spans: Vec<Range<usize>>,
 }
 
 impl RtfAtom {
     fn new(ch: char, span: Range<usize>, group_depth: usize, style_sig: u64) -> Self {
         Self {
             ch, byte_start: span.start, byte_end: span.end, group_depth, style_sig,
-            spans: vec![span],
+            protected: false,
+            barrier_before: false,
+            split_spans: Vec::new(),
         }
     }
 
     fn add_span(&mut self, span: Range<usize>) {
-        self.byte_end = span.end;
-        if let Some(last) = self.spans.last_mut().filter(|last| last.end == span.start) {
-            last.end = span.end;
+        if self.byte_end == span.start {
+            if let Some(last) = self.split_spans.last_mut() {
+                last.end = span.end;
+            }
         } else {
-            self.spans.push(span);
+            if self.split_spans.is_empty() {
+                self.split_spans.push(self.byte_start..self.byte_end);
+            }
+            self.split_spans.push(span.clone());
         }
+        self.byte_end = span.end;
+    }
+
+    pub fn spans(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        let contiguous = self.split_spans.is_empty().then_some(self.byte_start..self.byte_end);
+        contiguous.into_iter().chain(self.split_spans.iter().cloned())
     }
 }
 
@@ -452,6 +468,7 @@ struct Parser<'a> {
     parsed_unit: Option<(u16, RtfAtom)>,
     high_surrogate: Option<(u16, RtfAtom)>,
     fallback: usize,
+    barrier_pending: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -460,6 +477,7 @@ impl<'a> Parser<'a> {
             raw, group: Group::default(), parents: Vec::new(), active: None, counts: [0; 3],
             ansi: Vec::new(), parsed_unit: None, high_surrogate: None, fallback: 0,
             table_layout: TableLayout::default(),
+            barrier_pending: false,
             parsed: ParsedRtf {
                 meta: RtfMeta {
                     ansi_code_page: 936, has_tables: false, has_floating_tables: false,
@@ -512,8 +530,11 @@ impl<'a> Parser<'a> {
         index
     }
 
-    fn emit(&mut self, atom: RtfAtom) {
+    fn emit(&mut self, mut atom: RtfAtom) {
         if let Some(key) = self.group.kind() {
+            atom.barrier_before = std::mem::take(&mut self.barrier_pending);
+            atom.protected = matches!(atom.ch, '\r' | '\n' | char::REPLACEMENT_CHARACTER)
+                || self.group.styles.contains_key(b"v".as_slice());
             let index = self.segment_index(key, atom.byte_start);
             let segment = &mut self.parsed.segments[index];
             if segment.atoms.is_empty() {
@@ -542,7 +563,7 @@ impl<'a> Parser<'a> {
             if let Some((high, mut first)) = self.high_surrogate.take() {
                 let scalar = 0x10000 + ((u32::from(high) - 0xd800) << 10) + u32::from(unit) - 0xdc00;
                 first.ch = char::from_u32(scalar).expect("valid surrogate pair");
-                for span in atom.spans {
+                for span in atom.spans() {
                     first.add_span(span);
                 }
                 self.emit(first);
@@ -636,6 +657,9 @@ impl<'a> Parser<'a> {
             b"shpgrp" => self.parsed.meta.has_group_shapes = true,
             _ => {}
         }
+        if matches!(word, b"pict" | b"object" | b"bin" | b"fldinst") {
+            self.barrier_pending = true;
+        }
         let starred = std::mem::take(&mut self.group.starred);
         if self.group.excluded {
             return;
@@ -653,7 +677,6 @@ impl<'a> Parser<'a> {
                     self.boundary();
                 }
                 self.group.shape_metadata = true;
-                return;
             }
             b"shptxt" => {
                 self.boundary();
@@ -661,7 +684,6 @@ impl<'a> Parser<'a> {
                 self.group.shape_metadata = false;
                 self.parsed.meta.has_shape_text = true;
                 self.segment_index((SegmentKind::ShapeText, span.start), span.end);
-                return;
             }
             b"ansicpg" => match number.and_then(|n| u32::try_from(n).ok()) {
                 Some(0) => {}
@@ -684,7 +706,7 @@ impl<'a> Parser<'a> {
                 Some(n) => self.group.uc = n,
                 None => self.malformed("Invalid Unicode fallback length"),
             },
-            _ if self.group.shape_metadata => return,
+            _ if self.group.shape_metadata => {},
             b"u" => match number.and_then(|n| {
                 i16::try_from(n).map(|v| v as u16).or_else(|_| u16::try_from(n)).ok()
             }) {

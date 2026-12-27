@@ -2,6 +2,8 @@ mod backup;
 mod fragments;
 pub(crate) mod languages;
 mod library;
+pub(crate) use library::all_preset_values;
+mod migrations;
 pub(crate) mod platforms;
 pub(crate) mod nodes;
 pub(crate) mod parallel_images;
@@ -9,7 +11,7 @@ pub(crate) mod preassembly;
 pub(crate) mod storage;
 
 use crate::error::{AppError, Result};
-use crate::models::{AppInfo, CompactResult};
+use crate::models::{AppInfo, CompactResult, WorkspaceTarget};
 use rusqlite::{Connection, OptionalExtension, Params, Row};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -116,10 +118,11 @@ impl Database {
     pub fn portable() -> Result<Self> {
         let exe = std::env::current_exe()?;
         let directory = exe.parent().ok_or_else(|| AppError::new("DATABASE_ERROR", "Executable directory is unavailable"))?;
-        let portable = Self::open(&directory.join("data").join("tmanual.db"));
-        match portable {
+        let path = directory.join("data").join("tmanual.db");
+        match Self::open(&path) {
             Ok(db) => Ok(db),
-            Err(error) if matches!(error.code.as_str(), "IO_ERROR" | "DATABASE_NOT_WRITABLE") => {
+            Err(error) if matches!(error.code.as_str(), "IO_ERROR" | "DATABASE_NOT_WRITABLE")
+                && matches!(path.try_exists(), Ok(false)) => {
                 let Some(local) = std::env::var_os("LOCALAPPDATA") else { return Err(error) };
                 Self::open(&PathBuf::from(local).join("T-Manual").join("data").join("tmanual.db"))
             }
@@ -131,7 +134,7 @@ impl Database {
         let parent = parent_dir(path);
         fs::create_dir_all(parent)?;
         // An existing writable main file still needs a writable directory for the rollback journal.
-        let probe = backup::Scratch::new(parent)?;
+        let probe = crate::files::Scratch::new(parent)?;
         drop(probe);
         let conn = open_connection(path).map_err(|error| {
             match error.sqlite_error_code() {
@@ -143,19 +146,8 @@ impl Database {
         if conn.pragma_query_value(None, "page_count", |row| row.get::<_, u64>(0))? == 0 {
             conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
         }
-        conn.execute_batch(&SCHEMA.concat()).map_err(|error| {
-            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly) {
-                AppError::new("DATABASE_NOT_WRITABLE", error.to_string())
-            } else {
-                error.into()
-            }
-        })?;
-        run_migrations(&conn)?;
+        migrations::run(&conn)?;
         Ok(Self { conn: Some(conn), capture_staging_attached: Default::default(), path: path.to_owned() })
-    }
-
-    pub(super) fn run_migrations_on(conn: &Connection) -> Result<()> {
-        run_migrations(conn)
     }
 
     pub(crate) fn connection(&self) -> Result<&Connection> {
@@ -178,8 +170,28 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn target_key(&self, target: &WorkspaceTarget) -> Result<String> {
+        match target {
+            WorkspaceTarget::Master => self.master_key(),
+            WorkspaceTarget::Preassembly { .. } => Ok(target.cache_key()),
+        }
+    }
+
+    // Contexts protect local draft references when unrelated backups reuse numeric IDs.
+    pub(crate) fn master_key(&self) -> Result<String> {
+        let token: Option<String> = self.connection()?
+            .query_row("SELECT restore_token FROM library_state WHERE id = 1", [], |row| row.get(0))?;
+        match token {
+            None => Ok("master".to_owned()),
+            Some(id) if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                Ok(format!("master_{id}")),
+            Some(_) => Err(AppError::new("DATABASE_ERROR", "主库恢复标识损坏")),
+        }
+    }
+
     pub fn app_info(&self, version: &str, data_dir: &Path, db_path: &Path) -> Result<AppInfo> {
         let conn = self.connection()?;
+        let master_key = self.master_key()?;
         let page_size: u64 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
         let free_pages: u64 = conn.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
         let db_bytes_len = match fs::metadata(&self.path) {
@@ -193,7 +205,7 @@ impl Database {
             "SELECT (SELECT count(*) FROM nodes), (SELECT count(*) FROM fragments),
                     (SELECT count(*) FROM variable_defs), (SELECT count(*) FROM presets)",
             [], |row| Ok(AppInfo {
-                version: version.into(), data_dir: data_dir.to_string_lossy().into_owned(),
+                master_key, version: version.into(), data_dir: data_dir.to_string_lossy().into_owned(),
                 db_path: db_path.to_string_lossy().into_owned(), total_nodes: row.get(0)?,
                 total_fragments: row.get(1)?, total_variables: row.get(2)?, total_presets: row.get(3)?,
                 db_bytes_len, reclaimable_bytes_len: free_pages * page_size,
@@ -204,8 +216,8 @@ impl Database {
     pub fn compact_database(&self) -> Result<CompactResult> {
         let conn = self.connection()?;
         let before_bytes_len = fs::metadata(&self.path)?.len();
-        let migrated_fragments = storage::migrate_storage(conn)?;
         let tx = conn.unchecked_transaction()?;
+        let migrated_fragments = storage::migrate_storage(&tx)?;
         storage::collect_unused_blobs(&tx)?;
         collect_unused_assets(&tx)?;
         tx.commit()?;
@@ -224,17 +236,6 @@ pub(crate) fn open_connection(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     configure(&conn)?;
     Ok(conn)
-}
-
-fn run_migrations(conn: &Connection) -> Result<()> {
-    nodes::migrate_nodes(conn)?;
-    platforms::migrate_platforms(conn)?;
-    parallel_images::migrate_parallel_images(conn)?;
-    languages::migrate_languages(conn)?;
-    storage::migrate_storage(conn)?;
-    fragments::refresh_non_editable_metadata(conn)?;
-    fragments::migrate_global_bindings(conn)?;
-    Ok(())
 }
 
 fn configure(conn: &Connection) -> rusqlite::Result<()> {

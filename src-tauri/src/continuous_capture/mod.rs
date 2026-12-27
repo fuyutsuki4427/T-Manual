@@ -358,7 +358,12 @@ impl ContinuousCaptureManager {
     pub fn update(&self, app: &AppHandle, state: &AppState, mut input: UpdateCaptureItemInput) -> Result<ContinuousCaptureStateDto> {
         let mut session = self.lock()?;
         if input.bind_target_key.is_none() && input.bind_to_node_id.is_some() {
-            input.bind_target_key = Some(session.view.target.cache_key());
+            let target = &session.view.target;
+            input.bind_target_key = Some(state.with_db_read(target, |db| db.target_key(target))?);
+        }
+        if input.attach_target_key.is_none() && input.attach_to_node_id.is_some() {
+            let target = &session.view.target;
+            input.attach_target_key = Some(state.with_db_read(target, |db| db.target_key(target))?);
         }
         session.store(&self.path)?.update(input)?;
         self.publish(app, state, &mut session)
@@ -369,7 +374,8 @@ impl ContinuousCaptureManager {
         let has_bind = input.bind_to_node_id.is_some()
             || input.bind_assignments.as_ref().is_some_and(|a| a.iter().any(|x| x.node_id.is_some()));
         if input.bind_target_key.is_none() && has_bind {
-            input.bind_target_key = Some(session.view.target.cache_key());
+            let target = &session.view.target;
+            input.bind_target_key = Some(state.with_db_read(target, |db| db.target_key(target))?);
         }
         session.store(&self.path)?.batch_update(input)?;
         self.publish(app, state, &mut session)

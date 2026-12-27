@@ -6,11 +6,16 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
-pub struct TestDir(backup::Scratch, PathBuf);
+#[path = "recovery_tests.rs"]
+mod recovery;
+#[path = "scale_tests.rs"]
+mod scale;
+
+pub struct TestDir(crate::files::Scratch, PathBuf);
 
 impl TestDir {
     pub fn new() -> Self {
-        let scratch = backup::Scratch::new(&std::env::temp_dir()).unwrap();
+        let scratch = crate::files::Scratch::new(&std::env::temp_dir()).unwrap();
         let path = scratch.file("fixture");
         fs::create_dir(&path).unwrap();
         Self(scratch, path)
@@ -497,7 +502,8 @@ fn recapture_flags_exact_binding_until_explicit_rebind_and_preset_precedence() {
     let capture = |raw: &[u8]| db.save_fragment(node.id, raw, None, vec![], vec![]).unwrap();
     let first = capture(br"{\rtf1 A100}");
     let binding = db.create_binding(CreateBindingInput {
-        fragment_id: first.fragment.id, variable_id: variable.id, mode: BindingMode::ExactOccurrence,
+        expected_content_hash: None, new_variable: None,
+        fragment_id: first.fragment.id, variable_id: Some(variable.id), mode: BindingMode::ExactOccurrence,
         source_text: "A100".into(), scope: BindingScope::BodyOnly, segment_id: Some(0),
         char_start: Some(0), char_end: Some(4),
     }).unwrap().binding;
@@ -510,7 +516,7 @@ fn recapture_flags_exact_binding_until_explicit_rebind_and_preset_precedence() {
     assert!(db.locate_variable_matches(node.id, None, Some(binding.id)).unwrap()[0].stale);
     assert_eq!(db.render_fragment(node.id, None, None, true).unwrap().into_copy(false).unwrap_err().code,
         "UNRESOLVED_BINDINGS");
-    let rebound = db.rebind_stale_binding(binding.id, 0, 0, 4).unwrap();
+    let rebound = db.rebind_stale_binding(binding.id, 0, 0, 4, None).unwrap();
     assert!(!rebound.stale);
     assert_eq!(rebound.locator.unwrap().parser_version, PARSER_VERSION);
     let preset = db.create_preset("model A".into(), None, None).unwrap();
@@ -539,7 +545,8 @@ fn assembly_global_binding(
     db: &Database, fragment_id: i64, variable_id: i64, source: &str, scope: BindingScope,
 ) {
     db.create_binding(CreateBindingInput {
-        fragment_id, variable_id, mode: BindingMode::GlobalText, source_text: source.into(),
+        expected_content_hash: None, new_variable: None,
+        fragment_id, variable_id: Some(variable_id), mode: BindingMode::GlobalText, source_text: source.into(),
         scope, segment_id: None, char_start: None, char_end: None,
     }).unwrap();
 }
@@ -603,7 +610,8 @@ fn manual_assembly_preview_aggregates_ordered_chapters_and_reports_binding_issue
 
     for _ in 0..2 {
         db.create_binding(CreateBindingInput {
-            fragment_id: parallel_fragment.id, variable_id: stale_only.id, mode: BindingMode::ExactOccurrence,
+            expected_content_hash: None, new_variable: None,
+            fragment_id: parallel_fragment.id, variable_id: Some(stale_only.id), mode: BindingMode::ExactOccurrence,
             source_text: "EXACT".into(), scope: BindingScope::BodyOnly, segment_id: Some(0),
             char_start: Some(0), char_end: Some(5),
         }).unwrap();
@@ -648,7 +656,8 @@ fn manual_assembly_render_checks_binding_errors_and_prepares_ordered_rtf_chunks(
     assembly_global_binding(&db, shape_fragment.id, variable.id, "F", BindingScope::ShapeOnly);
     assembly_global_binding(&db, body_fragment.id, variable.id, "A100", BindingScope::BodyOnly);
     db.create_binding(CreateBindingInput {
-        fragment_id: body_fragment.id, variable_id: variable.id, mode: BindingMode::ExactOccurrence,
+        expected_content_hash: None, new_variable: None,
+        fragment_id: body_fragment.id, variable_id: Some(variable.id), mode: BindingMode::ExactOccurrence,
         source_text: "unchanged".into(), scope: BindingScope::BodyOnly, segment_id: Some(0),
         char_start: Some(5), char_end: Some(14),
     }).unwrap();
@@ -868,13 +877,15 @@ fn save_test_fragment(db: &Database, node_id: i64, raw: &[u8]) -> FragmentDetail
 
 fn global_input(fragment_id: i64, variable_id: i64, source: &str) -> CreateBindingInput {
     CreateBindingInput {
-        fragment_id, variable_id, mode: BindingMode::GlobalText, source_text: source.into(),
+        expected_content_hash: None, new_variable: None,
+        fragment_id, variable_id: Some(variable_id), mode: BindingMode::GlobalText, source_text: source.into(),
         scope: BindingScope::BodyOnly, segment_id: None, char_start: None, char_end: None,
     }
 }
 
 fn binding_update(binding_id: i64) -> UpdateBindingInput {
     UpdateBindingInput {
+        expected_content_hash: None, variable_update: None,
         binding_id, variable_id: None, mode: None, source_text: None, scope: None,
         fragment_id: None, segment_id: None, char_start: None, char_end: None,
     }
@@ -1539,8 +1550,9 @@ fn update_variable_description_surfaces_in_bindings_and_assembly() {
         })
         .unwrap();
     db.create_binding(CreateBindingInput {
+        expected_content_hash: None, new_variable: None,
         fragment_id: frag.id,
-        variable_id: var.id,
+        variable_id: Some(var.id),
         mode: BindingMode::GlobalText,
         source_text: "43.35".into(),
         scope: BindingScope::All,
@@ -1623,13 +1635,15 @@ fn multilingual_fragments_isolate_bindings_and_share_chapter_images() {
     let variable = variable(&db);
     for (id, text) in [(zh.id, "MODEL"), (en.id, "OTHER")] {
         db.create_binding(CreateBindingInput {
-            fragment_id: id, variable_id: variable.id, mode: BindingMode::ExactOccurrence,
+            expected_content_hash: None, new_variable: None,
+            fragment_id: id, variable_id: Some(variable.id), mode: BindingMode::ExactOccurrence,
             source_text: text.into(), scope: BindingScope::BodyOnly, segment_id: Some(0),
             char_start: Some(0), char_end: Some(5),
         }).unwrap();
     }
     let rule = db.create_binding(CreateBindingInput {
-        fragment_id: zh.id, variable_id: variable.id, mode: BindingMode::GlobalText,
+        expected_content_hash: None, new_variable: None,
+        fragment_id: zh.id, variable_id: Some(variable.id), mode: BindingMode::GlobalText,
         source_text: "MODEL".into(), scope: BindingScope::BodyOnly, segment_id: None,
         char_start: None, char_end: None,
     }).unwrap().binding.id;
@@ -1675,9 +1689,9 @@ fn multilingual_fragments_isolate_bindings_and_share_chapter_images() {
     let overwritten = copy("zh", "en").unwrap();
     assert_eq!(overwritten.id, en.id);
     assert!(overwritten.bindings.iter().any(|b| b.fragment_id == Some(en.id) && b.stale));
-    assert_eq!(db.set_fragment_global_decoupled_for_lang(node.id, Some("en"), true, |_, raw| {
+    assert!(db.set_fragment_global_decoupled_for_lang(node.id, Some("en"), true, |_, raw| {
         std::sync::Arc::new(crate::rtf::extract_pictures(raw))
-    }).unwrap().global_decoupled, true);
+    }).unwrap().global_decoupled);
     db.delete_fragment_for_lang(node.id, Some("en")).unwrap();
     assert!(db.get_fragment_for_lang(node.id, Some("en")).unwrap().is_none());
     assert!(!db.get_fragment(node.id).unwrap().unwrap().global_decoupled);
@@ -1780,6 +1794,7 @@ fn assembly_language_selection_reports_missing_and_used_fallbacks_in_requested_o
     assert_eq!(preview.chapters.iter().map(|c| c.layout_columns).collect::<Vec<_>>(), [1, 2]);
     for (enabled, expected) in [(false, vec!["English content"]), (true, vec!["Default content", "English content"])] {
         let rendered = db.render_manual_assembly_for_lang(&ids, Some("en"), enabled, None, None, false).unwrap();
+        assert_eq!(rendered.ensure_complete().unwrap_err().code, "ASSEMBLY_CHANGED");
         assert_eq!(rendered.lang, "en");
         assert_eq!(rendered.missing_lang_node_ids, [fallback.id, missing.id]);
         assert_eq!(rendered.fallback_node_ids, if enabled { vec![fallback.id] } else { vec![] });

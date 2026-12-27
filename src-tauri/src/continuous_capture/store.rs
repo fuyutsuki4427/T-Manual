@@ -56,6 +56,7 @@ impl NewDraft {
                 target_mode,
                 attach_to_item_id: None,
                 attach_to_node_id: None,
+                attach_target_key: None,
                 bind_to_node_id: None,
                 bind_target_key: None,
                 tags: Vec::new(),
@@ -129,6 +130,10 @@ fn missing_item(id: &str) -> AppError {
 
 fn read_item(row: &Row<'_>) -> rusqlite::Result<Metadata> {
     let mut item: CaptureDraftItemDto = json_column(row, 0)?;
+    // Earlier WebViews and the Rust watcher persisted different key spellings.
+    if let Some(id) = item.bind_target_key.as_deref().and_then(|s| s.strip_prefix("preassembly:")) {
+        item.bind_target_key = Some(format!("pre_{id}"));
+    }
     item.sort_order = row.get(1)?;
     Ok(Metadata { item, manual_depth: row.get(2)? })
 }
@@ -253,12 +258,14 @@ impl CaptureStore {
         if input.update_attach_target.unwrap_or(false) {
             item.attach_to_item_id = input.attach_to_item_id;
             item.attach_to_node_id = input.attach_to_node_id;
+            item.attach_target_key = input.attach_to_node_id.and(input.attach_target_key);
         } else {
             if let Some(id) = input.attach_to_item_id {
                 item.attach_to_item_id = Some(id);
             }
             if let Some(id) = input.attach_to_node_id {
                 item.attach_to_node_id = Some(id);
+                item.attach_target_key = input.attach_target_key;
             }
         }
         if input.update_bind_target.unwrap_or(false) {
@@ -380,8 +387,9 @@ impl CaptureStore {
         Ok(())
     }
 
-    pub fn content(&self, id: &str) -> Result<DraftContent> {
-        self.0.query_row(
+    pub fn content(&self, item: &CaptureDraftItemDto) -> Result<DraftContent> {
+        let id = item.id.as_str();
+        let content = self.0.query_row(
             "SELECT raw_rtf, raw_html, image_bytes, plain_text, warnings_json FROM capture_draft_items WHERE id = ?1",
             [id],
             |row| Ok(DraftContent {
@@ -391,12 +399,20 @@ impl CaptureStore {
                 plain_text: row.get(3)?,
                 warnings: json_column(row, 4)?,
             }),
-        ).optional()?.ok_or_else(|| missing_item(id))
+        ).optional()?.ok_or_else(|| missing_item(id))?;
+        let bytes = match item.content_kind {
+            CaptureContentKind::PureImage => content.image_bytes.as_deref(),
+            _ => content.raw_rtf.as_deref(),
+        }.ok_or_else(|| AppError::new("DATABASE_ERROR", "采集内容缺失"))?;
+        if hex::encode(Sha256::digest(bytes)) != item.content_hash {
+            return Err(AppError::new("DATABASE_ERROR", "采集内容校验失败，请重新采集该条素材。"));
+        }
+        Ok(content)
     }
 
     pub fn preview(&self, id: &str) -> Result<CaptureItemPreviewDto> {
         let item = self.item(id)?.item;
-        let mut content = self.content(id)?;
+        let mut content = self.content(&item)?;
         let preview_html = content.raw_html.as_deref().and_then(|html| {
             let preview = html_preview::capture(html);
             if preview.is_none() {

@@ -33,27 +33,11 @@ fn has_lang_column(conn: &Connection) -> rusqlite::Result<bool> {
     conn.prepare("SELECT 1 FROM pragma_table_info('fragments') WHERE name = 'lang'")?.exists([])
 }
 
-pub(super) fn migrate_languages(conn: &Connection) -> Result<()> {
-    if !has_lang_column(conn)? {
-        conn.pragma_update(None, "foreign_keys", false)?;
-        let migrated = (|| -> Result<()> {
-            let tx = mutation(conn)?;
-            if !has_lang_column(&tx)? {
-                rebuild_fragments(&tx)?;
-            }
-            fragments::check_foreign_keys(&tx)?;
-            tx.commit()?;
-            Ok(())
-        })();
-        let restored = conn.pragma_update(None, "foreign_keys", true);
-        migrated?;
-        restored?;
-        fragments::check_foreign_keys(conn)?;
+pub(super) fn migrate_languages(tx: &Connection) -> Result<()> {
+    if !has_lang_column(tx)? {
+        rebuild_fragments(tx)?;
     }
-
-    let tx = mutation(conn)?;
-    fragments::ensure_decoupled_column(&tx)?;
-    tx.execute_batch(LANGUAGES_SCHEMA)?;
+    fragments::ensure_decoupled_column(tx)?;
     let empty = !tx.prepare("SELECT 1 FROM languages")?.exists([])?;
     let timestamp = now();
     for (index, (code, name, short_label)) in PRESETS.into_iter().enumerate() {
@@ -67,9 +51,7 @@ pub(super) fn migrate_languages(conn: &Connection) -> Result<()> {
         }
     }
     tx.execute("UPDATE languages SET is_default = 1 WHERE code = ?1 AND is_default = 0", [DEFAULT_LANG])?;
-    register_fragment_languages(&tx)?;
-    tx.commit()?;
-    Ok(())
+    register_fragment_languages(tx)
 }
 
 fn rebuild_fragments(conn: &Connection) -> Result<()> {

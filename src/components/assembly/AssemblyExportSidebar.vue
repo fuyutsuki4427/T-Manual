@@ -35,6 +35,7 @@ const props = defineProps<{
   wordPageLayoutSummary: string;
   wordPageLayoutError: string | null;
   exportingManual: boolean;
+  exportIssue: string;
 }>();
 
 const emit = defineEmits<{
@@ -238,7 +239,7 @@ function isOverridden(variableId: number): boolean {
       >
         <div class="flex items-center gap-1.5 font-semibold">
           <AlertTriangle class="h-4 w-4 shrink-0 text-amber-600" />
-          {{ unresolvedChapters.length }} 个章节存在失效/未匹配绑定
+          {{ unresolvedChapters.length }} 个章节有空参数或未匹配绑定
         </div>
         <div
           v-for="ch in unresolvedChapters"
@@ -261,7 +262,7 @@ function isOverridden(variableId: number): boolean {
             class="rounded border-amber-400 text-amber-600"
             @change="emit('update:allowUnresolvedExport', ($event.target as HTMLInputElement).checked)"
           />
-          忽略上述失效项，继续组装导出
+          保留上述未解决项的原文，继续组装导出
         </label>
       </div>
 
@@ -375,11 +376,13 @@ function isOverridden(variableId: number): boolean {
       <span class="shrink-0 whitespace-nowrap font-mono text-emerald-700">WPS/Word 融合</span>
     </div>
 
+    <p v-if="exportIssue" role="status" class="text-xs text-amber-800">{{ exportIssue }}</p>
     <button
       type="button"
       class="inline-flex w-full items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-emerald-600 px-3 py-2.5 text-[13px] font-medium text-white shadow-sm hover:bg-emerald-700 disabled:opacity-40"
       :disabled="
         orderedCheckedCount === 0 ||
+        Boolean(exportIssue) ||
         conflictChapters.length > 0 ||
         (unresolvedChapters.length > 0 && !allowUnresolvedExport) ||
         Boolean(wordPageLayoutError) ||

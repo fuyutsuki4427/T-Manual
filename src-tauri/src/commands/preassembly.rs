@@ -1,18 +1,8 @@
-use super::AppState;
-use crate::error::{AppError, Result};
+use super::{run_blocking, AppState};
+use crate::error::Result;
 use crate::models::*;
 use std::path::Path;
-use tauri::{AppHandle, Manager, State};
-
-// ZIP compression and database installation can take several seconds for image-heavy manuals.
-async fn run_package_task<T: Send + 'static>(
-    app: AppHandle,
-    task: impl FnOnce(&AppState) -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tauri::async_runtime::spawn_blocking(move || task(&app.state::<AppState>()))
-        .await
-        .map_err(|err| AppError::new("PACKAGE_ERROR", format!("预组包后台任务中止：{err}")))?
-}
+use tauri::{AppHandle, State};
 
 #[tauri::command]
 pub fn save_pm_preassembly_draft(
@@ -41,7 +31,7 @@ pub async fn export_preassembly_from_master(
     app: AppHandle,
     input: ExportPreassemblyFromMasterInput,
 ) -> Result<PreassemblyExportResult> {
-    run_package_task(app, move |state| state.export_preassembly_from_master(input)).await
+    run_blocking(app, move |state| state.export_preassembly_from_master(input)).await
 }
 
 #[tauri::command]
@@ -49,7 +39,7 @@ pub async fn inspect_preassembly_package(
     app: AppHandle,
     file_path: String,
 ) -> Result<PreassemblyPackageInspection> {
-    run_package_task(app, move |state| state.inspect_preassembly_package(Path::new(&file_path))).await
+    run_blocking(app, move |state| state.inspect_preassembly_package(Path::new(&file_path))).await
 }
 
 #[tauri::command]
@@ -58,7 +48,7 @@ pub async fn import_preassembly_package(
     file_path: String,
     force_new_copy: Option<bool>,
 ) -> Result<PreassemblyWorkspaceSummary> {
-    run_package_task(app, move |state| {
+    run_blocking(app, move |state| {
         state.import_preassembly_package(Path::new(&file_path), force_new_copy.unwrap_or(false))
     }).await
 }
@@ -76,8 +66,16 @@ pub fn get_preassembly_workspace_state(
     workspace_id: String,
     touch_opened: Option<bool>,
     lang: Option<String>,
+    include_nodes: Option<bool>,
 ) -> Result<PreassemblyWorkspaceState> {
-    state.with_workspace(&workspace_id, |db| db.preassembly_state_for_lang(touch_opened.unwrap_or(true), lang.as_deref()))
+    let touch = touch_opened.unwrap_or(true);
+    state.with_workspace(&workspace_id, |db| {
+        if include_nodes.unwrap_or(true) {
+            db.preassembly_state_for_lang(touch, lang.as_deref())
+        } else {
+            db.preassembly_details(touch)
+        }
+    })
 }
 
 #[tauri::command]
@@ -143,7 +141,7 @@ pub async fn export_preassembly_workspace(
     workspace_id: String,
     target_path: Option<String>,
 ) -> Result<PreassemblyExportResult> {
-    run_package_task(app, move |state| {
+    run_blocking(app, move |state| {
         state.export_preassembly_workspace(&workspace_id, target_path)
     }).await
 }

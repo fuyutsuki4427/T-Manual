@@ -24,6 +24,7 @@ import type {
   NodeSummary,
   UpdateCaptureItemInput,
 } from '../types/api';
+import type { OrderedNodeOption } from '../utils/capture';
 import { tagBadgeStyle } from '../utils/tags';
 
 const props = defineProps<{
@@ -35,7 +36,8 @@ const props = defineProps<{
   commitLang?: string;
   commitLangName?: string;
   commitLangShort?: string;
-  currentTargetKey?: string;
+  currentTargetKey: string;
+  orderedNodes: OrderedNodeOption[];
   fallbackTargetNodeId?: number | null;
   isSingleChapterCommit?: boolean;
 }>();
@@ -86,6 +88,7 @@ const attachTargetSelectValue = computed(() => {
   const item = props.item;
   if (!item) return 'auto';
   if (item.attachToItemId) return `item:${item.attachToItemId}`;
+  if (item.attachToNodeId !== null && item.attachTargetKey !== props.currentTargetKey) return 'stale';
   if (item.attachToNodeId !== null) return `node:${item.attachToNodeId}`;
   return 'auto';
 });
@@ -93,37 +96,10 @@ const attachTargetSelectValue = computed(() => {
 const isBindExistingMode = computed(() => props.commitMode === 'bind_existing');
 const activeLangCode = computed(() => props.commitLang ?? 'zh');
 const activeLangLabel = computed(() => props.commitLangName ?? activeLangCode.value);
-const activeLangShortLabel = computed(() => props.commitLangShort ?? activeLangCode.value);
-
-const orderedNodeOptions = computed(() => {
-  const byParent = new Map<number | null, NodeSummary[]>();
-  for (const n of props.existingNodes) {
-    const arr = byParent.get(n.parentId) ?? [];
-    arr.push(n);
-    byParent.set(n.parentId, arr);
-  }
-  for (const arr of byParent.values()) {
-    arr.sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
-  }
-  const out: Array<{ node: NodeSummary; label: string; hasLang: boolean }> = [];
-  const walk = (pid: number | null, depth: number) => {
-    const children = byParent.get(pid) ?? [];
-    for (const c of children) {
-      const prefix = depth > 0 ? `${'　'.repeat(depth)}└ ` : '';
-      const hasLang = (c.availableLangs ?? []).includes(activeLangCode.value);
-      const statusSuffix = hasLang ? `（已有${activeLangShortLabel.value}·覆盖）` : `（缺${activeLangShortLabel.value}）`;
-      out.push({ node: c, label: `${prefix}${c.title} ${statusSuffix}`, hasLang });
-      walk(c.id, depth + 1);
-    }
-  };
-  walk(null, 0);
-  return out;
-});
-
 const scopedItemBindNodeId = computed<number | null>(() => {
   const item = props.item;
   if (!item || item.bindToNodeId == null) return null;
-  if (props.currentTargetKey && item.bindTargetKey && item.bindTargetKey !== props.currentTargetKey) {
+  if (item.bindTargetKey !== props.currentTargetKey) {
     return null;
   }
   return item.bindToNodeId;
@@ -131,12 +107,12 @@ const scopedItemBindNodeId = computed<number | null>(() => {
 
 const isStaleBindTarget = computed(() => {
   const id = scopedItemBindNodeId.value;
-  return id !== null && !props.existingNodes.some((n) => n.id === id);
+  return props.item?.bindToNodeId != null && (id === null || !props.existingNodes.some(n => n.id === id));
 });
 
 const effectiveBoundNodeId = computed<number | null>(() => {
   const item = props.item;
-  if (!item) return null;
+  if (!item || isStaleBindTarget.value) return null;
   if (scopedItemBindNodeId.value !== null) {
     return isStaleBindTarget.value ? null : scopedItemBindNodeId.value;
   }
@@ -213,6 +189,7 @@ function handleAttachSelectChange(ev: Event) {
       updateAttachTarget: true,
       attachToItemId: null,
       attachToNodeId: Number.isFinite(nodeId) ? nodeId : null,
+      attachTargetKey: props.currentTargetKey,
     });
   }
 }
@@ -336,15 +313,16 @@ function handleRemoveTag(tag: string) {
               :disabled="busy"
               @change="handleAttachSelectChange"
             >
-              <option value="auto">自动挂到上方最近的新建章节</option>
+              <option v-if="attachTargetSelectValue === 'stale'" value="stale" disabled>工作区已变化，请重选挂载章节</option>
+              <option value="auto">自动挂到上方最近的章节</option>
               <optgroup v-if="candidateChapterItems.length > 0" label="本次采集的章节">
                 <option v-for="c in candidateChapterItems" :key="c.id" :value="`item:${c.id}`">
                   [新] {{ c.title }}
                 </option>
               </optgroup>
               <optgroup v-if="existingNodes.length > 0" label="目录树已有章节">
-                <option v-for="n in existingNodes" :key="n.id" :value="`node:${n.id}`">
-                  {{ n.title }}
+                <option v-for="n in orderedNodes" :key="n.id" :value="`node:${n.id}`">
+                  {{ n.label }}
                 </option>
               </optgroup>
             </select>
@@ -378,19 +356,19 @@ function handleRemoveTag(tag: string) {
                   <option value="">
                     {{
                       isStaleBindTarget
-                        ? '— 原绑定章节已删，请重新选择 —'
+                        ? '— 绑定失效，请重新选择 —'
                         : isSingleChapterCommit && fallbackTargetNodeId != null
                           ? '跟随底部目标章节'
                           : '— 请选择已有章节 —'
                     }}
                   </option>
-                  <option v-for="opt in orderedNodeOptions" :key="opt.node.id" :value="opt.node.id">
-                    {{ opt.label }}
+                  <option v-for="opt in orderedNodes" :key="opt.node.id" :value="opt.node.id">
+                    {{ opt.compactLabel }}
                   </option>
                 </select>
               </div>
               <p v-if="isStaleBindTarget" class="text-[11px] font-medium text-rose-700">
-                原绑定的目标章节已不存在，请重新选择目标章节或点击左侧「清除绑定」。
+                原绑定可能来自其他工作区或已删除章节，请重选目标或清除绑定。
               </p>
               <p v-else-if="effectiveBoundNode" class="text-[11px] leading-snug" :class="(effectiveBoundNode.availableLangs ?? []).includes(activeLangCode) ? 'text-amber-800' : 'text-emerald-800'">
                 <template v-if="(effectiveBoundNode.availableLangs ?? []).includes(activeLangCode)">

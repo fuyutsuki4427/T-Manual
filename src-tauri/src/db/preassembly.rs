@@ -137,7 +137,7 @@ impl Database {
             return Err(AppError::new("WORKSPACE_NOT_FOUND", "Workspace identity does not match its directory"));
         }
         configure(&conn)?;
-        Self::run_migrations_on(&conn)?;
+        migrations::run(&conn)?;
         Ok(Self { conn: Some(conn), capture_staging_attached: Default::default(), path: path.to_owned() })
     }
 
@@ -221,7 +221,17 @@ impl Database {
         self.preassembly_state_for_lang(touch_opened, None)
     }
 
-    pub(crate) fn preassembly_state_for_lang(&self, touch_opened: bool, lang: Option<&str>) -> Result<PreassemblyWorkspaceState> {
+    pub(crate) fn preassembly_state_for_lang(
+        &self, touch_opened: bool, lang: Option<&str>,
+    ) -> Result<PreassemblyWorkspaceState> {
+        let mut state = self.preassembly_details(touch_opened)?;
+        state.nodes = self.list_nodes_for_lang(lang)?;
+        Ok(state)
+    }
+
+    // The editor already owns the language-specific tree. Package snapshots
+    // query nodes separately because they need every language and raw asset.
+    pub(crate) fn preassembly_details(&self, touch_opened: bool) -> Result<PreassemblyWorkspaceState> {
         let summary = if touch_opened { self.touch_preassembly_opened()? } else { self.preassembly_summary()? };
         let conn = self.connection()?;
         let overrides = collect(conn,
@@ -232,11 +242,7 @@ impl Database {
             &format!("SELECT {NOTE_COLUMNS} FROM preassembly_notes ORDER BY sort_order, id"), [], note_row)?;
         let node_tasks = collect(conn,
             &format!("SELECT {TASK_COLUMNS} FROM preassembly_node_tasks ORDER BY node_id"), [], task_row)?;
-        let nodes = match lang {
-            Some(lang) => self.list_nodes_for_lang(Some(lang))?,
-            None => self.list_nodes()?,
-        };
-        Ok(PreassemblyWorkspaceState { summary, overrides, notes, node_tasks, nodes })
+        Ok(PreassemblyWorkspaceState { summary, overrides, notes, node_tasks, nodes: Vec::new() })
     }
 
     pub(crate) fn update_preassembly_meta(&self, input: UpdatePreassemblyMetaInput) -> Result<PreassemblyWorkspaceSummary> {
@@ -249,25 +255,37 @@ impl Database {
                  active_preset_id = CASE WHEN ?2 THEN ?3 ELSE active_preset_id END WHERE id = 1",
                 params![input.title, input.update_active_preset, input.active_preset_id],
             )?;
+            if let Some(overrides) = input.overrides {
+                let conn = db.connection()?;
+                conn.execute("DELETE FROM preassembly_overrides", [])?;
+                let timestamp = now();
+                let mut insert = conn.prepare(
+                    "INSERT INTO preassembly_overrides(variable_id, value, updated_at) VALUES (?1, ?2, ?3)",
+                )?;
+                for (key, value) in overrides {
+                    insert.execute(params![variable_id(&key)?, value, timestamp])?;
+                }
+            }
             Ok(())
         })?;
         self.preassembly_summary()
     }
 
+    // Run inside the workspace write transaction, before ON DELETE SET NULL
+    // removes the link between the active preset and its temporary values.
+    pub(crate) fn delete_preassembly_preset(&self, id: i64) -> Result<()> {
+        self.connection()?.execute(
+            "DELETE FROM preassembly_overrides
+             WHERE EXISTS (SELECT 1 FROM preassembly_meta WHERE active_preset_id = ?1)",
+            [id],
+        )?;
+        self.delete_preset(id)
+    }
+
     pub(crate) fn set_preassembly_overrides(&self, overrides: VariableValues) -> Result<PreassemblyWorkspaceSummary> {
-        self.preassembly_write(|db| {
-            let conn = db.connection()?;
-            conn.execute("DELETE FROM preassembly_overrides", [])?;
-            let timestamp = now();
-            let mut insert = conn.prepare(
-                "INSERT INTO preassembly_overrides(variable_id, value, updated_at) VALUES (?1, ?2, ?3)",
-            )?;
-            for (key, value) in overrides {
-                insert.execute(params![variable_id(&key)?, value, timestamp])?;
-            }
-            Ok(())
-        })?;
-        self.preassembly_summary()
+        self.update_preassembly_meta(UpdatePreassemblyMetaInput {
+            title: None, active_preset_id: None, update_active_preset: false, overrides: Some(overrides),
+        })
     }
 
     pub(crate) fn upsert_preassembly_note(&self, input: UpsertPreassemblyNoteInput) -> Result<PreassemblyNoteMutationResult> {
@@ -393,7 +411,7 @@ impl Database {
         })?;
         let state = self.preassembly_state(false)?;
         Ok(CreateNodeFromGapNoteResult {
-            node, nodes: self.list_nodes()?, notes: state.notes, node_tasks: state.node_tasks, summary: state.summary,
+            node, nodes: state.nodes, notes: state.notes, node_tasks: state.node_tasks, summary: state.summary,
         })
     }
 

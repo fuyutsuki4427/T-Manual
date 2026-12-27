@@ -14,13 +14,14 @@ const props = defineProps<{
   presets: PresetDto[];
   variables: VariableDefDto[];
   activePresetId: number | null;
+  confirmDiscard: (options: { title: string; message: string; confirmText: string }) => Promise<boolean>;
 }>();
 
 const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'create-preset', name: string, description: string, cloneFromId: number | null): void;
   (e: 'update-preset', id: number, name: string, description: string): void;
-  (e: 'save-preset-values', presetId: number, values: Record<string, string>): void;
+  (e: 'save-preset-values', presetId: number, values: Record<string, string>, done: (success: boolean) => void): void;
   (e: 'delete-preset', id: number): void;
   (e: 'upsert-variable', input: UpsertVariableInput): void;
   (e: 'delete-variable', id: number): void;
@@ -28,7 +29,8 @@ const emit = defineEmits<{
 
 const tab = ref<'presets' | 'variables'>('presets');
 const editingPresetId = ref<number | null>(null);
-const draftValues = reactive<Record<string, string>>({});
+const draftValues = ref<Record<string, string>>({});
+const saving = ref(false);
 
 // New preset form
 const newPresetName = ref('');
@@ -54,37 +56,56 @@ watch(
   }
 );
 
-watch(
-  () => [props.open, props.presets, props.activePresetId],
-  () => {
-    if (!props.open) return;
-    if (editingPresetId.value === null || !props.presets.some((p) => p.id === editingPresetId.value)) {
-      editingPresetId.value = props.activePresetId ?? props.presets[0]?.id ?? null;
-    }
-    syncDraftFromPreset();
-  },
-  { immediate: true }
-);
-
-watch(editingPresetId, syncDraftFromPreset);
-
 const currentPreset = computed(
-  () => props.presets.find((p) => p.id === editingPresetId.value) ?? null
+  () => props.presets.find(p => p.id === editingPresetId.value) ?? null
 );
 
-function syncDraftFromPreset() {
-  for (const k of Object.keys(draftValues)) delete draftValues[k];
-  const p = currentPreset.value;
-  if (!p) return;
-  for (const v of props.variables) {
-    const key = String(v.id);
-    draftValues[key] = key in p.values ? p.values[key] : v.defaultValue;
+watch([() => props.open, () => props.presets], ([open], old) => {
+  if (!open) return;
+  if (!old?.[0] || !currentPreset.value) {
+    editingPresetId.value = props.presets.find(p => p.id === props.activePresetId)?.id
+      ?? props.presets[0]?.id ?? null;
+    draftValues.value = {};
   }
+}, { immediate: true });
+
+function fieldValue(variable: VariableDefDto) {
+  return draftValues.value[variable.id] ?? currentPreset.value?.values[variable.id] ?? variable.defaultValue;
 }
 
-function submitNewPreset() {
+function updateField(variable: VariableDefDto, event: Event) {
+  const value = (event.target as HTMLInputElement).value;
+  const saved = currentPreset.value?.values[variable.id] ?? variable.defaultValue;
+  if (value === saved) delete draftValues.value[variable.id];
+  else draftValues.value[variable.id] = value;
+}
+
+const changedCount = computed(() => Object.keys(draftValues.value).length);
+
+async function canClose() {
+  if (saving.value) return false;
+  if (!changedCount.value) return true;
+  const discard = await props.confirmDiscard({
+    title: '机型参数尚未保存',
+    message: `「${currentPreset.value?.name}」有 ${changedCount.value} 个参数已修改。要放弃这些修改吗？`,
+    confirmText: '放弃修改',
+  });
+  if (discard) draftValues.value = {};
+  return discard;
+}
+defineExpose({ canClose });
+
+async function close() {
+  if (await canClose()) emit('close');
+}
+
+async function selectPreset(id: number) {
+  if (id !== editingPresetId.value && await canClose()) editingPresetId.value = id;
+}
+
+async function submitNewPreset() {
   const name = newPresetName.value.trim();
-  if (!name) return;
+  if (!name || !(await canClose())) return;
   emit('create-preset', name, newPresetDesc.value.trim(), cloneFromId.value);
   newPresetName.value = '';
   newPresetDesc.value = '';
@@ -92,8 +113,12 @@ function submitNewPreset() {
 }
 
 function saveValues() {
-  if (editingPresetId.value === null) return;
-  emit('save-preset-values', editingPresetId.value, { ...draftValues });
+  if (editingPresetId.value === null || saving.value || !changedCount.value) return;
+  saving.value = true;
+  emit('save-preset-values', editingPresetId.value, { ...draftValues.value }, success => {
+    if (success) draftValues.value = {};
+    saving.value = false;
+  });
 }
 
 function startEditVar(v: VariableDefDto) {
@@ -132,7 +157,7 @@ function submitVar() {
   <div
     v-if="open"
     class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4"
-    @click.self="emit('close')"
+    @click.self="close"
   >
     <div class="flex h-[82vh] w-full max-w-4xl flex-col rounded-2xl bg-white shadow-2xl ring-1 ring-slate-200 overflow-hidden">
       <!-- Header -->
@@ -158,7 +183,7 @@ function submitVar() {
             </button>
           </div>
         </div>
-        <button type="button" class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600" @click="emit('close')">
+        <button type="button" class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600" @click="close">
           <X class="h-4 w-4" />
         </button>
       </div>
@@ -177,7 +202,7 @@ function submitVar() {
                   ? 'border-blue-400 bg-blue-50 text-blue-900 font-medium'
                   : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
               "
-              @click="editingPresetId = p.id"
+              @click="selectPreset(p.id)"
             >
               <div class="min-w-0 flex-1">
                 <div class="truncate">{{ p.name }}</div>
@@ -250,10 +275,11 @@ function submitVar() {
               <button
                 type="button"
                 class="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+                :disabled="saving || !changedCount"
                 @click="saveValues"
               >
                 <Save class="h-3.5 w-3.5" />
-                保存此机型参数
+                {{ saving ? '正在保存…' : changedCount ? `保存 ${changedCount} 项修改` : '机型参数已同步' }}
               </button>
             </div>
             <div class="flex-1 overflow-y-auto p-4">
@@ -266,7 +292,7 @@ function submitVar() {
                     <th class="pb-2 pr-3 font-medium">分组</th>
                     <th class="pb-2 pr-3 font-medium">变量名 (Key)</th>
                     <th class="pb-2 pr-3 font-medium">默认值</th>
-                    <th class="pb-2 font-medium">当前机型值</th>
+                    <th class="pb-2 font-medium">当前机型值（仅保存修改项）</th>
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
@@ -280,7 +306,9 @@ function submitVar() {
                     <td class="py-2 pr-3 font-mono text-slate-500">{{ v.defaultValue }}</td>
                     <td class="py-2">
                       <input
-                        v-model="draftValues[String(v.id)]"
+                        :value="fieldValue(v)"
+                        :disabled="saving"
+                        @input="updateField(v, $event)"
                         type="text"
                         class="w-full rounded border border-slate-300 px-2.5 py-1 text-xs focus:border-blue-500 focus:outline-none"
                       />

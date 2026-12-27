@@ -4,6 +4,8 @@ import { isTauri } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import App from './App.vue';
 
+const restoredPath = ref('');
+const masterGeneration = ref(0);
 const workspaceId = ref<string | null>(null);
 const master = ref<InstanceType<typeof App> | null>(null);
 const editor = ref<InstanceType<typeof App> | null>(null);
@@ -18,7 +20,15 @@ onBeforeUnmount(() => unlisten?.());
 </script>
 
 <template>
-  <App ref="master" v-show="!workspaceId" :suspended="!!workspaceId" @open-workspace="workspaceId = $event" />
+  <App
+    ref="master"
+    v-show="!workspaceId"
+    :key="masterGeneration"
+    :restored-path="restoredPath"
+    :suspended="!!workspaceId"
+    @restored="restoredPath = $event; masterGeneration++"
+    @open-workspace="workspaceId = $event"
+  />
   <App
     v-if="workspaceId"
     ref="editor"
